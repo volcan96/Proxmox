@@ -1,5 +1,0 @@
-{
-  "name": "Ultimate Updater",
-  "description": "Central, safety-conscious update management and status dashboard for Proxmox VE hosts, LXC containers, VMs, and external systems.",
-  "requestFramePermissions": []
-}

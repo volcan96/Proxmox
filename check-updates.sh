@@ -1,0 +1,3005 @@
+#!/bin/bash
+
+#################
+# Check Updates #
+#################
+
+# shellcheck disable=SC2034,SC2086,SC2100,SC2317
+
+VERSION="2.1"
+
+CHECK_FAILURE=0
+INITIAL_INVENTORY=false
+PACKAGE_DETAILS_JSON=""
+[[ "${UU_JOB_SOURCE:-}" == initial-inventory ]] && INITIAL_INVENTORY=true
+
+#Variable / Function
+# LOCAL_FILES may intentionally point at the run-scoped helper directory used
+# by central remote checks; the legacy path consumers below are kept intact.
+LOCAL_FILES="${LOCAL_FILES:-/etc/ultimate-updater}"
+CONFIG_FILE="${CONFIG_FILE:-$LOCAL_FILES/update.conf}"
+
+TARGET_RUNTIME_FILE="${TARGET_RUNTIME_FILE:-$LOCAL_FILES/target-runtime.sh}"
+if [[ -f "$TARGET_RUNTIME_FILE" ]]; then
+  # shellcheck disable=SC1090,SC1091
+  . "$TARGET_RUNTIME_FILE"
+else
+  # These indirect transport calls are used by the legacy-compatible paths
+  # below when an older installation has no shared runtime helper yet.
+  # shellcheck disable=SC2317,SC2329
+  RUN_LOCAL_COMMAND() { "$@"; }
+  RUN_PCT_COMMAND() { local target_id="$1"; shift; timeout "${UU_CHECK_PCT_COMMAND_TIMEOUT:-120}" pct exec "$target_id" -- "$@"; }
+  # Checks must fail fast for offline fixtures.  The update/dispatch runtime
+  # keeps its separate, longer SSH and pct-exec timeouts in target-runtime.sh.
+  # shellcheck disable=SC2317,SC2329
+  RUN_SSH_COMMAND() { local host="$1" port="$2" user="$3"; shift 3; timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh -q -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$user@$host" "$@"; }
+  REFRESH_APT_PACKAGE_LISTS() {
+    local refresh_output refresh_rc
+    refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
+      env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1)
+    refresh_rc=$?
+    if [[ "$refresh_rc" -ne 0 ]]; then
+      SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null
+      [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
+      return "$refresh_rc"
+    fi
+    [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
+    return 0
+  }
+  READ_APT_UPDATE_COUNTS() {
+    local script="${APT_COUNT_SHELL_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.sh}"
+    local python_script="${APT_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.py}"
+    local result
+    REFRESH_APT_PACKAGE_LISTS || return 1
+    if [[ ! -f "$script" ]]; then
+      result=$(UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" python3 "$python_script") || {
+        SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null; return 1
+      }
+    else
+      result=$(UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" APT_COUNT_PYTHON_SCRIPT="$python_script" sh "$script") || {
+        SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null; return 1
+      }
+    fi
+    if [[ -z "$result" ]]; then
+      SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null; return 1
+    fi
+    PARSE_APT_UPDATE_COUNTS "$result"
+  }
+  PARSE_APT_UPDATE_COUNTS() {
+    local result="$1" total normal security known details
+    IFS='|' read -r _ total normal security known details _ <<<"$result"
+    if [[ ! "$total" =~ ^[0-9]+$ || ! "$normal" =~ ^[0-9]+$ ||
+      ! "$security" =~ ^[0-9]+$ || "$known" != true ]]; then
+      SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null; return 1
+    fi
+    APT_COUNTS_TOTAL="$total"; NORMAL_APT_UPDATES="$normal"; SECURITY_APT_UPDATES="$security"
+    PARSE_PACKAGE_DETAILS "$details" "$total"
+    [[ $((normal + security)) -eq $total ]]
+  }
+  PARSE_PACKAGE_DETAILS() {
+    local encoded="${1:-}" total="${2:-}" normalized
+    PACKAGE_DETAILS_JSON=""
+    if [[ "$total" == 0 ]]; then PACKAGE_DETAILS_JSON='[]'; fi
+    [[ -n "$encoded" ]] || return 0
+    normalized=$(printf '%s' "$encoded" | python3 -c '
+import base64
+import json
+import sys
+try:
+    total = int(sys.argv[1])
+    items = json.loads(base64.b64decode(sys.stdin.buffer.read().strip(), validate=True).decode("utf-8"))
+    if not isinstance(items, list) or len(items) != total or len(items) > 10000:
+        raise ValueError
+    output = []
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"name", "old_version", "new_version"}:
+            raise ValueError
+        values = {key: item[key] for key in ("name", "old_version", "new_version")}
+        if any(not isinstance(value, str) or not value or len(value) > 512 or
+               any(ord(char) < 32 for char in value) for value in values.values()):
+            raise ValueError
+        output.append(values)
+    print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
+except Exception:
+    raise SystemExit(1)
+' "$total" 2>/dev/null) || return 0
+    PACKAGE_DETAILS_JSON="$normalized"
+  }
+  APT_COUNT_REMOTE_COMMAND() {
+    local shell_script="${APT_COUNT_SHELL_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.sh}"
+    local python_script="${APT_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.py}"
+    local shell_encoded python_encoded refresh_command phased_flag=false
+    [[ "${INCLUDE_PHASED_UPDATES:-}" == true ]] && phased_flag=true
+    if [[ "${UU_APT_COUNT_SKIP_REFRESH:-false}" == true ]]; then
+      refresh_command=':'
+    else
+      # APT metadata refresh needs write access to /var/lib/apt/lists.  Keep
+      # non-root SSH users fail-closed unless their existing non-interactive
+      # sudo policy explicitly permits apt-get update.
+      # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
+      refresh_command='if [ "$(id -u)" -eq 0 ]; then DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1; elif command -v sudo >/dev/null 2>&1; then sudo -n apt-get update -y >/dev/null 2>&1; else exit 126; fi'
+    fi
+    if [[ ! -f "$shell_script" ]]; then
+      python_encoded=$(base64 -w0 "$python_script") || return 1
+      printf '%s && UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' python3 -c %q' \
+        "$refresh_command" "import base64;exec(base64.b64decode('$python_encoded'))"
+      return 0
+    fi
+    shell_encoded=$(base64 -w0 "$shell_script") || return 1
+    python_encoded=$(base64 -w0 "$python_script") || return 1
+    printf '%s && printf %%s %q | base64 -d | UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' APT_COUNT_PYTHON_B64=%q sh -s' \
+      "$refresh_command" "$shell_encoded" "$python_encoded"
+  }
+  PARSE_RPM_UPDATE_COUNTS() {
+    local result="$1" marker status total normal security known details
+    IFS='|' read -r marker status total normal security known details _ <<<"$result"
+    if [[ "$marker" != UU_RPM_COUNTS || "$status" != ok || ! "$total" =~ ^[0-9]+$ ||
+      "$normal" != null || "$security" != null || "$known" != false ]]; then
+      RPM_COUNTS_TOTAL=null; return 1
+    fi
+    RPM_COUNTS_TOTAL="$total"; PARSE_PACKAGE_DETAILS "$details" "$total"
+  }
+  RPM_COUNT_REMOTE_COMMAND() {
+    local script="${RPM_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/rpm-count.py}" encoded
+    encoded=$(base64 -w0 "$script") || return 1
+    printf 'python3 -c %q' "import base64;exec(base64.b64decode('$encoded'))"
+  }
+  PARSE_PACKAGE_UPDATE_COUNTS() {
+    local result="$1" marker status manager total normal security known details
+    IFS='|' read -r marker status manager total normal security known details _ <<<"$result"
+    if [[ "$marker" != UU_PACKAGE_COUNTS || "$status" != ok || ! "$total" =~ ^[0-9]+$ ||
+      "$normal" != null || "$security" != null || "$known" != false ]]; then
+      PACKAGE_COUNTS_TOTAL=null; return 1
+    fi
+    PACKAGE_COUNTS_TOTAL="$total"; PARSE_PACKAGE_DETAILS "$details" "$total"
+  }
+  PACKAGE_COUNT_REMOTE_COMMAND() {
+    local manager="$1" script="${PACKAGE_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/package-count.sh}" encoded
+    encoded=$(base64 -w0 "$script") || return 1
+    printf 'printf %%s %q | base64 -d | sh -s -- %q' "$encoded" "$manager"
+  }
+  RUN_PROXMOX_COMMAND() { if [[ "${DEBUG:-false}" == true ]]; then "$@"; else "$@" >/dev/null 2>&1; fi; }
+  RUN_PROXMOX_CAPTURE() { local rc; PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?; [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"; return "$rc"; }
+fi
+
+# Preserve compatibility with older installations that do not yet have the
+# shared runtime helper.  Current check and update paths use the same helper
+# from target-runtime.sh.
+if ! declare -F UU_RETRY_READONLY_PROBE >/dev/null 2>&1; then
+  UU_RETRY_READONLY_PROBE() {
+    local probe="${1:-}"
+    shift || true
+    [[ -n "$probe" ]] || return 1
+    declare -F "$probe" >/dev/null 2>&1 || return 1
+    if "$probe" "$@"; then
+      return 0
+    fi
+    sleep 1
+    "$probe" "$@"
+  }
+fi
+
+# The shared runtime helper deliberately keeps a longer timeout for update
+# dispatches.  A check must use its own short timeout for offline fixtures.
+# shellcheck disable=SC2317,SC2329
+RUN_SSH_COMMAND() {
+  local host="$1" port="$2" user="$3"
+  shift 3
+  timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh "${INTERNAL_SSH_ARGS[@]}" -p "$port" "$user@$host" "$@"
+}
+
+CLUSTER_TARGET_FILE="${CLUSTER_TARGET_FILE:-$LOCAL_FILES/cluster-target.sh}"
+if [[ -f "$CLUSTER_TARGET_FILE" ]]; then
+  # shellcheck disable=SC1090
+  . "$CLUSTER_TARGET_FILE"
+fi
+
+API_CHECK_TARGET_IDENTITY_GUARD() {
+  [[ "${UU_API_ACTION:-}" == check ]] || return 0
+  local target="$1" kind="$2"
+  [[ -n "${UU_API_EXPECTED_TARGET_ID:-}" &&
+    ( "${UU_API_EXPECTED_TARGET_ID}" == "$target" || "${UU_API_EXPECTED_TARGET_ID}" == "guest:$target" ) ]] || return 46
+  case "${UU_API_EXPECTED_TARGET_KIND:-}" in
+    lxc|container) [[ "$kind" == lxc ]] || return 46 ;;
+    vm) [[ "$kind" == vm ]] || return 46 ;;
+    *) return 46 ;;
+  esac
+  declare -f cluster_target_api_identity_matches >/dev/null 2>&1 || return 46
+  cluster_target_api_identity_matches "$target" "$kind" \
+    "${UU_API_EXPECTED_TARGET_NODE:-}" "${UU_API_EXPECTED_TARGET_LOCAL:-remote}"
+}
+
+API_CHECK_NODE_IDENTITY_GUARD() {
+  [[ "${UU_API_ACTION:-}" == check ]] || return 0
+  [[ "${UU_API_EXPECTED_TARGET_KIND:-}" == host &&
+    "${UU_API_EXPECTED_TARGET_NODE:-}" == "$(hostname -s 2>/dev/null || hostname)" ]] || return 46
+}
+
+INTERNAL_SSH_FILE="${INTERNAL_SSH_FILE:-$LOCAL_FILES/internal-ssh.sh}"
+if [[ -f "$INTERNAL_SSH_FILE" ]]; then
+  # shellcheck disable=SC1090
+  . "$INTERNAL_SSH_FILE"
+else
+  INTERNAL_SSH_ARGS=()
+  INTERNAL_SSH_USE_IDENTITY() { :; }
+  INTERNAL_SSH_RESOLVE_NODE() { INTERNAL_SSH_HOST="$2"; INTERNAL_SSH_USER=root; INTERNAL_SSH_PORT="${3:-22}"; }
+  INTERNAL_SSH_RESOLVE_VM() { INTERNAL_SSH_HOST="$2"; INTERNAL_SSH_USER="$3"; INTERNAL_SSH_PORT="${4:-22}"; }
+fi
+
+STATUS_MODEL_SCRIPT="${STATUS_MODEL_SCRIPT:-$LOCAL_FILES/status-model.sh}"
+WINDOWS_UPDATE_FILE="${WINDOWS_UPDATE_FILE:-$LOCAL_FILES/windows-update.sh}"
+if [[ -f "$WINDOWS_UPDATE_FILE" ]]; then
+  # shellcheck disable=SC1090
+  . "$WINDOWS_UPDATE_FILE"
+fi
+
+# Optional additive machine-readable status output. Older installations can
+# continue without the helper until their next updater update.
+if [[ -f "$STATUS_MODEL_SCRIPT" ]]; then
+  # shellcheck disable=SC1090,SC1091
+  . "$STATUS_MODEL_SCRIPT"
+else
+  STATUS_MODEL_INIT() { :; }
+  STATUS_MODEL_RECORD() { :; }
+  STATUS_MODEL_IMPORT_FILE() { :; }
+  STATUS_MODEL_FINISH() { :; }
+fi
+
+# The aggregate runner uses this sidecar to distinguish a central lifecycle
+# failure from a completed collection containing target-level errors. It is
+# deliberately outside status.json so the structured target records remain
+# unchanged and older consumers continue to work.
+CHECK_HARD_FAILURE_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}.hard-failure"
+rm -f -- "$CHECK_HARD_FAILURE_FILE"
+CHECK_ZERO_TARGET_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}.zero-target"
+rm -f -- "$CHECK_ZERO_TARGET_FILE"
+CHECK_RUN_META_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}.run-meta"
+rm -f -- "$CHECK_RUN_META_FILE"
+if [[ ! -f "$STATUS_MODEL_SCRIPT" ]]; then
+  : > "$CHECK_HARD_FAILURE_FILE"
+  CHECK_FAILURE=1
+fi
+mark_check_hard_failure() {
+  : > "$CHECK_HARD_FAILURE_FILE" 2>/dev/null || true
+}
+
+STATUS_MODEL_GLOBAL_SCOPE_IS_PARTIAL() {
+  [[ "${UU_GLOBAL_CHECK:-false}" == true ]] || return 1
+  [[ -n "${ONLY:-}" || -n "${EXCLUDED:-}" ]] && return 0
+  [[ "${WITH_HOST:-true}" == true && "${WITH_LXC:-true}" == true && "${WITH_VM:-true}" == true ]] || return 0
+  if [[ "${USE_INTERNAL_TARGET_SELECTION:-false}" == true &&
+    -r "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" ]]; then
+    python3 - "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        payload = json.load(source)
+    check = payload.get("check", {}) if isinstance(payload, dict) else {}
+    raise SystemExit(0 if isinstance(check, dict) and bool(check) else 1)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+PY
+    return $?
+  fi
+  return 1
+}
+
+STATUS_MODEL_MARK_ZERO_TARGETS() {
+  : > "$CHECK_ZERO_TARGET_FILE" 2>/dev/null || true
+  CHECK_FAILURE=1
+  mark_check_hard_failure
+}
+
+STATUS_MODEL_WRITE_RUN_META() {
+  [[ "${STATUS_MODEL_PARTIAL:-false}" == true || -e "$CHECK_ZERO_TARGET_FILE" ]] || return 0
+  python3 - "${STATUS_MODEL_RECORD_FILE:-}" "$CHECK_RUN_META_FILE" <<'PY'
+import base64
+import json
+import sys
+
+record_file, meta_file = sys.argv[1:]
+checked = 0
+available = 0
+known = True
+try:
+    records = open(record_file, encoding="utf-8")
+except OSError:
+    records = []
+for line in records:
+    fields = line.rstrip("\n").split("\t")
+    if len(fields) < 7:
+        continue
+    try:
+        value = base64.b64decode(fields[6]).decode()
+    except (ValueError, UnicodeError):
+        continue
+    checked += 1
+    if value in ("", "null"):
+        known = False
+    else:
+        try:
+            available += int(value)
+        except ValueError:
+            known = False
+if records:
+    records.close()
+with open(meta_file, "w", encoding="utf-8") as output:
+    json.dump({"checked": checked, "available": available if known else None}, output)
+PY
+}
+
+STATUS_MODEL_DIAGNOSTIC() {
+  local message="$*"
+  if [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
+    printf '%s\n' "$message" >> "$STATUS_MODEL_DIAGNOSTICS_FILE" 2>/dev/null || true
+  fi
+  if [[ "${DEBUG:-false}" == true ]]; then
+    printf '%s\n' "$message" >&2
+  fi
+}
+
+# Central remote phases are diagnostic data. Keep them in the structured
+# diagnostics artifact and only expose them in the normal log in DEBUG mode.
+# User-facing failures are reported separately with their concrete cause.
+CENTRAL_REMOTE_PHASE() {
+  local message="$*"
+  STATUS_MODEL_DIAGNOSTIC "$message"
+  if [[ "${DEBUG:-false}" == true && -z "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
+    printf '%s\n' "$message" >&2
+  fi
+}
+
+# Explicitly opt-in trace for one controlled remote-check run. This records
+# lifecycle metadata only and does not alter execution, retries, or results.
+REMOTE_TRACE() {
+  [[ "${UU_REMOTE_TRACE:-false}" == true ]] || return 0
+  STATUS_MODEL_DIAGNOSTIC "REMOTE_TRACE $*"
+  [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]] || printf 'REMOTE_TRACE %s\n' "$*" >&2
+}
+
+# Tag filter
+TAG_FILTER_FILE="${TAG_FILTER_FILE:-$LOCAL_FILES/tag-filter.sh}"
+USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
+# shellcheck disable=SC1090,SC1091
+. "$TAG_FILTER_FILE"
+
+# Colors
+if ! declare -f STATUS_MODEL_CONFIGURE_CLI_COLORS >/dev/null 2>&1; then
+  STATUS_MODEL_CONFIGURE_CLI_COLORS() {
+    local mode="${UU_COLOR:-auto}" use_color=false
+    if [[ "$mode" == never || -n "${NO_COLOR+x}" ]]; then
+      use_color=false
+    elif [[ "${UU_FORCE_COLOR:-false}" == true || "$mode" == always ]]; then
+      use_color=true
+    elif [[ "$mode" == auto &&
+      -t 1 && -t 2 && "${TERM:-}" != dumb ]]; then
+      use_color=true
+    fi
+    if [[ "$use_color" == true ]]; then
+      BL="\e[36m"; OR="\e[1;33m"; RD="\e[1;91m"; GN="\e[1;92m"; CL="\e[0m"
+    else
+      BL=""; OR=""; RD=""; GN=""; CL=""
+    fi
+  }
+fi
+STATUS_MODEL_CONFIGURE_CLI_COLORS
+
+SANITIZE_NUMBER() {
+  echo "$1" | tr -cd '0-9'
+}
+
+# Keep check output aligned with the canonical status fields.  A package
+# manager may provide a total or normal count without a reliable security
+# classification; never render that missing value as an empty half-line.
+PRINT_UPDATE_SPLIT() {
+  local normal="${1:-Unknown}" security="${2:-Unknown}"
+  [[ -n "$normal" && "$normal" != null ]] || normal=Unknown
+  [[ -n "$security" && "$security" != null ]] || security=Unknown
+  printf 'Normal updates: %s\n' "$normal"
+  printf 'Security updates: %s\n' "$security"
+}
+
+PRINT_UPDATE_TOTAL() {
+  local total="${1:-Unknown}"
+  [[ -n "$total" && "$total" != null ]] || total=Unknown
+  printf 'Updates: %s\n' "$total"
+}
+
+QGA_EXEC_SCRIPT="${UU_QGA_EXEC_SCRIPT:-$LOCAL_FILES/qga-guest-exec.sh}"
+[[ -f "$QGA_EXEC_SCRIPT" ]] || QGA_EXEC_SCRIPT="$(dirname -- "${BASH_SOURCE[0]}")/qga-guest-exec.sh"
+if [[ -f "$QGA_EXEC_SCRIPT" ]]; then
+  # shellcheck source=/dev/null
+  source "$QGA_EXEC_SCRIPT"
+else
+  QEMU_GUEST_EXEC() {
+    QEMU_EXEC_STDOUT=""
+    QEMU_EXEC_STDERR=""
+    QEMU_EXEC_OUTPUT="QGA guest-exec helper is missing"
+    QEMU_EXEC_EXITCODE=""
+    QEMU_EXEC_TRANSPORT_RC=1
+    QEMU_EXEC_ERROR_CLASS=QGA_GUEST_EXEC
+  }
+  QEMU_GUEST_EXEC_READONLY() { QEMU_GUEST_EXEC "$@"; }
+fi
+
+ARGUMENTS () {
+  local check_rc
+  while [[ $# -gt 0 ]]; do
+    local ARGUMENT="$1"
+    case "$ARGUMENT" in
+      -c) RICM=true ;;
+      -u) RDU=true ;;
+      chost)
+        COMMAND=true
+        STATUS_MODEL_PARTIAL=true
+        OUTPUT_TO_FILE
+        CHECK_HOST_ITSELF || CHECK_FAILURE=1
+        ;;
+      node-host)
+        # Dedicated explicit node-check entry point. This path cannot
+        # expand into guest checks, regardless of update.conf guest flags.
+        COMMAND=true
+        STATUS_MODEL_PARTIAL=true
+        OUTPUT_TO_FILE
+        if ! declare -f API_CHECK_NODE_IDENTITY_GUARD >/dev/null 2>&1 ||
+          API_CHECK_NODE_IDENTITY_GUARD; then
+          CHECK_HOST_ITSELF || CHECK_FAILURE=1
+        else
+          printf 'API_TARGET_IDENTITY_MISMATCH: node identity changed before check execution.\n' >&2
+          CHECK_FAILURE=1
+        fi
+        ;;
+      ccontainer)
+        COMMAND=true
+        STATUS_MODEL_PARTIAL=true
+        OUTPUT_TO_FILE
+        if [[ -n "${2:-}" ]]; then
+          if CHECK_SINGLE_CONTAINER "$2"; then check_rc=0; else check_rc=$?; fi
+          shift
+        else
+          if CHECK_SINGLE_CONTAINER "$CONTAINER"; then check_rc=0; else check_rc=$?; fi
+        fi
+        [[ "$check_rc" -eq 0 ]] || CHECK_FAILURE=1
+        ;;
+      cvm)
+        COMMAND=true
+        STATUS_MODEL_PARTIAL=true
+        OUTPUT_TO_FILE
+        if [[ -n "${2:-}" ]]; then
+          if declare -f CHECK_VM_LIFECYCLE >/dev/null 2>&1; then
+            if CHECK_VM_LIFECYCLE "$2"; then check_rc=0; else check_rc=$?; fi
+          elif CHECK_VM "$2"; then
+            check_rc=0
+          else
+            check_rc=$?
+          fi
+          shift
+        else
+          if declare -f CHECK_VM_LIFECYCLE >/dev/null 2>&1; then
+            if CHECK_VM_LIFECYCLE "$VM"; then check_rc=0; else check_rc=$?; fi
+          elif CHECK_VM; then
+            check_rc=0
+          else
+            check_rc=$?
+          fi
+        fi
+        [[ "$check_rc" -eq 0 ]] || CHECK_FAILURE=1
+        ;;
+      host)
+        COMMAND=true
+        OUTPUT_TO_FILE
+        if [[ "$WITH_HOST" == true && "${UU_INTERNAL_SKIP_HOST_TARGET:-false}" != true ]]; then CHECK_HOST_ITSELF; fi
+        # An explicit node check is a host observation, even when the
+        # global configuration enables guest checks.  The configured guest
+        # scope belongs to the full/automatic check path only.
+        if [[ "${UU_CHECK_SCOPE:-}" != host && "$WITH_LXC" == true ]]; then CONTAINER_CHECK_START; fi
+        if [[ "${UU_CHECK_SCOPE:-}" != host && "$WITH_VM" == true ]]; then VM_CHECK_START; fi
+        ;;
+      cluster)
+        COMMAND=true
+        OUTPUT_TO_FILE
+        HOST_CHECK_START
+        ;;
+      *)
+        echo -e "\n${RD}  Error: Got an unexpected argument \"$ARGUMENT\"${CL}";
+        USAGE;
+        exit 2;
+        ;;
+    esac
+    shift
+  done
+}
+
+# Usage
+USAGE () {
+  echo -e "\nUsage: $0 {COMMAND}\n"
+  echo -e "{COMMAND}:"
+  echo -e "========="
+  echo -e "  host                 Host-Mode"
+  echo -e "  cluster              Cluster-Mode\n"
+  echo -e "Report issues at: <https://github.com/BassT23/Proxmox/issues>\n"
+}
+
+
+READ_WRITE_CONFIG () {
+  SSH_PORT=$(awk -F'"' '/^SSH_PORT=/ {print $2}' $CONFIG_FILE)
+  INCLUDE_PHASED_UPDATES=$(awk -F'"' '/^INCLUDE_PHASED_UPDATES=/ {print $2}' "$CONFIG_FILE")
+  EMAIL_USER=$(awk -F'"' '/^EMAIL_USER=/ {print $2}' $CONFIG_FILE)
+  EMAIL_SENDER=$(awk -F'"' '/^EMAIL_SENDER=/ {print $2}' $CONFIG_FILE)
+  EMAIL_DAILY_CHECK=$(awk -F'"' '/^EMAIL_DAILY_CHECK=/ {print $2}' $CONFIG_FILE)
+  EMAIL_NO_UPDATES=$(awk -F'"' '/^EMAIL_NO_UPDATES=/ {print $2}' $CONFIG_FILE)
+  EMAIL_ONLY_SECURITY=$(awk -F'"' '/^EMAIL_ONLY_SECURITY=/ {print $2}' $CONFIG_FILE)
+  EMAIL_USER="${EMAIL_USER:-root}"
+  EMAIL_SENDER="${EMAIL_SENDER:-$USER}"
+  if declare -f STATUS_MODEL_EXPAND_SENDER >/dev/null 2>&1; then
+    EMAIL_SENDER=$(STATUS_MODEL_EXPAND_SENDER "$EMAIL_SENDER")
+  fi
+  EMAIL_DAILY_CHECK="${EMAIL_DAILY_CHECK:-true}"
+  EMAIL_NO_UPDATES="${EMAIL_NO_UPDATES:-false}"
+  EMAIL_ONLY_SECURITY="${EMAIL_ONLY_SECURITY:-false}"
+  WITH_HOST=$(awk -F'"' '/^CHECK_WITH_HOST=/ {print $2}' $CONFIG_FILE)
+  WITH_LXC=$(awk -F'"' '/^CHECK_WITH_LXC=/ {print $2}' $CONFIG_FILE)
+  WITH_VM=$(awk -F'"' '/^CHECK_WITH_VM=/ {print $2}' $CONFIG_FILE)
+  RUNNING=$(awk -F'"' '/^CHECK_RUNNING_CONTAINER=/ {print $2}' $CONFIG_FILE)
+  STOPPED=$(awk -F'"' '/^CHECK_STOPPED_CONTAINER=/ {print $2}' $CONFIG_FILE)
+  RUNNING_VM=$(awk -F'"' '/^CHECK_RUNNING_VM=/ {print $2}' $CONFIG_FILE)
+  STOPPED_VM=$(awk -F'"' '/^CHECK_STOPPED_VM=/ {print $2}' $CONFIG_FILE)
+  PAUSED_VM=$(awk -F'"' '/^CHECK_PAUSED_VM=/ {print $2}' $CONFIG_FILE)
+  # REBOOT_IF_NEEDED belongs to update.sh; checks only report reboot_required.
+  EXCLUDED=$(awk -F'"' '/^EXCLUDE_UPDATE_CHECK=/ {print $2}' $CONFIG_FILE)
+  ONLY=$(awk -F'"' '/^ONLY_UPDATE_CHECK=/ {print $2}' $CONFIG_FILE)
+  USE_INTERNAL_TARGET_SELECTION=$(awk -F'"' '/^USE_INTERNAL_TARGET_SELECTION=/ {print $2}' "$CONFIG_FILE")
+  USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
+  CHECK_URL=$(awk -F '"' '/^URL_FOR_INTERNET_CHECK=/ {print $2}' $CONFIG_FILE)
+  EXE_FOR_INTERNET_CHECK=$(awk -F '"' '/^EXE_FOR_INTERNET_CHECK=/ {print $2}' $CONFIG_FILE)
+  EXE_FOR_INTERNET_CHECK="${EXE_FOR_INTERNET_CHECK:-ping}"
+  LXC_START_DELAY=$(awk -F'"' '/^LXC_START_DELAY=/ {print $2}' "$CONFIG_FILE")
+  LXC_START_DELAY=$(SANITIZE_NUMBER "$LXC_START_DELAY")
+  LXC_START_DELAY="${LXC_START_DELAY:-5}"
+  VM_START_DELAY=$(awk -F'"' '/^VM_START_DELAY=/ {print $2}' "$CONFIG_FILE")
+  VM_START_DELAY=$(SANITIZE_NUMBER "$VM_START_DELAY")
+  VM_START_DELAY="${VM_START_DELAY:-45}"
+
+  if declare -f apply_only_exclude_tags >/dev/null 2>&1; then
+    export UU_FILTER_SCOPE=check
+    apply_only_exclude_tags ONLY EXCLUDED
+  fi
+}
+
+# Initial inventory must avoid invoking a package manager in a guest that has
+# no network access.  Keep this preflight inside the guest transport and only
+# use it for the read-only onboarding mode; normal checks retain their
+# established semantics.
+GUEST_INTERNET_PREFLIGHT_COMMAND() {
+  local executable="${EXE_FOR_INTERNET_CHECK:-ping}" url="${CHECK_URL:-}"
+  local executable_q url_q
+  [[ -n "$url" ]] || return 1
+  printf -v executable_q '%q' "$executable"
+  printf -v url_q '%q' "$url"
+  # Keep the guest probe alive while pct tears down its PTY.  BusyBox ash may
+  # otherwise inherit a SIGHUP and report 129 even when connectivity is fine.
+  # shellcheck disable=SC2016
+  printf 'trap "" HUP; %s -q -c1 %s >/dev/null 2>&1; rc=$?; exit "$rc"' "$executable_q" "$url_q"
+}
+
+# shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
+GUEST_INTERNET_PREFLIGHT_PCT() {
+  local command
+  command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
+  UU_CHECK_PCT_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
+    RUN_PCT_COMMAND "$1" sh -c "$command"
+}
+
+# shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
+GUEST_INTERNET_PREFLIGHT_SSH() {
+  local command
+  command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
+  UU_CHECK_SSH_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
+    RUN_SSH_COMMAND "$1" "$2" "$3" "$command"
+}
+
+# shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
+GUEST_INTERNET_PREFLIGHT_QGA() {
+  local command
+  command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
+  QEMU_GUEST_EXEC_READONLY "$1" --timeout "${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" -- bash -c "$command"
+  [[ "$QEMU_EXEC_TRANSPORT_RC" -eq 0 && "$QEMU_EXEC_EXITCODE" -eq 0 ]]
+}
+
+# A guest can be reachable while its network namespace, DNS, or route is still
+# settling.  Retry only the read-only connectivity probe, never the guest
+# lifecycle or package-count command.  The attempt count and delay are shared
+# with update.sh through target-runtime.sh.
+GUEST_INTERNET_PREFLIGHT_RETRY() {
+  local probe="${1:-}"
+  shift || true
+  [[ -n "$probe" ]] || return 1
+  declare -F "$probe" >/dev/null 2>&1 || return 1
+  declare -F GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null 2>&1 || return 1
+  # Missing/invalid local connectivity configuration is not transient and
+  # must not cause a second guest contact attempt.
+  GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null || return 1
+  UU_RETRY_READONLY_PROBE "$probe" "$@"
+}
+
+# A host-only check may use the configured host connectivity probe.  Guest
+# checks must not be gated by this host-side HTTP probe: each guest transport
+# performs its own bounded, target-specific connectivity check where needed.
+CHECK_GLOBAL_INTERNET_REQUIRED() {
+  case "${1:-}" in
+    chost|node-host) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+CHECK_GLOBAL_INTERNET() {
+  local timeout_seconds="${UU_GLOBAL_INTERNET_TIMEOUT:-10}"
+  [[ "$timeout_seconds" =~ ^[0-9]+$ && "$timeout_seconds" -gt 0 ]] || timeout_seconds=10
+  timeout --kill-after=2s "$timeout_seconds" \
+    wget -q --spider "${CHECK_URL:-}" >/dev/null 2>&1
+}
+
+# Wait for bootup / reboot
+# Container
+WAIT_FOR_BOOTUP_LXC () {
+  MAX_RETRIES=10
+  COUNT=1
+  sleep "$LXC_START_DELAY"
+  while [ $COUNT -le $MAX_RETRIES ]; do
+    if timeout 10 pct exec "$CONTAINER" -- sh -c "exit" >/dev/null 2>&1; then
+      break
+    else
+      sleep "$LXC_START_DELAY"
+    fi
+    COUNT=$((COUNT+1))
+  done
+  if [ $COUNT -gt $MAX_RETRIES ]; then
+    return 1
+  fi
+}
+
+WAIT_FOR_QGA () {
+  local max_wait=300 interval=5 probe_timeout=3 started_at now elapsed remaining
+  started_at=$(date +%s)
+  if [[ "${DEBUG:-false}" == true ]]; then
+    echo -e "${OR}⏳ Waiting for QEMU Guest Agent on VM $VM${CL}"
+  fi
+  while :; do
+    if timeout "$probe_timeout" qm agent "$VM" ping >/dev/null 2>&1; then
+      now=$(date +%s)
+      elapsed=$((now - started_at))
+      if [[ "${DEBUG:-false}" == true ]]; then
+        echo -e "${GR}✅ QEMU Guest Agent ready after ${elapsed} seconds${CL}"
+      fi
+      return 0
+    fi
+    now=$(date +%s)
+    elapsed=$((now - started_at))
+    if [[ "${DEBUG:-false}" == true ]]; then
+      echo "QGA readiness probe failed for VM $VM after ${elapsed} seconds"
+    fi
+    (( elapsed >= max_wait )) && break
+    remaining=$((max_wait - elapsed))
+    sleep "$(( remaining < interval ? remaining : interval ))"
+  done
+  echo -e "${RD}❌ QEMU Guest Agent did not become ready within ${max_wait} seconds${CL}"
+  return 1
+}
+
+## HOST ##
+# Resolve a cluster member's stable node name before attempting SSH.  HOSTS is
+# intentionally kept as the corosync ring address list for the existing
+# transport path, but status identity must not change when a node is offline.
+CLUSTER_HOST_NODE () {
+  local host="$1"
+  if declare -f cluster_target_node_for_host >/dev/null 2>&1; then
+    cluster_target_node_for_host "$host"
+    return $?
+  fi
+  [[ -f /etc/pve/corosync.conf ]] || return 5
+  awk -v address="$host" '
+    /^[[:space:]]*node[[:space:]]*\{/ { in_node=1; name=""; ring0=""; next }
+    in_node && /^[[:space:]]*name[[:space:]]*:/ { name=$2; next }
+    in_node && /^[[:space:]]*ring0_addr[[:space:]]*:/ { ring0=$2; next }
+    in_node && /^[[:space:]]*\}/ {
+      if (ring0 == address && name != "") {
+        matches++
+        if (matches == 1) result=name
+      }
+      in_node=0
+    }
+    END {
+      if (matches == 1) print result
+      else exit 1
+    }
+  ' /etc/pve/corosync.conf
+}
+
+# Host Check Start
+HOST_IS_LOCAL () {
+  local candidate="$1"
+  if declare -f cluster_target_node_is_local >/dev/null 2>&1; then
+    cluster_target_node_is_local "$candidate"
+    return $?
+  fi
+  local local_node
+  local_node=$(hostname -s 2>/dev/null || hostname) || return 2
+  [[ -n "$local_node" ]] || return 2
+  [[ "${candidate,,}" == "${local_node,,}" ]]
+}
+
+# Bound only the remote setup/transfer operations used while preparing a
+# cluster host check.  ConnectTimeout limits TCP connection establishment, but
+# it does not stop an SSH/SCP command that connected and then stopped
+# responding (for example an offline cluster fixture with a stale route).
+CHECK_REMOTE_SSH () {
+  timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh "${INTERNAL_SSH_ARGS[@]}" "$@"
+}
+
+CHECK_REMOTE_SCP () {
+  local scp_args=()
+  if [[ -n "${INTERNAL_SSH_IDENTITY_FILE:-}" ]]; then scp_args=(-o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes -i "$INTERNAL_SSH_IDENTITY_FILE"); fi
+  timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" scp "${scp_args[@]}" "$@"
+}
+
+# A remote check contains the complete read-only host/guest inspection.  The
+# timeout for that inspection is applied inside the remote wrapper.  The SSH
+# session itself gets a separate, slightly longer wrapper budget so the
+# status-model finalization and completion marker can still run after an
+# inner timeout.
+CHECK_REMOTE_JOB_SSH () {
+  local job_timeout="${UU_CHECK_REMOTE_JOB_TIMEOUT:-300}"
+  local wrapper_timeout="${UU_CHECK_REMOTE_WRAPPER_TIMEOUT:-$((job_timeout + 60))}"
+  timeout "$wrapper_timeout" ssh "${INTERNAL_SSH_ARGS[@]}" "$@"
+}
+
+# Stage only the VM SSH context belonging to one remote cluster node.  Global
+# checks run from a streamed check script, so relying on the worker's
+# persistent /etc/ultimate-updater/VMs or internal-ssh.conf silently loses
+# controller-side SSH configuration.  Every failure is recorded for the
+# affected VM(s) before the remote check is allowed to start.
+CHECK_HOST_STAGE_VM_SSH_CONTEXT() {
+  local node="$1" host="$2" port="$3" remote_dir="$4"
+  local inventory vm_id vm_name profile filtered_config stage_message
+  local index failure_index need_profiles=false
+  local -a vm_ids=() vm_names=()
+  inventory=$(cluster_target_vm_inventory_for_node "$node") || {
+    STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error \
+      REMOTE_VM_INVENTORY_UNAVAILABLE "Could not determine virtual machines owned by node $node for the remote check" "$node" "$node"
+    return 1
+  }
+  while IFS=$'\t' read -r vm_id vm_name; do
+    [[ -n "$vm_id" ]] || continue
+    vm_ids+=("$vm_id")
+    vm_names+=("${vm_name:-$vm_id}")
+  done <<< "$inventory"
+  stage_message="Could not stage VM SSH context for node $node"
+  filtered_config=$(mktemp) || {
+    STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_VM_SSH_STAGING_FAILED "$stage_message" "$node" "$node"
+    return 1
+  }
+  if ! cluster_target_stageable_helper "$INTERNAL_SSH_FILE" ||
+    ! cluster_target_write_vm_ssh_config "${INTERNAL_SSH_CONFIG_FILE:-$LOCAL_FILES/internal-ssh.conf}" \
+      "$filtered_config" "${vm_ids[@]}"; then
+    rm -f -- "$filtered_config"
+    STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_VM_SSH_STAGING_FAILED "$stage_message" "$node" "$node"
+    for index in "${!vm_ids[@]}"; do
+      STATUS_MODEL_RECORD "${vm_ids[$index]}" vm ssh false "" "" "null" "null" error VM_SSH_STAGING_FAILED \
+        "$stage_message for VM ${vm_ids[$index]}" "$node" "${vm_names[$index]}"
+    done
+    return 1
+  fi
+  if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$port" \
+      "$INTERNAL_SSH_FILE" "$host:$remote_dir/internal-ssh.sh" >/dev/null 2>&1 ||
+    ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$port" \
+      "$filtered_config" "$host:$remote_dir/internal-ssh.conf" >/dev/null 2>&1; then
+    rm -f -- "$filtered_config"
+    STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_VM_SSH_STAGING_FAILED "$stage_message" "$node" "$node"
+    for index in "${!vm_ids[@]}"; do
+      STATUS_MODEL_RECORD "${vm_ids[$index]}" vm ssh false "" "" "null" "null" error VM_SSH_STAGING_FAILED \
+        "$stage_message for VM ${vm_ids[$index]}" "$node" "${vm_names[$index]}"
+    done
+    return 1
+  fi
+  for index in "${!vm_ids[@]}"; do
+    vm_id="${vm_ids[$index]}"
+    profile="$LOCAL_FILES/VMs/$vm_id"
+    [[ -e "$profile" || -L "$profile" ]] || continue
+    if ! cluster_target_secure_stage_file "$profile"; then
+      rm -f -- "$filtered_config"
+      STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_VM_SSH_STAGING_FAILED "$stage_message" "$node" "$node"
+      for failure_index in "${!vm_ids[@]}"; do
+        STATUS_MODEL_RECORD "${vm_ids[$failure_index]}" vm ssh false "" "" "null" "null" error VM_SSH_STAGING_FAILED \
+          "$stage_message for VM ${vm_ids[$failure_index]}" "$node" "${vm_names[$failure_index]}"
+      done
+      return 1
+    fi
+    need_profiles=true
+  done
+  if [[ "$need_profiles" == true ]] &&
+    ! CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$host" -p "$port" \
+      "mkdir -p -- '$remote_dir/VMs'" >/dev/null 2>&1; then
+    rm -f -- "$filtered_config"
+    STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_VM_SSH_STAGING_FAILED "$stage_message" "$node" "$node"
+    return 1
+  fi
+  for index in "${!vm_ids[@]}"; do
+    vm_id="${vm_ids[$index]}"
+    profile="$LOCAL_FILES/VMs/$vm_id"
+    [[ -e "$profile" || -L "$profile" ]] || continue
+    if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$port" \
+        "$profile" "$host:$remote_dir/VMs/$vm_id" >/dev/null 2>&1; then
+      rm -f -- "$filtered_config"
+      STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_VM_SSH_STAGING_FAILED "$stage_message" "$node" "$node"
+    for failure_index in "${!vm_ids[@]}"; do
+      STATUS_MODEL_RECORD "${vm_ids[$failure_index]}" vm ssh false "" "" "null" "null" error VM_SSH_STAGING_FAILED \
+        "$stage_message for VM ${vm_ids[$failure_index]}" "$node" "${vm_names[$failure_index]}"
+      done
+      return 1
+    fi
+  done
+  rm -f -- "$filtered_config"
+  CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$host" -p "$port" \
+    "chmod 600 '$remote_dir/internal-ssh.sh' '$remote_dir/internal-ssh.conf'" >/dev/null 2>&1 || {
+      STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_VM_SSH_STAGING_FAILED "$stage_message" "$node" "$node"
+      return 1
+    }
+  for index in "${!vm_ids[@]}"; do
+    vm_id="${vm_ids[$index]}"
+    profile="$LOCAL_FILES/VMs/$vm_id"
+    [[ -e "$profile" || -L "$profile" ]] || continue
+    CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$host" -p "$port" \
+      "chmod 600 '$remote_dir/VMs/$vm_id'" >/dev/null 2>&1 || {
+        STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_VM_SSH_STAGING_FAILED "$stage_message" "$node" "$node"
+        for failure_index in "${!vm_ids[@]}"; do
+          STATUS_MODEL_RECORD "${vm_ids[$failure_index]}" vm ssh false "" "" "null" "null" error VM_SSH_STAGING_FAILED \
+            "$stage_message for VM ${vm_ids[$failure_index]}" "$node" "${vm_names[$failure_index]}"
+        done
+        return 1
+      }
+  done
+  return 0
+}
+
+# Keep remote artifact diagnostics in the job log without exposing command
+# output, credentials, or SSH material.  Normal successful runs stay quiet;
+# DEBUG or a retrieval failure includes the complete correlation data.
+REMOTE_STATUS_DIAGNOSTICS () {
+  local level="$1" node="$2" host="$3" run_dir="$4" done_file="$5" status_path="$6"
+  local done_found="$7" done_value="$8" status_found="$9" status_size="${10}"
+  local completion_transport_rc="${11}" status_transport_rc="${12}" json_result="${13}" cleanup_state="${14}" classification="${15}"
+  local diagnostic_found="${16}" diagnostic_size="${17}" diagnostic_transport_rc="${18}"
+  # Retrieval/correlation details are internal diagnostics.  A failed target
+  # is reported separately by REMOTE_STATUS_FAILURE_SUMMARY; do not expose
+  # transport and artifact metadata in the normal user log.
+  [[ "${DEBUG:-false}" == true ]] || return 0
+  printf 'Remote status diagnostics: node=%s host=%s run=%s remote_dir=%s completion=%s completion_found=%s remote_rc=%s status_file=%s status_found=%s status_size=%s completion_transport_rc=%s status_transport_rc=%s json=%s classification=%s diagnostic_found=%s diagnostic_size=%s diagnostic_transport_rc=%s cleanup=%s\n' \
+    "$node" "$host" "$(basename -- "$run_dir")" "$run_dir" "$done_file" \
+    "$done_found" "${done_value:-unknown}" "$status_path" "$status_found" \
+    "$status_size" "$completion_transport_rc" "$status_transport_rc" "$json_result" "$classification" \
+    "$diagnostic_found" "$diagnostic_size" "$diagnostic_transport_rc" "$cleanup_state"
+}
+
+# A remote status file can be valid and still describe a failed target.  Keep
+# the remote RC authoritative, but surface those target-level errors in the
+# central log instead of leaving the operator with only "remote rc=1".
+REMOTE_STATUS_FAILURE_SUMMARY () {
+  local status_file="$1" node="$2"
+  [[ "${DEBUG:-false}" == true ]] || return 0
+  [[ -s "$status_file" ]] || return 0
+  python3 - "$status_file" "$node" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(0)
+
+for target in payload.get("targets", []):
+    error = target.get("error")
+    if not isinstance(error, dict):
+        continue
+    target_id = target.get("id", "unknown")
+    target_name = target.get("name") or target_id
+    code = error.get("code") or "CHECK_FAILED"
+    message = error.get("message") or "remote target check failed"
+    print(f"Remote check target {target_id} ({target_name}) failed: {code} - {message}")
+PY
+}
+
+HOST_CHECK_START () {
+  USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
+  local host_selected=true host_id host_node host_only_scope=false host_count=0 host_eligible_ids=""
+  for host in $HOSTS; do host_count=$((host_count + 1)); done
+  REMOTE_TRACE "step=host_candidates count=$host_count"
+  for host in $HOSTS; do
+    REMOTE_TRACE "step=host_candidate host=host:$(CLUSTER_HOST_NODE "$host")"
+  done
+  if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
+    host_eligible_ids="$(for host in $HOSTS; do printf 'host:%s ' "$(CLUSTER_HOST_NODE "$host")"; done)"
+    UU_FILTER_SCOPE=check UU_FILTER_ELIGIBLE_IDS="$host_eligible_ids" export UU_FILTER_SCOPE UU_FILTER_ELIGIBLE_IDS
+  fi
+  for HOST in $HOSTS; do
+    host_selected=true
+    host_only_scope=false
+    host_node=$(CLUSTER_HOST_NODE "$HOST") || {
+      CHECK_FAILURE=1
+      echo -e "${RD:-}❌ Could not determine the canonical node identity for $HOST${CL:-}" >&2
+      continue
+    }
+    host_id="host:$host_node"
+    REMOTE_TRACE "host=$host_id step=host_loop_enter"
+    if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
+      # Guest checks below intentionally reuse UU_FILTER_ELIGIBLE_IDS for
+      # their own scope. Keep host eligibility stable across those calls.
+      TARGET_SELECTION_ALLOWS check "host:$(CLUSTER_HOST_NODE "$HOST")" "$host_eligible_ids" || host_selected=false
+      if [[ "$host_selected" != true ]] &&
+        ! TARGET_SELECTION_GUEST_ONLY_REQUIRES_HOST check "$host_id"; then
+        continue
+      fi
+      if [[ "$host_selected" == true ]] &&
+        TARGET_SELECTION_HAS_HOST_ONLY check &&
+        ! TARGET_SELECTION_HAS_GUEST_ONLY check; then
+        host_only_scope=true
+      fi
+    fi
+    if HOST_IS_LOCAL "$host_node"; then
+      REMOTE_TRACE "host=$host_id step=host_local_or_remote mode=local"
+      [[ "$host_selected" == true ]] || export UU_INTERNAL_SKIP_HOST_TARGET=true
+      [[ "$host_selected" == true ]] && CHECK_HOST_ITSELF
+      if [[ "$host_only_scope" != true && "$WITH_LXC" == true ]]; then CONTAINER_CHECK_START; fi
+      if [[ "$host_only_scope" != true && "$WITH_VM" == true ]]; then VM_CHECK_START; fi
+      unset UU_INTERNAL_SKIP_HOST_TARGET
+    else
+      local host_local_rc=$?
+      if [[ "$host_local_rc" -eq 2 ]]; then
+        CHECK_FAILURE=1
+        echo -e "${RD:-}❌ Could not determine the local node identity; refusing remote host dispatch for $host_node${CL:-}" >&2
+        continue
+      fi
+      REMOTE_TRACE "host=$host_id step=host_local_or_remote mode=remote"
+      [[ "$host_selected" == true ]] || export UU_INTERNAL_SKIP_HOST_TARGET=true
+      [[ "$host_only_scope" == true ]] && export UU_INTERNAL_SKIP_GUEST_TARGETS=true
+      REMOTE_TRACE "host=$host_id step=check_host_call"
+      if ! CHECK_HOST "$HOST"; then
+        CHECK_FAILURE=1
+      fi
+      unset UU_INTERNAL_SKIP_HOST_TARGET
+      unset UU_INTERNAL_SKIP_GUEST_TARGETS
+    fi
+  done
+}
+
+# Host Check
+CHECK_HOST () {
+  local HOST=$1 remote_check_dir remote_status remote_status_file remote_done_file
+  local remote_apt_count remote_apt_count_shell remote_rpm_count remote_cluster_target
+  local remote_done_value remote_status_attempt HOST_NODE HOST_ID remote_done_error_file remote_status_error_file remote_diagnostics_error_file
+  local remote_diagnostics_file remote_diagnostics_local_file remote_diagnostics_attempt
+  local remote_done_found=false remote_done_transport_rc=0 remote_status_transport_rc=0
+  local remote_diagnostics_found=false remote_diagnostics_size=0 remote_diagnostics_transport_rc=0
+  local remote_status_found=false remote_status_size=0 remote_json_result=not-checked
+  local remote_node_status_ok=false
+  local remote_job_timeout="${UU_CHECK_REMOTE_JOB_TIMEOUT:-300}"
+  local remote_cleanup_state=pending remote_diag_level=success remote_failure_class=none
+  local remote_guest_helper_env=""
+  HOST_NODE=$(CLUSTER_HOST_NODE "$HOST")
+  REMOTE_TRACE "host=host:$HOST_NODE step=check_host_enter"
+  CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_START node=$HOST_NODE host=$HOST"
+  if ! INTERNAL_SSH_RESOLVE_NODE "$HOST_NODE" "$HOST" "$SSH_PORT"; then
+    CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=1 phase=resolve"
+    return 1
+  fi
+  if [[ "${INTERNAL_SSH_ENABLED:-true}" != true ]]; then
+    CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=1 phase=disabled"
+    return 1
+  fi
+  HOST="${INTERNAL_SSH_HOST:-$HOST}"; SSH_PORT="${INTERNAL_SSH_PORT:-$SSH_PORT}"
+  INTERNAL_SSH_USE_IDENTITY
+  HOST_ID="host:$HOST_NODE"
+  # The central shell PID alone is not a sufficient remote-job identity when
+  # checks overlap or are retried.  Keep the artifact private to this one
+  # dispatch and let the remote wrapper signal completion explicitly.
+  remote_check_dir="/tmp/ultimate-updater-check-${$}-${RANDOM}-${RANDOM}"
+  remote_apt_count="$remote_check_dir/apt-count.py"
+  remote_apt_count_shell="$remote_check_dir/apt-count.sh"
+  remote_rpm_count="$remote_check_dir/rpm-count.py"
+  remote_cluster_target="$remote_check_dir/cluster-target.sh"
+  remote_done_file="$remote_check_dir/completed"
+  remote_runtime_env=""
+  remote_status_env=""
+  [[ "${UU_INTERNAL_SKIP_HOST_TARGET:-false}" == true ]] && remote_status_env=" UU_INTERNAL_SKIP_HOST_TARGET=true"
+  remote_status_validation=""
+  remote_status_file="/tmp/ultimate-updater-remote-status-$$-$RANDOM.json"
+  remote_diagnostics_file="$remote_check_dir/status-diagnostics"
+  remote_diagnostics_local_file="/tmp/ultimate-updater-remote-diagnostics-$$-$RANDOM.log"
+  remote_done_error_file="${remote_status_file}.completion.err"
+  remote_status_error_file="${remote_status_file}.status.err"
+  remote_diagnostics_error_file="${remote_status_file}.diagnostics.err"
+  if ! CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "mkdir -p '$remote_check_dir'" ||
+    ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$LOCAL_FILES/update.conf" "$HOST:$remote_check_dir/update.conf" >/dev/null 2>&1 ||
+    ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$TAG_FILTER_FILE" "$HOST:$remote_check_dir/tag-filter.sh" >/dev/null 2>&1; then
+    CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+    echo -e "${RD}Could not prepare matching check helper on remote host $HOST${CL}"
+    STATUS_MODEL_RECORD "$HOST_ID" host ssh false "" "" "null" "null" offline SSH_UNREACHABLE "Could not prepare remote check" "$HOST_NODE"
+    CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=1 phase=prepare"
+    return 1
+  fi
+  if [[ "${USE_INTERNAL_TARGET_SELECTION:-false}" == true && -f "${TARGET_SELECTION_SCRIPT:-}" ]]; then
+    if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$TARGET_SELECTION_SCRIPT" "$HOST:$remote_check_dir/target-selection.sh" >/dev/null 2>&1; then
+      CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+      echo -e "${RD}Could not prepare remote target selection helper on host $HOST${CL}"
+      return 1
+    fi
+    if [[ -f "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" ]] &&
+      ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" "$HOST:$remote_check_dir/target-selection.json" >/dev/null 2>&1; then
+      CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+      echo -e "${RD}Could not prepare remote target selection state on host $HOST${CL}"
+      return 1
+    fi
+    remote_status_env=" UU_TARGET_SELECTION_SCRIPT='$remote_check_dir/target-selection.sh' UU_TARGET_SELECTION_FILE='$remote_check_dir/target-selection.json'$remote_status_env"
+  fi
+  REMOTE_TRACE "host=host:$HOST_NODE step=helper_prepare rc=0"
+  if [[ -f "$TARGET_RUNTIME_FILE" ]]; then
+    if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$TARGET_RUNTIME_FILE" "$HOST:$remote_check_dir/target-runtime.sh" >/dev/null 2>&1; then
+      CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+      echo -e "${RD}Could not prepare target runtime helper on remote host $HOST${CL}"
+      STATUS_MODEL_RECORD "$HOST_ID" host ssh false "" "" "null" "null" offline SSH_UNREACHABLE "Could not prepare remote target runtime" "$HOST_NODE"
+      CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=1 phase=prepare-target-runtime"
+      return 1
+    fi
+    if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" \
+      "$LOCAL_FILES/apt-count.py" "$HOST:$remote_apt_count" >/dev/null 2>&1 ||
+      ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" \
+      "$LOCAL_FILES/apt-count.sh" "$HOST:$remote_apt_count_shell" >/dev/null 2>&1 ||
+      ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" \
+      "$LOCAL_FILES/rpm-count.py" "$HOST:$remote_rpm_count" >/dev/null 2>&1; then
+      CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+      echo -e "${RD}Could not prepare package count helpers on remote host $HOST${CL}"
+      return 1
+    fi
+    remote_runtime_env=" TARGET_RUNTIME_FILE='$remote_check_dir/target-runtime.sh' APT_COUNT_SCRIPT='$remote_apt_count' APT_COUNT_SHELL_SCRIPT='$remote_apt_count_shell' RPM_COUNT_SCRIPT='$remote_rpm_count'"
+  fi
+  remote_status_env=" LOCAL_FILES='$remote_check_dir' CONFIG_FILE='$remote_check_dir/update.conf' CLUSTER_TARGET_FILE='$remote_cluster_target' TAG_OUTPUT=false"
+  if [[ -f "$STATUS_MODEL_SCRIPT" ]]; then
+    if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$STATUS_MODEL_SCRIPT" "$HOST:$remote_check_dir/status-model.sh" >/dev/null 2>&1; then
+      CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+      echo -e "${RD}Could not prepare matching status helper on remote host $HOST${CL}"
+      STATUS_MODEL_RECORD "$HOST_ID" host ssh false "" "" "null" "null" offline SSH_UNREACHABLE "Could not prepare remote status helper" "$HOST_NODE"
+      CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=1 phase=prepare-status-helper"
+      return 1
+    fi
+    # Remote workers contribute records to the central summary.  Their local
+    # filter banner is an execution detail and must not be repeated once per
+    # worker in the user's job output.
+    remote_status_env+=" STATUS_MODEL_NODE='$HOST_NODE' STATUS_MODEL_SCRIPT='$remote_check_dir/status-model.sh' STATUS_MODEL_FILE='$remote_check_dir/status.json' STATUS_MODEL_RECORD_FILE='$remote_check_dir/status.records' STATUS_MODEL_DIAGNOSTICS_FILE='$remote_diagnostics_file'"
+    if [[ "${USE_INTERNAL_TARGET_SELECTION:-false}" == true && -f "${TARGET_SELECTION_SCRIPT:-}" ]]; then
+      remote_status_env=" UU_TARGET_SELECTION_SCRIPT='$remote_check_dir/target-selection.sh' UU_TARGET_SELECTION_FILE='$remote_check_dir/target-selection.json'$remote_status_env"
+    fi
+    [[ "${UU_INTERNAL_SKIP_HOST_TARGET:-false}" == true ]] && remote_status_env=" UU_INTERNAL_SKIP_HOST_TARGET=true$remote_status_env"
+    [[ "${UU_INTERNAL_SKIP_GUEST_TARGETS:-false}" == true ]] && remote_status_env=" UU_CHECK_SCOPE=host$remote_status_env"
+    remote_status_validation=" if [[ \"\$remote_rc\" -eq 0 && ! -s '$remote_check_dir/status.json' ]]; then remote_rc=86; elif [[ \"\$remote_rc\" -eq 0 ]] && ! python3 -c 'import json,sys; payload=json.load(open(sys.argv[1], encoding=\"utf-8\")); assert isinstance(payload, dict) and isinstance(payload.get(\"targets\"), list)' '$remote_check_dir/status.json'; then remote_rc=87; fi;"
+  fi
+  if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" \
+      "$CLUSTER_TARGET_FILE" "$HOST:$remote_cluster_target" >/dev/null 2>&1; then
+    CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+    STATUS_MODEL_RECORD "$HOST_ID" host ssh true "" "" "null" "null" error REMOTE_HELPER_TRANSFER_FAILED \
+      "Could not transfer cluster target helper to $HOST_NODE" "$HOST_NODE"
+    CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=1 phase=prepare-cluster-target"
+    return 1
+  fi
+  if ! CHECK_HOST_STAGE_VM_SSH_CONTEXT "$HOST_NODE" "$HOST" "$SSH_PORT" "$remote_check_dir"; then
+    CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+    CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=1 phase=prepare-vm-ssh"
+    return 1
+  fi
+  remote_guest_helper_env=" INTERNAL_SSH_FILE='$remote_check_dir/internal-ssh.sh' INTERNAL_SSH_CONFIG_FILE='$remote_check_dir/internal-ssh.conf'"
+  [[ "${UU_REMOTE_TRACE:-false}" == true ]] && remote_status_env=" UU_REMOTE_TRACE=true$remote_status_env"
+  [[ "${UU_WINDOWS_HISTORY_ONLY:-false}" == true ]] && remote_status_env=" UU_WINDOWS_HISTORY_ONLY=true$remote_status_env"
+  REMOTE_TRACE "host=host:$HOST_NODE step=helper_copy rc=0"
+  # Preserve the scheduler context on the remote worker.  Read-only checks
+  # intentionally use initial-inventory; explicitly selected normal checks
+  # use scheduler.  The separate marker is required for notification policy
+  # and must not be inferred from the source alone.
+  case "${UU_JOB_SOURCE:-}" in
+    initial-inventory|scheduler)
+      remote_status_env=" UU_JOB_SOURCE=${UU_JOB_SOURCE} REMOTE_JOB_SOURCE=${UU_JOB_SOURCE}$remote_status_env"
+      ;;
+  esac
+  [[ "${UU_JOB_SOURCE:-}" == initial-inventory ]] &&
+    remote_status_env=" REMOTE_INITIAL_INVENTORY=true$remote_status_env"
+  [[ "${UU_SCHEDULED_CHECK:-false}" == true ]] &&
+    remote_status_env=" UU_SCHEDULED_CHECK=true$remote_status_env"
+  [[ "${UU_NONINTERACTIVE:-false}" == true ]] &&
+    remote_status_env=" UU_NONINTERACTIVE=true$remote_status_env"
+  [[ "${UU_API_ACTION:-}" == check-all ]] &&
+    remote_status_env=" UU_API_ACTION=check-all$remote_status_env"
+  # Stage guest-specific helpers with the remote worker. The check script
+  # itself is streamed via stdin, so using helpers already installed on the
+  # remote node could mix versions during a cluster-wide check.
+  if [[ -f "$QGA_EXEC_SCRIPT" ]]; then
+    if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" \
+      "$QGA_EXEC_SCRIPT" "$HOST:$remote_check_dir/qga-guest-exec.sh" >/dev/null 2>&1; then
+      CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 \
+        "$HOST" -p "$SSH_PORT" \
+        "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+      echo -e "${RD}Could not prepare QGA helper on remote host $HOST${CL}"
+      STATUS_MODEL_RECORD "$HOST_ID" host ssh true "" "" "null" "null" error \
+        REMOTE_HELPER_TRANSFER_FAILED \
+        "Could not transfer qga-guest-exec.sh to $HOST_NODE" "$HOST_NODE"
+      return 1
+    fi
+    remote_guest_helper_env+=" UU_QGA_EXEC_SCRIPT='$remote_check_dir/qga-guest-exec.sh'"
+  fi
+
+  if [[ -f "$WINDOWS_UPDATE_FILE" ]]; then
+    if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" \
+      "$WINDOWS_UPDATE_FILE" "$HOST:$remote_check_dir/windows-update.sh" >/dev/null 2>&1; then
+      CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 \
+        "$HOST" -p "$SSH_PORT" \
+        "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
+      echo -e "${RD}Could not prepare Windows helper on remote host $HOST${CL}"
+      STATUS_MODEL_RECORD "$HOST_ID" host ssh true "" "" "null" "null" error \
+        REMOTE_HELPER_TRANSFER_FAILED \
+        "Could not transfer windows-update.sh to $HOST_NODE" "$HOST_NODE"
+      return 1
+    fi
+    remote_guest_helper_env+=" WINDOWS_UPDATE_FILE='$remote_check_dir/windows-update.sh'"
+  fi
+
+  remote_runtime_env="${remote_runtime_env}${remote_guest_helper_env}"
+
+  if CHECK_REMOTE_JOB_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" \
+    "printf '%s\\n' \"REMOTE_CHECK_START node=$HOST_NODE\" >> '$remote_diagnostics_file'; UU_DEFER_NOTIFICATION=true UU_REMOTE_DEFER_STATUS_FINISH=true TAG_FILTER_FILE='$remote_check_dir/tag-filter.sh'$remote_runtime_env$remote_status_env timeout '$remote_job_timeout' bash -s -- host; remote_rc=\$?; printf '%s\\n' \"REMOTE_CHECK_RETURN node=$HOST_NODE rc=\$remote_rc\" >> '$remote_diagnostics_file'; finish_rc=0; finish_error_file='$remote_check_dir/status-finish.error'; printf '%s\\n' \"STATUS_MODEL_FINISH_START node=$HOST_NODE script=$remote_check_dir/status-model.sh file=$remote_check_dir/status.json records=$remote_check_dir/status.records\" >> '$remote_diagnostics_file'; if [[ -f '$remote_check_dir/status-model.sh' ]]; then STATUS_MODEL_NODE='$HOST_NODE'; STATUS_MODEL_FILE='$remote_check_dir/status.json'; STATUS_MODEL_RECORD_FILE='$remote_check_dir/status.records'; . '$remote_check_dir/status-model.sh'; STATUS_MODEL_FINISH >/dev/null 2>\"\$finish_error_file\" || finish_rc=\$?; else finish_rc=1; printf '%s\\n' 'status-model script missing' > \"\$finish_error_file\"; fi; finish_reason=none; if [[ -s \"\$finish_error_file\" ]]; then finish_reason=\$(tr '\\n' ' ' < \"\$finish_error_file\" | cut -c1-500); fi; finish_exists=false; [[ -s '$remote_check_dir/status.json' ]] && finish_exists=true; finish_size=0; [[ -e '$remote_check_dir/status.json' ]] && finish_size=\$(stat -c '%s' '$remote_check_dir/status.json' 2>/dev/null || printf '0'); printf '%s\\n' \"STATUS_MODEL_FINISH_END node=$HOST_NODE rc=\$finish_rc exists=\$finish_exists size=\$finish_size reason=\$finish_reason\" >> '$remote_diagnostics_file'; if [[ \"\$remote_rc\" -eq 0 && \"\$finish_rc\" -ne 0 ]]; then remote_rc=\$finish_rc; fi;$remote_status_validation printf '%s\\n' \"COMPLETION_WRITE node=$HOST_NODE rc=\$remote_rc\" >> '$remote_diagnostics_file'; printf '%s\\n' \"\$remote_rc\" > '$remote_done_file'; rm -f -- \"\$finish_error_file\"; exit \"\$remote_rc\"" < "$0"; then
+    remote_status=0
+  else
+    remote_status=$?
+  fi
+  REMOTE_TRACE "host=host:$HOST_NODE step=remote_launch rc=$remote_status"
+  CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_SSH_RETURN node=$HOST_NODE rc=$remote_status"
+  CENTRAL_REMOTE_PHASE "CENTRAL_COMPLETION_FETCH_START node=$HOST_NODE"
+  remote_done_value=""
+  for remote_status_attempt in 1 2 3; do
+    remote_done_transport_rc=0
+    remote_done_value=$(CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "cat -- '$remote_done_file'" 2>"$remote_done_error_file") || remote_done_transport_rc=$?
+    REMOTE_TRACE "host=host:$HOST_NODE step=completion_fetch attempt=$remote_status_attempt rc=$remote_done_transport_rc found=$([[ "$remote_done_value" =~ ^[0-9]+$ ]] && echo true || echo false)"
+    if [[ "$remote_done_value" =~ ^[0-9]+$ ]]; then
+      remote_done_found=true
+      break
+    fi
+    sleep 0.2
+  done
+  CENTRAL_REMOTE_PHASE "CENTRAL_COMPLETION_FETCH_END node=$HOST_NODE rc=$remote_done_transport_rc found=$remote_done_found value=${remote_done_value:-unknown}"
+  REMOTE_TRACE "host=host:$HOST_NODE step=completion_fetch found=$remote_done_found rc=$remote_done_transport_rc"
+  if [[ -n "$remote_done_value" && "$remote_done_value" != "$remote_status" ]]; then
+    remote_status="$remote_done_value"
+  fi
+  REMOTE_TRACE "host=host:$HOST_NODE step=remote_rc value=${remote_done_value:-$remote_status}"
+  CENTRAL_REMOTE_PHASE "CENTRAL_STATUS_FETCH_START node=$HOST_NODE"
+  for remote_status_attempt in 1 2 3; do
+    remote_status_transport_rc=0
+    if CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$HOST:$remote_check_dir/status.json" "$remote_status_file" > /dev/null 2>"$remote_status_error_file"; then
+      remote_status_transport_rc=0
+      REMOTE_TRACE "host=host:$HOST_NODE step=status_fetch attempt=$remote_status_attempt rc=0 found=true"
+      break
+    fi
+    remote_status_transport_rc=$?
+    REMOTE_TRACE "host=host:$HOST_NODE step=status_fetch attempt=$remote_status_attempt rc=$remote_status_transport_rc"
+    [[ "$remote_status_attempt" -lt 3 ]] && sleep 0.2
+  done
+  local remote_status_file_found=false
+  [[ -e "$remote_status_file" ]] && remote_status_file_found=true
+  CENTRAL_REMOTE_PHASE "CENTRAL_STATUS_FETCH_END node=$HOST_NODE rc=$remote_status_transport_rc found=$remote_status_file_found"
+  REMOTE_TRACE "host=host:$HOST_NODE step=status_fetch found=$remote_status_file_found rc=$remote_status_transport_rc"
+  CENTRAL_REMOTE_PHASE "CENTRAL_DIAGNOSTICS_FETCH_START node=$HOST_NODE"
+  for remote_diagnostics_attempt in 1 2 3; do
+    remote_diagnostics_transport_rc=0
+    if CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$HOST:$remote_diagnostics_file" "$remote_diagnostics_local_file" > /dev/null 2>"$remote_diagnostics_error_file"; then
+      remote_diagnostics_transport_rc=0
+      REMOTE_TRACE "host=host:$HOST_NODE step=diagnostics_fetch attempt=$remote_diagnostics_attempt rc=0 found=true"
+      break
+    fi
+    remote_diagnostics_transport_rc=$?
+    REMOTE_TRACE "host=host:$HOST_NODE step=diagnostics_fetch attempt=$remote_diagnostics_attempt rc=$remote_diagnostics_transport_rc"
+    [[ "$remote_diagnostics_attempt" -lt 3 ]] && sleep 0.2
+  done
+  local remote_diagnostics_file_found=false
+  [[ -e "$remote_diagnostics_local_file" ]] && remote_diagnostics_file_found=true
+  CENTRAL_REMOTE_PHASE "CENTRAL_DIAGNOSTICS_FETCH_END node=$HOST_NODE rc=$remote_diagnostics_transport_rc found=$remote_diagnostics_file_found"
+  REMOTE_TRACE "host=host:$HOST_NODE step=diagnostics_fetch found=$remote_diagnostics_file_found rc=$remote_diagnostics_transport_rc"
+  if [[ -e "$remote_diagnostics_local_file" ]]; then
+    remote_diagnostics_found=true
+    remote_diagnostics_size=$(stat -c '%s' "$remote_diagnostics_local_file" 2>/dev/null || printf '0')
+  fi
+  if [[ -e "$remote_status_file" ]]; then
+    remote_status_found=true
+    remote_status_size=$(stat -c '%s' "$remote_status_file" 2>/dev/null || printf '0')
+  fi
+  if [[ -s "$remote_status_file" ]]; then
+    if ! STATUS_MODEL_IMPORT_FILE "$remote_status_file"; then
+      remote_json_result=invalid
+      remote_diag_level=failure
+      remote_failure_class=invalid-json
+      echo -e "${RD}$HOST_NODE ($HOST): remote check status was invalid and could not be imported.${CL}"
+      STATUS_MODEL_RECORD "$HOST_ID" host ssh true "" "" "null" "null" error REMOTE_STATUS_IMPORT_FAILED "$HOST_NODE ($HOST): remote check status was invalid and could not be imported" "$HOST_NODE"
+    else
+      remote_json_result=valid
+      REMOTE_TRACE "host=host:$HOST_NODE step=result_import rc=0"
+      if python3 - "$remote_status_file" "$HOST_NODE" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+
+node_id = f"host:{sys.argv[2]}"
+for target in payload.get("targets", []):
+    if not isinstance(target, dict):
+        continue
+    target_id = str(target.get("id") or "")
+    is_node = target_id == node_id or target.get("type") == "host" and str(target.get("node") or "") == sys.argv[2]
+    if is_node and target.get("reachable") is True and target.get("check_status") in ("ok", "updates_available"):
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+      then
+        remote_node_status_ok=true
+      fi
+      if [[ "$remote_status" -ne 0 && "${DEBUG:-false}" == true ]]; then
+        REMOTE_STATUS_FAILURE_SUMMARY "$remote_status_file" "$HOST_NODE"
+      fi
+    fi
+    rm -f -- "$remote_status_file"
+  elif [[ "$remote_status" -eq 0 ]]; then
+    remote_diag_level=failure
+    if [[ "$remote_done_found" != true ]]; then
+      if [[ "$remote_done_transport_rc" -eq 124 ]]; then
+        remote_failure_class=timeout
+      elif [[ "$remote_done_transport_rc" -ne 0 ]]; then
+        remote_failure_class=ssh-retrieval-failed
+      else
+        remote_failure_class=completion-marker-missing
+      fi
+    elif [[ "$remote_status_transport_rc" -eq 124 ]]; then
+      remote_failure_class=timeout
+    elif [[ "$remote_status_transport_rc" -ne 0 ]]; then
+      remote_failure_class=scp-retrieval-failed
+    else
+      remote_failure_class=status-file-missing
+    fi
+    echo -e "${RD}$HOST_NODE ($HOST): remote check completed but status result could not be retrieved.${CL}"
+    STATUS_MODEL_RECORD "$HOST_ID" host ssh true "" "" "null" "null" error REMOTE_STATUS_IMPORT_FAILED "$HOST_NODE ($HOST): remote check completed but status result could not be retrieved" "$HOST_NODE"
+  else
+    remote_json_result=not-retrieved
+    remote_failure_class=remote-rc-nonzero
+  fi
+  if [[ "$remote_done_found" != true ]]; then
+    remote_diag_level=failure
+    if [[ "$remote_done_transport_rc" -eq 124 ]]; then
+      remote_failure_class=timeout
+    elif [[ "$remote_done_transport_rc" -ne 0 ]]; then
+      remote_failure_class=ssh-retrieval-failed
+    else
+      remote_failure_class=completion-marker-missing
+    fi
+  fi
+  if [[ "$remote_done_found" == true && "$remote_status" -ne 0 ]]; then
+    remote_diag_level=failure
+    case "$remote_status" in
+      86) remote_failure_class=status-file-missing-after-finalization ;;
+      87) remote_failure_class=invalid-json-after-finalization ;;
+      *) remote_failure_class=remote-rc-nonzero ;;
+    esac
+  fi
+  if [[ ("${DEBUG:-false}" == true || "${UU_REMOTE_TRACE:-false}" == true) && "$remote_diagnostics_found" == true ]]; then
+    while IFS= read -r remote_diagnostic_line; do
+      [[ -n "$remote_diagnostic_line" ]] || continue
+      printf 'Remote status model: node=%s %s\n' "$HOST_NODE" "$remote_diagnostic_line"
+    done < "$remote_diagnostics_local_file"
+  elif [[ "${DEBUG:-false}" == true && "$remote_diagnostics_found" != true ]]; then
+    printf 'Remote status model diagnostics unavailable: node=%s transport_rc=%s\n' \
+      "$HOST_NODE" "$remote_diagnostics_transport_rc"
+  fi
+  REMOTE_STATUS_DIAGNOSTICS "$remote_diag_level" "$HOST_NODE" "$HOST" "$remote_check_dir" \
+    "$remote_done_file" "$remote_check_dir/status.json" "$remote_done_found" \
+    "$remote_done_value" "$remote_status_found" "$remote_status_size" \
+    "$remote_done_transport_rc" "$remote_status_transport_rc" "$remote_json_result" "$remote_cleanup_state" "$remote_failure_class" \
+    "$remote_diagnostics_found" "$remote_diagnostics_size" "$remote_diagnostics_transport_rc"
+  rm -f -- "$remote_status_file"
+  rm -f -- "$remote_diagnostics_local_file" "$remote_done_error_file" "$remote_status_error_file" "$remote_diagnostics_error_file"
+  CENTRAL_REMOTE_PHASE "CENTRAL_CLEANUP_START node=$HOST_NODE"
+  remote_cleanup_state=started
+  local remote_cleanup_rc=0
+  CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || remote_cleanup_rc=$?
+  remote_cleanup_state=completed
+  CENTRAL_REMOTE_PHASE "CENTRAL_CLEANUP_END node=$HOST_NODE rc=$remote_cleanup_rc"
+  REMOTE_STATUS_DIAGNOSTICS "$remote_diag_level" "$HOST_NODE" "$HOST" "$remote_check_dir" \
+    "$remote_done_file" "$remote_check_dir/status.json" "$remote_done_found" \
+    "$remote_done_value" "$remote_status_found" "$remote_status_size" \
+    "$remote_done_transport_rc" "$remote_status_transport_rc" "$remote_json_result" "$remote_cleanup_state" "$remote_failure_class" \
+    "$remote_diagnostics_found" "$remote_diagnostics_size" "$remote_diagnostics_transport_rc"
+  if [[ "$remote_status" -ne 0 && "$remote_node_status_ok" != true ]]; then
+    STATUS_MODEL_RECORD "$HOST_ID" host ssh true "" "" "null" "null" error REMOTE_CHECK_FAILED "$HOST_NODE ($HOST): remote check exited with $remote_status" "$HOST_NODE"
+  fi
+  REMOTE_TRACE "host=host:$HOST_NODE step=result_emitted value=$remote_node_status_ok"
+  CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=$remote_status phase=complete cleanup_rc=$remote_cleanup_rc"
+  REMOTE_TRACE "host=host:$HOST_NODE step=check_host_exit rc=$remote_status"
+  return "$remote_status"
+}
+
+CHECK_HOST_ITSELF () {
+  STATUS_MODEL_GUEST_NAME=""
+  REBOOT_REQUIRED=false
+  local STATUS_HOST_NAME="${STATUS_MODEL_NODE:-$HOSTNAME}"
+  if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
+    STATUS_MODEL_CAPTURE_TARGET_GENERATION "host:$STATUS_HOST_NAME" || true
+  fi
+  # Counts come from a read-only structured query after refreshing only the
+  # local APT package lists.  No package installation or lifecycle action is
+  # performed by a check.
+  if ! READ_APT_UPDATE_COUNTS; then
+    STATUS_MODEL_RECORD "host:$STATUS_HOST_NAME" host local true "" apt "null" "null" error APT_COUNT_UNAVAILABLE \
+      "Could not determine APT update counts from package metadata" "$STATUS_HOST_NAME" "$STATUS_HOST_NAME"
+    return
+  fi
+  if [[ $SECURITY_APT_UPDATES != 0 ]]; then SECURITY_UPDATES_AVALABLE=true; fi
+  if [[ -f /var/run/reboot-required || -f /var/run/reboot-required.pkgs ]] ||
+    HOST_KERNEL_REBOOT_REQUIRED; then
+    REBOOT_REQUIRED=true
+  fi
+  if [[ $SECURITY_APT_UPDATES != 0 || $NORMAL_APT_UPDATES != 0 || $REBOOT_REQUIRED == true ]]; then
+    echo -e "\n${BL}Host${CL} : ${GN}$HOSTNAME${CL}"
+  fi
+  if [[ $REBOOT_REQUIRED == true ]]; then echo -e "${OR} Reboot required${CL}"; fi
+  local HOST_UPDATES=$((SECURITY_APT_UPDATES + NORMAL_APT_UPDATES))
+  local HOST_STATUS=ok
+  [[ "$HOST_UPDATES" -gt 0 || "$REBOOT_REQUIRED" == true ]] && HOST_STATUS=updates_available
+  local HOST_OS
+  HOST_OS=$(awk -F= '/^PRETTY_NAME=/{gsub(/^"|"$/, "", $2); print $2; exit}' /etc/os-release 2>/dev/null)
+  if [[ "$HOST_UPDATES" -gt 0 || "$REBOOT_REQUIRED" == true ]]; then
+    PRINT_UPDATE_SPLIT "$NORMAL_APT_UPDATES" "$SECURITY_APT_UPDATES"
+  fi
+  # STATUS_MODEL_RECORD is positional: error code, error message, node,
+  # display name, normal count, security count.  Keep the host name in both
+  # identity positions so the split is not shifted during serialization.
+  STATUS_MODEL_RECORD "host:$STATUS_HOST_NAME" host local true "${HOST_OS:-unknown}" apt "$HOST_UPDATES" "${REBOOT_REQUIRED:-false}" "$HOST_STATUS" "" "" "$STATUS_HOST_NAME" "$STATUS_HOST_NAME" "$NORMAL_APT_UPDATES" "$SECURITY_APT_UPDATES" "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+}
+
+# Proxmox kernel packages can install a new bootable kernel without leaving
+# Debian's /var/run/reboot-required marker.  Compare the currently running
+# kernel with the newest kernel selected by proxmox-boot-tool.  Respect an
+# explicit manual kernel selection; it is an intentional administrator choice.
+HOST_KERNEL_REBOOT_REQUIRED () {
+  local current_kernel newest_kernel manual_kernels automatic_kernels candidates kernel
+  current_kernel=$(uname -r 2>/dev/null || true)
+  [[ -n "$current_kernel" ]] || return 1
+
+  if command -v proxmox-boot-tool >/dev/null 2>&1; then
+    manual_kernels=$(proxmox-boot-tool kernel list 2>/dev/null | awk '
+      /Manually selected kernels:/ {section="manual"; next}
+      /Automatically selected kernels:/ {section="automatic"; next}
+      section == "manual" && $1 ~ /^[0-9].*-pve$/ {print $1}
+    ')
+    automatic_kernels=$(proxmox-boot-tool kernel list 2>/dev/null | awk '
+      /Manually selected kernels:/ {section="manual"; next}
+      /Automatically selected kernels:/ {section="automatic"; next}
+      section == "automatic" && $1 ~ /^[0-9].*-pve$/ {print $1}
+    ')
+    if [[ -n "$manual_kernels" ]]; then
+      candidates=$manual_kernels
+    else
+      candidates=$automatic_kernels
+    fi
+  else
+    candidates=$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*-pve' -printf '%f\n' 2>/dev/null |
+      sed 's/^vmlinuz-//')
+  fi
+
+  while IFS= read -r kernel; do
+    [[ -n "$kernel" && -e "/boot/vmlinuz-$kernel" ]] || continue
+    if [[ -z "$newest_kernel" ]] || dpkg --compare-versions "$kernel" gt "$newest_kernel"; then
+      newest_kernel=$kernel
+    fi
+  done <<< "$candidates"
+
+  [[ -n "$newest_kernel" && "$newest_kernel" != "$current_kernel" ]]
+}
+
+## Container ##
+# Container Check Start
+CONTAINER_CHECK_START () {
+  USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
+  local lifecycle_failure=0 lifecycle_message resolved_guest_name
+  # Get the list of containers
+  CONTAINERS=$(pct list | tail -n +2 | cut -f1 -d' ')
+  if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
+    UU_FILTER_SCOPE=check UU_FILTER_ELIGIBLE_IDS="$CONTAINERS" export UU_FILTER_SCOPE UU_FILTER_ELIGIBLE_IDS
+  fi
+  # Loop through the containers
+  if ! [[ -d $LOCAL_FILES/temp/ ]]; then mkdir $LOCAL_FILES/temp/; fi
+  for CONTAINER in $CONTAINERS; do
+    if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && ! TARGET_SELECTION_ALLOWS check "$CONTAINER" "$CONTAINERS"; then
+      continue
+    elif guest_id_matches "$EXCLUDED" "$CONTAINER"; then
+      continue
+    elif [[ "$ONLY" != "" ]] && ! guest_id_matches "$ONLY" "$CONTAINER"; then
+      continue
+    elif (pct config "$CONTAINER" | grep template >/dev/null 2>&1); then
+      continue
+    else
+      # Resolve display metadata for this target before any record is written.
+      # The global name variable is deliberately reset for every container so
+      # a stopped or unreadable guest cannot inherit the previous guest name.
+      resolved_guest_name=""
+      STATUS_MODEL_GUEST_NAME="$CONTAINER"
+      if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+        resolved_guest_name=$(cluster_target_guest_name "$CONTAINER" 2>/dev/null || true)
+        [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+      fi
+      if ! STATUS=$(timeout 10 pct status "$CONTAINER" 2>/dev/null); then
+        echo -e "${RD}Could not read state for LXC $CONTAINER; recording an unavailable check${CL}"
+        STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" error PROXMOX_STATUS_UNAVAILABLE \
+          "Could not read state for LXC $CONTAINER" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        continue
+      fi
+      if [[ "$STATUS" == "status: stopped" && "${INITIAL_INVENTORY:-false}" == true ]]; then
+        STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked STOPPED_READ_ONLY "LXC $CONTAINER is stopped; initial inventory did not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      elif [[ "$STATUS" == "status: stopped" ]]; then
+        if [[ "$STOPPED" != true ]]; then
+          STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked STOPPED_READ_ONLY \
+            "LXC $CONTAINER is stopped; configured check does not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+          continue
+        fi
+        # Start the container
+        RUN_PROXMOX_COMMAND pct start "$CONTAINER"
+        if WAIT_FOR_BOOTUP_LXC; then
+          if ! CHECK_CONTAINER "$CONTAINER"; then
+            CHECK_FAILURE=1
+          fi
+        else
+          echo -e "${RD}Skipping LXC $CONTAINER because it did not become reachable${CL}"
+        fi
+        # Restore the original stopped state and propagate failures instead of
+        # presenting a successful check with a changed guest lifecycle.
+        if ! RUN_PROXMOX_COMMAND pct shutdown "$CONTAINER" --timeout 60 --forceStop 1; then
+          lifecycle_failure=1
+          lifecycle_message="Could not restore stopped state for LXC $CONTAINER"
+          echo -e "${RD}LXC $CONTAINER lifecycle restore failed; check is not successful${CL}"
+        elif [[ "$(timeout 10 pct status "$CONTAINER" 2>/dev/null)" != "status: stopped" ]]; then
+          lifecycle_failure=1
+          lifecycle_message="LXC $CONTAINER did not return to stopped state"
+          echo -e "${RD}$lifecycle_message${CL}"
+        fi
+        if [[ "$lifecycle_failure" -ne 0 ]]; then
+          STATUS_MODEL_GUEST_NAME="$CONTAINER"
+          if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+            resolved_guest_name=$(cluster_target_guest_name "$CONTAINER" 2>/dev/null || true)
+            [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+          fi
+          STATUS_MODEL_RECORD "$CONTAINER" lxc pct true "" "" "null" "null" error LIFECYCLE_RESTORE_FAILED "$lifecycle_message" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+          CHECK_FAILURE=1
+        fi
+      elif [[ "$STATUS" == "status: running" ]]; then
+        if [[ "$RUNNING" == true ]]; then
+          if ! CHECK_CONTAINER "$CONTAINER"; then
+            CHECK_FAILURE=1
+          fi
+        else
+          STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked RUNNING_DISABLED \
+            "LXC $CONTAINER is running; configured check does not check it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        fi
+      else
+        STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" error CHECK_STATE \
+          "Unsupported LXC state for $CONTAINER: $STATUS" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      fi
+    fi
+  done
+  rm -rf $LOCAL_FILES/temp/temp
+}
+
+# Container Check
+CHECK_CONTAINER_FAILURE() {
+  local message="${1:-LXC check command failed}"
+  STATUS_MODEL_RECORD "$CONTAINER" lxc pct true "${OS:-unknown}" "" "null" "null" error CHECK_COMMAND_FAILED "$message"
+  CHECK_FAILURE=1
+  return 1
+}
+
+GUEST_CONNECTIVITY_FAILURE() {
+  local kind="$1" target="$2"
+  local message="${3:-Internet connectivity check failed for $kind $target}"
+  local transport="${4:-pct}"
+  if [[ "${INITIAL_INVENTORY:-false}" == true ]]; then
+    STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
+      not_checked NETWORK_UNAVAILABLE "$message; package check skipped" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "${STATUS_MODEL_GUEST_NAME:-}"
+    return 0
+  fi
+  STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
+    error CONNECTIVITY_FAILED "$message; package check skipped" \
+    "${STATUS_MODEL_NODE:-$HOSTNAME}" "${STATUS_MODEL_GUEST_NAME:-}"
+  CHECK_FAILURE=1
+  return 1
+}
+
+CHECK_CONTAINER () {
+  if [[ -n "${1:-}" ]]; then
+    CONTAINER=$1
+  elif [[ "$RDU" == true && -f "${UU_TEMP_STATE_DIR:-$LOCAL_FILES/temp}/var" ]]; then
+    CONTAINER=$(awk -F'"' '/^CONTAINER=/ {print $2}' "${UU_TEMP_STATE_DIR:-$LOCAL_FILES/temp}/var")
+  fi
+  if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
+    STATUS_MODEL_CAPTURE_TARGET_GENERATION "$CONTAINER" || true
+  fi
+  local CONTAINER_UPDATES=0 CONTAINER_NORMAL_UPDATES=null CONTAINER_SECURITY_UPDATES=null
+  local OS_VERSION="" OS_RELEASE="" OS_RELEASE_ID="" OS_RELEASE_PRETTY="" OS_DISPLAY=""
+  local CONTAINER_STATUS=ok CONTAINER_REBOOT=false pct_config_error resolved_guest_name
+  STATUS_MODEL_GUEST_NAME="$CONTAINER"
+  if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+    resolved_guest_name=$(cluster_target_guest_name "$CONTAINER" 2>/dev/null || true)
+    [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+  fi
+  if ! mkdir -p -- "$LOCAL_FILES/temp"; then
+    CHECK_CONTAINER_FAILURE "Could not initialize temporary LXC check directory for $CONTAINER"
+    return
+  fi
+  if ! pct config "$CONTAINER" > "$LOCAL_FILES/temp/temp" 2>"$LOCAL_FILES/temp/pct-config.error"; then
+    pct_config_error=$(tr '\n' ' ' < "$LOCAL_FILES/temp/pct-config.error" 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-300)
+    CHECK_CONTAINER_FAILURE "Could not read configuration for LXC $CONTAINER${pct_config_error:+: $pct_config_error}"
+    return
+  fi
+  OS=$(awk '/^ostype/' $LOCAL_FILES/temp/temp | cut -d' ' -f2)
+  OS_DISPLAY="$OS"
+  if ! NAME=$(RUN_PCT_COMMAND "$CONTAINER" hostname 2>"$LOCAL_FILES/temp/hostname.error"); then
+    # The guest hostname is display metadata, not a prerequisite for the
+    # package check.  A broken/missing hostname command must not turn an
+    # otherwise checkable container into CHECK_COMMAND_FAILED.  Prefer the
+    # Proxmox config, then the inventory name, and finally the target ID.
+    NAME=$(awk -F': ' '$1 == "hostname" {print $2; exit}' "$LOCAL_FILES/temp/temp" 2>/dev/null || true)
+    NAME="${NAME:-$STATUS_MODEL_GUEST_NAME}"
+    NAME="${NAME:-$CONTAINER}"
+    echo -e "${YL}Could not read hostname for LXC $CONTAINER; using ${NAME} as display name and continuing${CL}"
+  fi
+  NAME=$(printf '%s' "$NAME" | tr '\n' ' ' | sed 's/[[:space:]]\+$//')
+  if ! GUEST_INTERNET_PREFLIGHT_RETRY GUEST_INTERNET_PREFLIGHT_PCT "$CONTAINER"; then
+    GUEST_CONNECTIVITY_FAILURE LXC "$CONTAINER" "Internet connectivity check failed for LXC $CONTAINER" pct
+    return $?
+  fi
+  if OS_RELEASE=$(RUN_PCT_COMMAND "$CONTAINER" sh -c 'cat /etc/os-release' 2>/dev/null); then
+    OS_RELEASE_ID=$(printf '%s\n' "$OS_RELEASE" | awk -F= '/^ID=/{gsub(/^"|"$/, "", $2); print tolower($2); exit}')
+    OS_VERSION=$(printf '%s\n' "$OS_RELEASE" | awk -F= '/^VERSION_ID=/{gsub(/^"|"$/, "", $2); print $2; exit}')
+    OS_RELEASE_PRETTY=$(printf '%s\n' "$OS_RELEASE" | awk -F= '/^PRETTY_NAME=/{gsub(/^"|"$/, "", $2); print $2; exit}')
+    [[ -n "$OS_RELEASE_PRETTY" ]] && OS_DISPLAY="$OS_RELEASE_PRETTY"
+    [[ -z "$OS_DISPLAY" && -n "$OS_RELEASE_ID" ]] && OS_DISPLAY="$OS_RELEASE_ID"
+  fi
+  if [[ "$OS" =~ ubuntu ]] || [[ "$OS" =~ debian ]] || [[ "$OS" =~ devuan ]]; then
+    local apt_count_command
+    if ! apt_count_command=$(APT_COUNT_REMOTE_COMMAND); then
+      CHECK_CONTAINER_FAILURE "APT count helper is unavailable for LXC $CONTAINER"
+      return
+    fi
+    if ! APT_OUTPUT=$(RUN_PCT_COMMAND "$CONTAINER" bash -c "$apt_count_command"); then
+      CHECK_CONTAINER_FAILURE "Could not determine APT update counts for LXC $CONTAINER"
+      return
+    fi
+    if ! PARSE_APT_UPDATE_COUNTS "$APT_OUTPUT"; then
+      CHECK_CONTAINER_FAILURE "APT update count metadata is unavailable for LXC $CONTAINER"
+      return
+    fi
+    CONTAINER_NORMAL_UPDATES=$NORMAL_APT_UPDATES
+    CONTAINER_SECURITY_UPDATES=$SECURITY_APT_UPDATES
+    if [[ "$SECURITY_APT_UPDATES" -gt 0 ]]; then SECURITY_UPDATES_AVALABLE=true; fi
+    CONTAINER_UPDATES=$((SECURITY_APT_UPDATES + NORMAL_APT_UPDATES))
+    if [[ "$SECURITY_APT_UPDATES" -gt 0 || "$NORMAL_APT_UPDATES" != 0 ]]; then
+      echo -e "${GN}LXC ${BL}$CONTAINER${CL} : ${GN}$NAME${CL}"
+    fi
+    if [[ "$SECURITY_APT_UPDATES" -gt 0 || "$NORMAL_APT_UPDATES" -gt 0 ]]; then
+      PRINT_UPDATE_SPLIT "$NORMAL_APT_UPDATES" "$SECURITY_APT_UPDATES"
+    fi
+  elif [[ "$OS" =~ fedora ]]; then
+    local rpm_count_command rpm_count_result
+    if ! rpm_count_command=$(RPM_COUNT_REMOTE_COMMAND); then
+      CHECK_CONTAINER_FAILURE "RPM count helper is unavailable for LXC $CONTAINER"
+      return
+    fi
+    if ! rpm_count_result=$(RUN_PCT_COMMAND "$CONTAINER" bash -c "$rpm_count_command"); then
+      CHECK_CONTAINER_FAILURE "Could not determine RPM update counts for LXC $CONTAINER"
+      return
+    fi
+    if ! PARSE_RPM_UPDATE_COUNTS "$rpm_count_result"; then
+      CHECK_CONTAINER_FAILURE "RPM update count metadata is unavailable for LXC $CONTAINER"
+      return
+    fi
+    CONTAINER_UPDATES=$RPM_COUNTS_TOTAL
+    CONTAINER_NORMAL_UPDATES=null
+    CONTAINER_SECURITY_UPDATES=null
+    if [[ "$CONTAINER_UPDATES" -gt 0 ]]; then
+      echo -e "${GN}LXC ${BL}$CONTAINER${CL} : ${GN}$NAME${CL}"
+      PRINT_UPDATE_TOTAL "$CONTAINER_UPDATES"
+    fi
+  elif [[ "$OS" =~ archlinux ]]; then
+    local package_count_command package_count_result
+    if ! package_count_command=$(PACKAGE_COUNT_REMOTE_COMMAND pacman); then
+      CHECK_CONTAINER_FAILURE "Pacman count helper is unavailable for LXC $CONTAINER"
+      return
+    fi
+    if ! package_count_result=$(RUN_PCT_COMMAND "$CONTAINER" sh -c "$package_count_command"); then
+      CHECK_CONTAINER_FAILURE "Could not determine Pacman update counts for LXC $CONTAINER"
+      return
+    fi
+    if ! PARSE_PACKAGE_UPDATE_COUNTS "$package_count_result"; then
+      CHECK_CONTAINER_FAILURE "Pacman update count metadata is unavailable for LXC $CONTAINER"
+      return
+    fi
+    CONTAINER_UPDATES=$PACKAGE_COUNTS_TOTAL
+    CONTAINER_NORMAL_UPDATES=null
+    CONTAINER_SECURITY_UPDATES=null
+    if [[ "$CONTAINER_UPDATES" -gt 0 ]]; then
+      echo -e "${GN}LXC ${BL}$CONTAINER${CL} : ${GN}$NAME${CL}"
+      PRINT_UPDATE_TOTAL "$CONTAINER_UPDATES"
+    fi
+  elif [[ "$OS" =~ alpine ]]; then
+    local package_count_command package_count_result
+    # Preserve the existing Alpine check policy: apk refreshes its local
+    # index before the read-only structured query.
+    if ! RUN_PCT_COMMAND "$CONTAINER" ash -c "apk update"; then
+      CHECK_CONTAINER_FAILURE "apk update failed for LXC $CONTAINER"
+      return
+    fi
+    if ! package_count_command=$(PACKAGE_COUNT_REMOTE_COMMAND apk); then
+      CHECK_CONTAINER_FAILURE "APK count helper is unavailable for LXC $CONTAINER"
+      return
+    fi
+    if ! package_count_result=$(RUN_PCT_COMMAND "$CONTAINER" sh -c "$package_count_command"); then
+      CHECK_CONTAINER_FAILURE "Could not determine APK update counts for LXC $CONTAINER"
+      return
+    fi
+    if ! PARSE_PACKAGE_UPDATE_COUNTS "$package_count_result"; then
+      CHECK_CONTAINER_FAILURE "APK update count metadata is unavailable for LXC $CONTAINER"
+      return
+    fi
+    CONTAINER_UPDATES=$PACKAGE_COUNTS_TOTAL
+    CONTAINER_NORMAL_UPDATES=null
+    CONTAINER_SECURITY_UPDATES=null
+    if [[ "$CONTAINER_UPDATES" -gt 0 ]]; then
+      echo -e "${GN}LXC ${BL}$CONTAINER${CL} : ${GN}$NAME${CL}"
+      PRINT_UPDATE_TOTAL "$CONTAINER_UPDATES"
+    fi
+  else
+    local rpm_count_command rpm_count_result
+    if ! rpm_count_command=$(RPM_COUNT_REMOTE_COMMAND); then
+      CHECK_CONTAINER_FAILURE "RPM count helper is unavailable for LXC $CONTAINER"
+      return
+    fi
+    if ! rpm_count_result=$(RUN_PCT_COMMAND "$CONTAINER" bash -c "$rpm_count_command"); then
+      CHECK_CONTAINER_FAILURE "Could not determine RPM update counts for LXC $CONTAINER"
+      return
+    fi
+    if ! PARSE_RPM_UPDATE_COUNTS "$rpm_count_result"; then
+      CHECK_CONTAINER_FAILURE "RPM update count metadata is unavailable for LXC $CONTAINER"
+      return
+    fi
+    CONTAINER_UPDATES=$RPM_COUNTS_TOTAL
+    CONTAINER_NORMAL_UPDATES=null
+    CONTAINER_SECURITY_UPDATES=null
+    if [[ "$CONTAINER_UPDATES" -gt 0 ]]; then
+      echo -e "${GN}LXC ${BL}$CONTAINER${CL} : ${GN}$NAME${CL}"
+      PRINT_UPDATE_TOTAL "$CONTAINER_UPDATES"
+    fi
+  fi
+  [[ "$CONTAINER_UPDATES" -gt 0 ]] && CONTAINER_STATUS=updates_available
+  STATUS_MODEL_RECORD "$CONTAINER" lxc pct true "$OS_DISPLAY" "${OS,,}" "$CONTAINER_UPDATES" "$CONTAINER_REBOOT" "$CONTAINER_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" "$CONTAINER_NORMAL_UPDATES" "$CONTAINER_SECURITY_UPDATES" "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+}
+
+# Single-target checks use the same lifecycle contract as check-all.  This is
+# also executed on the owner node by the remote-check wrapper, so every pct
+# command below runs in the correct Proxmox context.
+CHECK_SINGLE_CONTAINER () {
+  local target="$1" status check_rc=0 lifecycle_failure=0 lifecycle_message resolved_guest_name
+  CONTAINER="$target"
+  STATUS_MODEL_GUEST_NAME="$target"
+  if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+    resolved_guest_name=$(cluster_target_guest_name "$target" 2>/dev/null || true)
+    [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+  fi
+  if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
+    STATUS_MODEL_CAPTURE_TARGET_GENERATION "$target" || true
+  fi
+  if declare -f API_CHECK_TARGET_IDENTITY_GUARD >/dev/null 2>&1 &&
+    ! API_CHECK_TARGET_IDENTITY_GUARD "$target" lxc; then
+    STATUS_MODEL_RECORD "$target" lxc pct false "" "" "null" "null" \
+      error API_TARGET_IDENTITY_MISMATCH "The current LXC identity could not be verified before the API check" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 46
+  fi
+  if ! status=$(timeout 10 pct status "$target" 2>/dev/null); then
+    CHECK_CONTAINER_FAILURE "Could not read status for LXC $target"
+    return 1
+  fi
+  if [[ "$status" == "status: stopped" ]]; then
+    if [[ "${INITIAL_INVENTORY:-false}" == true ||
+          ( "${UU_EXPLICIT_TARGET_CHECK:-false}" != true && "$STOPPED" != true ) ]]; then
+      local stopped_message="LXC $target is stopped; configured check does not start it"
+      if [[ "${INITIAL_INVENTORY:-false}" == true ]]; then
+        stopped_message="LXC $target is stopped; initial inventory did not start it"
+      fi
+      STATUS_MODEL_RECORD "$target" lxc pct false "" "" "null" "null" \
+        not_checked STOPPED_READ_ONLY "$stopped_message" \
+        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 0
+    fi
+    if ! RUN_PROXMOX_CAPTURE pct start "$target"; then
+      CHECK_CONTAINER_FAILURE "Could not start LXC $target for check"
+      return 1
+    fi
+    if WAIT_FOR_BOOTUP_LXC; then
+      CHECK_CONTAINER "$target" || check_rc=$?
+    else
+      CHECK_CONTAINER_FAILURE "LXC $target did not become reachable after start"
+      check_rc=$?
+    fi
+    if ! RUN_PROXMOX_CAPTURE pct shutdown "$target" --timeout 60 --forceStop 1; then
+      lifecycle_failure=1
+      lifecycle_message="Could not restore stopped state for LXC $target"
+    elif [[ "$(timeout 10 pct status "$target" 2>/dev/null)" != "status: stopped" ]]; then
+      lifecycle_failure=1
+      lifecycle_message="LXC $target did not return to stopped state"
+    fi
+    if [[ "$lifecycle_failure" -ne 0 ]]; then
+      STATUS_MODEL_GUEST_NAME="$target"
+      if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+        resolved_guest_name=$(cluster_target_guest_name "$target" 2>/dev/null || true)
+        [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+      fi
+      STATUS_MODEL_RECORD "$target" lxc pct true "" "" "null" "null" \
+        error LIFECYCLE_RESTORE_FAILED "$lifecycle_message" \
+        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 1
+    fi
+    return "$check_rc"
+  fi
+  if [[ "$status" == "status: running" ]]; then
+    if [[ "${UU_EXPLICIT_TARGET_CHECK:-false}" != true && "$RUNNING" != true ]]; then
+      STATUS_MODEL_GUEST_NAME="$target"
+      if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+        resolved_guest_name=$(cluster_target_guest_name "$target" 2>/dev/null || true)
+        [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+      fi
+      STATUS_MODEL_RECORD "$target" lxc pct false "" "" "null" "null" \
+        not_checked RUNNING_DISABLED "LXC $target is running; configured check does not check it" \
+        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 0
+    fi
+    CHECK_CONTAINER "$target"
+    return $?
+  fi
+  CHECK_CONTAINER_FAILURE "Unsupported LXC state for $target: $status"
+  return 1
+}
+
+## VM ##
+# VM Check Start
+VM_CHECK_START () {
+  USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
+  local resolved_guest_name
+  # Get the list of VMs
+  VMS=$(qm list | tail -n +2 | cut -c -10)
+  if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
+    UU_FILTER_SCOPE=check UU_FILTER_ELIGIBLE_IDS="$VMS" export UU_FILTER_SCOPE UU_FILTER_ELIGIBLE_IDS
+  fi
+  # Loop through VMs
+  for VM in $VMS; do
+    local vm_has_internal_ssh=false vm_internal_ssh_state=3
+    if declare -f INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
+      if INTERNAL_SSH_TARGET_STATE vm "$VM"; then
+        vm_internal_ssh_state=0
+      else
+        vm_internal_ssh_state=$?
+      fi
+      if [[ "$vm_internal_ssh_state" -eq 0 || "$vm_internal_ssh_state" -eq 2 ]]; then
+        vm_has_internal_ssh=true
+      fi
+    fi
+    # Resolve the current Proxmox name independently for every VM.  A numeric
+    # ID is the safe fallback when inventory metadata is unavailable.
+    resolved_guest_name=""
+    STATUS_MODEL_GUEST_NAME="$VM"
+    if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+      resolved_guest_name=$(cluster_target_guest_name "$VM" 2>/dev/null || true)
+      [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+    fi
+    REBOOT_REQUIRED=false
+    SSH_START_DELAY_TIME=$(SANITIZE_NUMBER "${VM_START_DELAY:-45}")
+    SSH_START_DELAY_TIME=${SSH_START_DELAY_TIME:-45}
+    # Apply scope filters before transport handling.  A target without a
+    # supported guest transport is still part of the selected inventory and
+    # receives a neutral record, while excluded targets remain untouched.
+    if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && ! TARGET_SELECTION_ALLOWS check "$VM" "$VMS"; then
+      continue
+    elif guest_id_matches "$EXCLUDED" "$VM"; then
+      continue
+    elif [[ "$ONLY" != "" ]] && ! guest_id_matches "$ONLY" "$VM"; then
+      continue
+    fi
+    # Check if a read-only guest transport is available.
+    if QGA_CONFIG_ENABLED "$VM" ||
+      [[ -f $LOCAL_FILES/VMs/"$VM" ]] || [[ "$vm_has_internal_ssh" == true ]]; then
+      PRE_OS=$(qm config "$VM" | grep 'ostype:' | sed 's/ostype:\s*//')
+      CHECK_VM_LIFECYCLE "$VM"
+    else
+      # Do not probe, start, resume, or otherwise access a guest when neither
+      # QGA nor an approved SSH transport exists.  The Proxmox state itself is
+      # inventory metadata and lets the API distinguish stopped/paused guests.
+      if ! STATUS=$(timeout 10 qm status "$VM" 2>/dev/null); then
+        STATUS_MODEL_RECORD "$VM" vm none false "" "" "null" "null" error PROXMOX_STATUS_UNAVAILABLE \
+          "Could not read state for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        continue
+      fi
+      if [[ "$STATUS" == "status: stopped" ]]; then
+        STATUS_MODEL_RECORD "$VM" vm none false "" "" "null" "null" not_checked STOPPED_READ_ONLY \
+          "VM $VM is stopped; no supported read-only transport is configured" \
+          "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      elif [[ "$STATUS" == "status: paused" ]]; then
+        STATUS_MODEL_RECORD "$VM" vm none false "" "" "null" "null" not_checked PAUSED_READ_ONLY \
+          "VM $VM is paused; no supported read-only transport is configured" \
+          "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      else
+        if [[ "$STATUS" == "status: running" ]]; then
+          if [[ "${UU_EXPLICIT_TARGET_CHECK:-false}" != true && "$RUNNING_VM" != true ]]; then
+            STATUS_MODEL_RECORD "$VM" vm none false "" "" "null" "null" not_checked RUNNING_DISABLED \
+              "VM $VM is running; configured check does not check it" \
+              "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+          else
+            STATUS_MODEL_RECORD "$VM" vm none false "" "" "null" "null" not_checked NO_SUPPORTED_TRANSPORT \
+              "VM $VM has no supported read-only transport; package check was skipped" \
+              "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+          fi
+        else
+          STATUS_MODEL_RECORD "$VM" vm none false "" "" "null" "null" error CHECK_STATE \
+            "Unsupported VM state for VM $VM: $STATUS" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        fi
+      fi
+    fi
+  done
+}
+
+# Apply the same lifecycle policy to Check-All and explicit single-VM checks.
+# The original state is read before any mutation and restoration is attempted
+# independently of the check result.
+CHECK_VM_LIFECYCLE () {
+  local target="$1" status check_rc=0 lifecycle_failure=0 lifecycle_message="" resolved_guest_name
+  STATUS_MODEL_GUEST_NAME="$target"
+  if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
+    STATUS_MODEL_CAPTURE_TARGET_GENERATION "$target" || true
+  fi
+  if [[ ! "$target" =~ ^[0-9]+$ ]]; then
+    printf 'Cannot check VM: missing or invalid VMID\n' >&2
+    return 2
+  fi
+  if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+    resolved_guest_name=$(cluster_target_guest_name "$target" 2>/dev/null || true)
+    [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+  fi
+  if declare -f API_CHECK_TARGET_IDENTITY_GUARD >/dev/null 2>&1 &&
+    ! API_CHECK_TARGET_IDENTITY_GUARD "$target" vm; then
+    STATUS_MODEL_RECORD "$target" vm qga false "" "" "null" "null" \
+      error API_TARGET_IDENTITY_MISMATCH "The current VM identity could not be verified before the API check" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 46
+  fi
+  SSH_START_DELAY_TIME=$(SANITIZE_NUMBER "${VM_START_DELAY:-45}")
+  SSH_START_DELAY_TIME=${SSH_START_DELAY_TIME:-45}
+  VM="$target"
+  STATUS=$(qm status "$VM")
+  if [[ -f "$LOCAL_FILES/VMs/$VM" ]]; then
+    IP=$(awk -F'"' '/^IP=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
+    USER=$(awk -F'"' '/^USER=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
+    USER="${USER:-root}"
+    SSH_VM_PORT=$(awk -F'"' '/^SSH_VM_PORT=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
+    SSH_VM_PORT="${SSH_VM_PORT:-22}"
+    SSH_START_DELAY_TIME=$(awk -F'"' '/^SSH_START_DELAY_TIME=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
+    SSH_START_DELAY_TIME=$(SANITIZE_NUMBER "$SSH_START_DELAY_TIME")
+    SSH_START_DELAY_TIME="${SSH_START_DELAY_TIME:-$VM_START_DELAY}"
+  fi
+  if [[ "$STATUS" == "status: stopped" && "${INITIAL_INVENTORY:-false}" == true ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked STOPPED_READ_ONLY "VM $VM is stopped; initial inventory did not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 0
+  fi
+  if [[ "$STATUS" == "status: paused" && "${INITIAL_INVENTORY:-false}" == true ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked PAUSED_READ_ONLY "VM $VM is paused; initial inventory did not resume it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 0
+  fi
+  if [[ "$STATUS" == "status: stopped" ]]; then
+    if [[ "$STOPPED_VM" != true ]]; then
+      STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked STOPPED_READ_ONLY "VM $VM is stopped; configured check does not start stopped VMs" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 0
+    fi
+    if [[ $(qm config "$VM" | grep 'lock:' | sed 's/lock:\s*//') == "suspend" ]]; then
+      echo -e "${OR}skip suspend VM${CL}"
+      return 0
+    fi
+    if ! RUN_PROXMOX_COMMAND qm start "$VM"; then
+      STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error LIFECYCLE_START_FAILED "Could not start VM $VM for check" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 1
+    fi
+    if [[ -f "$LOCAL_FILES/VMs/$VM" ]]; then
+      sleep "$SSH_START_DELAY_TIME"
+      CHECK_VM "$VM" || check_rc=$?
+    elif WAIT_FOR_QGA; then
+      CHECK_VM "$VM" || check_rc=$?
+    else
+      echo -e "${RD}Skipping VM $VM because QEMU Guest Agent is not ready${CL}"
+      STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" offline QGA_NOT_READY "QEMU Guest Agent was not ready"
+      check_rc=1
+    fi
+    if ! RUN_PROXMOX_COMMAND qm stop "$VM"; then
+      lifecycle_failure=1
+      lifecycle_message="Could not restore stopped state for VM $VM"
+    elif [[ "$(timeout 10 qm status "$VM" 2>/dev/null)" != "status: stopped" ]]; then
+      lifecycle_failure=1
+      lifecycle_message="VM $VM did not return to stopped state"
+    fi
+  elif [[ "$STATUS" == "status: paused" ]]; then
+    if [[ "$PAUSED_VM" != true ]]; then
+      STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked PAUSED_READ_ONLY "VM $VM is paused; configured check does not resume paused VMs" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 0
+    fi
+    if ! RUN_PROXMOX_COMMAND qm resume "$VM"; then
+      STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error LIFECYCLE_START_FAILED "Could not resume VM $VM for check" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 1
+    fi
+    sleep "$SSH_START_DELAY_TIME"
+    CHECK_VM "$VM" || check_rc=$?
+    if ! RUN_PROXMOX_COMMAND qm suspend "$VM"; then
+      lifecycle_failure=1
+      lifecycle_message="Could not restore paused state for VM $VM"
+    elif [[ "$(timeout 10 qm status "$VM" 2>/dev/null)" != "status: paused" ]]; then
+      lifecycle_failure=1
+      lifecycle_message="VM $VM did not return to paused state"
+    fi
+  elif [[ "$STATUS" == "status: running" ]]; then
+    if [[ "${UU_EXPLICIT_TARGET_CHECK:-false}" == true || "$RUNNING_VM" == true ]]; then
+      VM_NOT_STOPPED=true
+      CHECK_VM "$VM" || check_rc=$?
+      VM_NOT_STOPPED=""
+    else
+      STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked RUNNING_DISABLED "VM $VM is running; configured check does not check running VMs" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 0
+    fi
+  else
+    STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error CHECK_STATE "Unsupported VM state for VM $VM: $STATUS"
+    return 1
+  fi
+  if [[ "$lifecycle_failure" -ne 0 ]]; then
+    CHECK_FAILURE=1
+    STATUS_MODEL_RECORD "$VM" vm qga true "" "" "null" "null" error LIFECYCLE_RESTORE_FAILED "$lifecycle_message" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 1
+  fi
+  return "$check_rc"
+}
+
+# VM Check
+CHECK_VM () {
+  local IP USER SSH_VM_PORT SSH_START_DELAY_TIME ssh_profile_configured=false ssh_error ostype ssh_probe_rc=0
+  local resolved_guest_name
+  REBOOT_REQUIRED=false
+  CHECK_SSH_FALLBACK_ERROR=""
+  if [[ -n "${1:-}" ]]; then
+    VM=$1
+  elif [[ "$RDU" == true && -f "${UU_TEMP_STATE_DIR:-$LOCAL_FILES/temp}/var" ]]; then
+    VM=$(awk -F'"' '/^VM=/ {print $2}' "${UU_TEMP_STATE_DIR:-$LOCAL_FILES/temp}/var")
+  fi
+  if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
+    STATUS_MODEL_CAPTURE_TARGET_GENERATION "$VM" || true
+  fi
+  STATUS_MODEL_GUEST_NAME="$VM"
+  if declare -f cluster_target_guest_name >/dev/null 2>&1; then
+    resolved_guest_name=$(cluster_target_guest_name "$VM" 2>/dev/null || true)
+    [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
+  fi
+  if [[ -f "$LOCAL_FILES/VMs/$VM" ]]; then
+    ssh_profile_configured=true
+    IP=$(awk -F'"' '/^IP=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
+    USER=$(awk -F'"' '/^USER=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
+    USER="${USER:-root}"
+    SSH_VM_PORT=$(awk -F'"' '/^SSH_VM_PORT=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
+    SSH_VM_PORT="${SSH_VM_PORT:-22}"
+    SSH_START_DELAY_TIME=$(awk -F'"' '/^SSH_START_DELAY_TIME=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
+    SSH_START_DELAY_TIME=$(SANITIZE_NUMBER "$SSH_START_DELAY_TIME")
+    SSH_START_DELAY_TIME="${SSH_START_DELAY_TIME:-$VM_START_DELAY}"
+  fi
+  if declare -f INTERNAL_SSH_HAS_OVERRIDE >/dev/null 2>&1 &&
+    INTERNAL_SSH_HAS_OVERRIDE vm "$VM"; then
+    ssh_profile_configured=true
+  fi
+  if ! INTERNAL_SSH_RESOLVE_VM "$VM" "${IP:-}" "${USER:-root}" "${SSH_VM_PORT:-22}"; then
+    local ssh_config_error="${INTERNAL_SSH_ERROR:-invalid Internal SSH configuration}"
+    STATUS_MODEL_RECORD "$VM" vm ssh false "" "" "null" "null" error SSH_CONFIG_INVALID \
+      "Internal SSH configuration for VM $VM is invalid: $ssh_config_error" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 1
+  fi
+  NAME=$(qm config "$VM" | grep 'name:' | sed 's/name:\s*//')
+  ostype=$(qm config "$VM" | awk '$1 == "ostype:" {print $2; exit}')
+  # A stored Internal SSH entry may be deliberately disabled.  That state
+  # means "do not use SSH", not "the VM check failed": continue with the
+  # normal QGA path instead.
+  if [[ "${INTERNAL_SSH_ENABLED:-true}" != true ]]; then
+    CHECK_VM_QEMU
+    return $?
+  fi
+  IP="${INTERNAL_SSH_HOST:-${IP:-}}"; USER="${INTERNAL_SSH_USER:-${USER:-root}}"; SSH_VM_PORT="${INTERNAL_SSH_PORT:-${SSH_VM_PORT:-22}}"
+  INTERNAL_SSH_USE_IDENTITY
+  if [[ -z "$IP" || -z "$USER" || -z "$SSH_VM_PORT" ]]; then
+    CHECK_VM_QEMU
+    return
+  fi
+  if [[ "$ostype" =~ ^win ]]; then
+    # Windows OpenSSH normally exposes PowerShell/cmd rather than a POSIX
+    # shell; use a read-only PowerShell exit probe instead of assuming `true`.
+    ssh_error=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" \
+      powershell.exe -NoLogo -NoProfile -NonInteractive -Command exit 2>&1) || ssh_probe_rc=$?
+  else
+    ssh_error=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "true" 2>&1) || ssh_probe_rc=$?
+  fi
+  if [[ "$ssh_probe_rc" -ne 0 ]]; then
+    ssh_error=$(printf '%s' "$ssh_error" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-300)
+    # SSH_TRANSPORT remains the classification for the first failed leg;
+    # the QGA fallback below decides whether the overall check can recover.
+    CHECK_SSH_FALLBACK_ERROR="SSH connection failed for VM $VM${ssh_error:+: $ssh_error}"
+    CHECK_VM_QEMU
+    return
+  fi
+  # Windows uses the same SSH-first selection as every other VM.  The
+  # Windows Update Agent commands are PowerShell commands, so no Linux guest
+  # command is needed on this path.  QGA remains the fallback selected above
+  # when the bounded SSH probe was not usable.
+  if [[ "$ostype" =~ ^win ]]; then
+    WINDOWS_CHECK_TRANSPORT=ssh
+    WINDOWS_CHECK_SSH_HOST="$IP"
+    WINDOWS_CHECK_SSH_PORT="$SSH_VM_PORT"
+    WINDOWS_CHECK_SSH_USER="$USER"
+    WINDOWS_CHECK_OS_NAME="Windows"
+    CHECK_VM_QEMU_WINDOWS
+    local windows_check_rc=$?
+    unset WINDOWS_CHECK_TRANSPORT WINDOWS_CHECK_SSH_HOST WINDOWS_CHECK_SSH_PORT WINDOWS_CHECK_SSH_USER WINDOWS_CHECK_OS_NAME
+    return "$windows_check_rc"
+  fi
+  if ! GUEST_INTERNET_PREFLIGHT_RETRY GUEST_INTERNET_PREFLIGHT_SSH "$IP" "$SSH_VM_PORT" "$USER"; then
+    GUEST_CONNECTIVITY_FAILURE VM "$VM" "Internet connectivity check failed for VM $VM; package check skipped" ssh
+    return $?
+  fi
+  OS_BASE=$(qm config "$VM" | grep ostype || true)
+  if [[ "$OS_BASE" =~ l2 ]]; then
+    OS=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" hostnamectl 2>/dev/null | grep System || true)
+    # FreeBSD/pfSense does not provide hostnamectl.  Detect it through the
+    # SSH guest instead of treating a reachable, explicitly configured SSH
+    # transport as an unsupported Linux guest.  QGA-only FreeBSD remains on
+    # the deliberate unsupported path in CHECK_VM_QEMU.
+    SSH_UNAME=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "uname -s" 2>/dev/null || true)
+    SSH_UNAME_VERSION=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "uname -v" 2>/dev/null || true)
+    if [[ "$SSH_UNAME" == FreeBSD || "$SSH_UNAME_VERSION" =~ FreeBSD ]]; then
+      if [[ "$SSH_UNAME_VERSION" =~ [Pp][Ff][Ss]ense ]]; then
+        OS=pfSense
+      else
+        OS=FreeBSD
+      fi
+      if [[ "$SSH_UNAME_VERSION" =~ [0-9] ]]; then
+        OS="${OS} / ${SSH_UNAME_VERSION}"
+      fi
+      local package_count_command package_count_result
+      if ! package_count_command=$(PACKAGE_COUNT_REMOTE_COMMAND pkg); then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" pkg "null" "null" error PACKAGE_COUNT_UNAVAILABLE \
+          "pkg count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! package_count_result=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "$package_count_command"); then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" pkg "null" "null" error PACKAGE_COUNT_FAILED \
+          "Could not determine pkg update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! PARSE_PACKAGE_UPDATE_COUNTS "$package_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" pkg "null" "null" error PACKAGE_COUNT_INVALID \
+          "pkg update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$PACKAGE_COUNTS_TOTAL
+      [[ "$UPDATES" -gt 0 ]] && echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+      STATUS_MODEL_STATUS=ok
+      [[ "$UPDATES" -gt 0 ]] && STATUS_MODEL_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" pkg "$UPDATES" false "$STATUS_MODEL_STATUS" "" "" \
+        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+      return 0
+    fi
+    if [[ ${OS,,} =~ ubuntu|mint|kali|debian|devuan ]]; then
+      local apt_count_command
+      if ! apt_count_command=$(APT_COUNT_REMOTE_COMMAND); then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" apt "null" "null" error APT_COUNT_UNAVAILABLE \
+          "APT count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! APT_OUTPUT=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "$apt_count_command"); then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" apt "null" "null" error APT_COUNT_UNAVAILABLE \
+          "Could not determine APT update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! PARSE_APT_UPDATE_COUNTS "$APT_OUTPUT"; then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" apt "null" "null" error APT_COUNT_UNAVAILABLE \
+          "APT update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" stat /var/run/reboot-required.pkgs >/dev/null 2>&1; then
+        REBOOT_REQUIRED=true
+      fi
+      if [[ "$SECURITY_APT_UPDATES" -gt 0 || "$NORMAL_APT_UPDATES" -gt 0 || "$REBOOT_REQUIRED" == true ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      if [[ "$REBOOT_REQUIRED" == true ]]; then
+        echo -e "${OR} Reboot required${CL}"
+      fi
+      if [[ "$SECURITY_APT_UPDATES" -gt 0 || "$NORMAL_APT_UPDATES" -gt 0 || "$REBOOT_REQUIRED" == true ]]; then
+        PRINT_UPDATE_SPLIT "$NORMAL_APT_UPDATES" "$SECURITY_APT_UPDATES"
+      fi
+      # Checks only report reboot_required. Reboot execution belongs exclusively
+      # to the update runtime and must never occur in this function.
+    elif [[ "$OS" =~ Fedora ]]; then
+      local rpm_count_command rpm_count_result
+      if ! rpm_count_command=$(RPM_COUNT_REMOTE_COMMAND); then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" dnf "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "RPM count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! rpm_count_result=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "$rpm_count_command"); then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" dnf "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "Could not determine RPM update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! PARSE_RPM_UPDATE_COUNTS "$rpm_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" dnf "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "RPM update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$RPM_COUNTS_TOTAL
+      if [[ "$UPDATES" -gt 0 ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+    elif [[ "$OS" =~ Arch ]]; then
+      local package_count_command package_count_result
+      if ! package_count_command=$(PACKAGE_COUNT_REMOTE_COMMAND pacman) ||
+        ! package_count_result=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "$package_count_command") ||
+        ! PARSE_PACKAGE_UPDATE_COUNTS "$package_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" pacman "null" "null" error PACKAGE_COUNT_FAILED \
+          "Could not determine Pacman update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$PACKAGE_COUNTS_TOTAL
+      if [[ "$UPDATES" -gt 0 ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+    elif [[ "$OS" =~ Alpine ]]; then
+      local package_count_command package_count_result
+      if ! package_count_command=$(PACKAGE_COUNT_REMOTE_COMMAND apk) ||
+        ! package_count_result=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "$package_count_command") ||
+        ! PARSE_PACKAGE_UPDATE_COUNTS "$package_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" apk "null" "null" error PACKAGE_COUNT_FAILED \
+          "Could not determine APK update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$PACKAGE_COUNTS_TOTAL
+      if [[ "$UPDATES" -gt 0 ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+    elif [[ "$OS" =~ CentOS ]]; then
+      local rpm_count_command rpm_count_result
+      if ! rpm_count_command=$(RPM_COUNT_REMOTE_COMMAND); then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" yum "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "RPM count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! rpm_count_result=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "$rpm_count_command"); then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" yum "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "Could not determine RPM update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! PARSE_RPM_UPDATE_COUNTS "$rpm_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" yum "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "RPM update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$RPM_COUNTS_TOTAL
+      if [[ "$UPDATES" -gt 0 ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+    fi
+    if [[ ${OS,,} =~ ubuntu|mint|kali|debian|devuan ]]; then
+      SSH_MODEL_UPDATES=$((SECURITY_APT_UPDATES + NORMAL_APT_UPDATES))
+      SSH_MODEL_STATUS=ok
+      [[ "$SSH_MODEL_UPDATES" -gt 0 || "$REBOOT_REQUIRED" == true ]] && SSH_MODEL_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" apt "$SSH_MODEL_UPDATES" "${REBOOT_REQUIRED:-false}" "$SSH_MODEL_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" "$NORMAL_APT_UPDATES" "$SECURITY_APT_UPDATES" "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    elif [[ ${OS,,} =~ fedora ]]; then
+      STATUS_MODEL_STATUS=ok
+      [[ "${UPDATES:-0}" -gt 0 ]] && STATUS_MODEL_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" dnf "${UPDATES:-0}" false "$STATUS_MODEL_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    elif [[ ${OS,,} =~ arch ]]; then
+      STATUS_MODEL_STATUS=ok
+      [[ "${UPDATES:-0}" -gt 0 ]] && STATUS_MODEL_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" pacman "${UPDATES:-0}" false "$STATUS_MODEL_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    elif [[ ${OS,,} =~ alpine ]]; then
+      STATUS_MODEL_STATUS=ok
+      [[ "${UPDATES:-0}" -gt 0 ]] && STATUS_MODEL_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" apk "${UPDATES:-0}" false "$STATUS_MODEL_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    elif [[ ${OS,,} =~ centos ]]; then
+      STATUS_MODEL_STATUS=ok
+      [[ "${UPDATES:-0}" -gt 0 ]] && STATUS_MODEL_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" yum "${UPDATES:-0}" false "$STATUS_MODEL_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    else
+      STATUS_MODEL_RECORD "$VM" vm ssh true "$OS" "" "null" "null" unsupported UNSUPPORTED_OS "No supported updater detected"
+    fi
+  fi
+}
+
+CHECK_VM_QEMU () {
+  local OS_INFO OS_NAME OS_NAME_LOWER OS_VERSION="" OS_INFO_ID=""
+  # A successful agent ping proves QGA transport without assuming that the
+  # guest contains a Linux executable such as /bin/true.  FreeBSD/pfSense
+  # commonly has a working agent but no Linux guest-exec environment.
+  if ! timeout 10 qm agent "$VM" ping >/dev/null 2>&1; then
+    local qga_message="QEMU Guest Agent ping failed"
+    [[ -n "${CHECK_SSH_FALLBACK_ERROR:-}" ]] && qga_message="${CHECK_SSH_FALLBACK_ERROR}; ${qga_message}"
+    STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error QGA_TRANSPORT "$qga_message"
+    return 1
+  fi
+  OS_INFO=$(qm guest cmd "$VM" get-osinfo 2>/dev/null || true)
+  # Keep the raw name fields for guest-specific handlers such as Windows,
+  # but derive one canonical display name from the QGA JSON.
+  OS=$(printf '%s\n' "$OS_INFO" | grep name || true)
+  OS_NAME=$(printf '%s' "$OS_INFO" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except (ValueError, TypeError):
+    raise SystemExit(1)
+
+print(data.get("pretty-name") or data.get("name") or "")
+' 2>/dev/null || true)
+
+  # Compatibility fallback for non-JSON get-osinfo output.
+  if [[ -z "$OS_NAME" ]]; then
+    OS_NAME=$(printf '%s\n' "$OS_INFO" |
+      sed -nE 's/^[[:space:]]*"pretty-name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' |
+      head -n 1)
+  fi
+  if [[ -z "$OS_NAME" ]]; then
+    OS_NAME=$(printf '%s\n' "$OS_INFO" |
+      sed -nE 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' |
+      head -n 1)
+  fi
+  OS_NAME_LOWER="${OS_NAME,,}"
+  OS_INFO_ID=$(printf '%s' "$OS_INFO" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except (ValueError, TypeError):
+    raise SystemExit(1)
+
+print(data.get("id") or "")
+' 2>/dev/null || true)
+
+  # Home Assistant OS exposes a stable "id": "haos" through QGA.
+  # Its updates are managed by the HA CLI rather than a Linux package manager.
+  if [[ "$OS_INFO_ID" == haos ]]; then
+    CHECK_VM_QEMU_HAOS
+    return $?
+  fi
+
+  # FreeBSD/pfSense commonly exposes its identity through kernel-version
+  # rather than the optional QGA `name` field. Checks are read-only and do
+  # not depend on the FreeBSD update setting.
+  if [[ "${OS_INFO,,}" =~ freebsd|pfsense ]]; then
+    if [[ "${OS_INFO,,}" =~ pfsense ]]; then
+      OS_NAME=pfSense
+    else
+      OS_NAME=FreeBSD
+    fi
+    OS_VERSION=$(printf '%s\n' "$OS_INFO" | sed -nE 's/.*kernel-version[^:]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)
+    [[ "$OS_VERSION" =~ [0-9] ]] && OS_NAME="${OS_NAME} / ${OS_VERSION}"
+    OS_NAME_LOWER="${OS_NAME,,}"
+  fi
+  if [[ "${OS_INFO,,}" =~ windows ]]; then
+    CHECK_VM_QEMU_WINDOWS
+    return
+  fi
+  if [[ "$OS_NAME_LOWER" =~ freebsd|pfsense ]]; then
+    local package_count_command package_count_result
+    if ! package_count_command=$(PACKAGE_COUNT_REMOTE_COMMAND pkg); then
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS_NAME" pkg "null" "null" error PACKAGE_COUNT_UNAVAILABLE \
+        "pkg count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 1
+    fi
+    QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- sh -c "$package_count_command"
+    if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
+      STATUS_MODEL_RECORD "$VM" vm qga false "$OS_NAME" pkg "null" "null" \
+        error QGA_TRANSPORT "QEMU Guest Agent transport failed during pkg check: ${QEMU_EXEC_OUTPUT}" \
+        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 1
+    fi
+    if [[ "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS_NAME" pkg "null" "null" \
+        error QGA_GUEST_EXEC "pkg version failed for VM $VM: ${QEMU_EXEC_OUTPUT}" \
+        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 1
+    fi
+    package_count_result="$QEMU_EXEC_STDOUT"
+    if ! PARSE_PACKAGE_UPDATE_COUNTS "$package_count_result"; then
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS_NAME" pkg "null" "null" error PACKAGE_COUNT_INVALID \
+        "pkg update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      return 1
+    fi
+    UPDATES=$PACKAGE_COUNTS_TOTAL
+    [[ "$UPDATES" -gt 0 ]] && echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+    [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+    QEMU_PKG_STATUS=ok
+    [[ "$UPDATES" -gt 0 ]] && QEMU_PKG_STATUS=updates_available
+    STATUS_MODEL_RECORD "$VM" vm qga true "$OS_NAME" pkg "$UPDATES" false "$QEMU_PKG_STATUS" "" "" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now
+    return 0
+  fi
+  # Guest-specific handlers above may use the raw get-osinfo fields.
+  # Generic Linux checks and status records use the canonical QGA name.
+  OS="$OS_NAME"
+
+  # Do not guess a Linux guest from a successful QGA ping alone.  In the
+  # read-only onboarding mode an unknown OS must not trigger a Linux-specific
+  # guest-exec probe and turn a reachable agent into a false transport error.
+  if [[ "${INITIAL_INVENTORY:-false}" == true && -z "$OS_NAME_LOWER" ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga true "" "" "null" "null" \
+      not_checked UNSUPPORTED_GUEST_OS \
+      "QEMU Guest Agent is reachable, but the guest OS could not be identified" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 0
+  fi
+  # Use an explicit successful command for the QGA readiness probe.  The
+  # shell builtin/executable `test` without arguments intentionally exits 1,
+  # which must not be mistaken for a guest-agent transport failure.
+  QEMU_GUEST_EXEC_READONLY "$VM" --timeout 30 -- /bin/true
+  if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error QGA_TRANSPORT "${QEMU_EXEC_OUTPUT}"
+    return 1
+  fi
+  if [[ "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga true "" "" "null" "null" error GUEST_COMMAND_FAILED \
+      "QEMU Guest Agent is reachable, but the guest command failed (exit code $QEMU_EXEC_EXITCODE): ${QEMU_EXEC_OUTPUT}"
+    return 1
+  fi
+  if [[ $QEMU_EXEC_TRANSPORT_RC -eq 0 && "$QEMU_EXEC_EXITCODE" -eq 0 ]]; then
+    if ! GUEST_INTERNET_PREFLIGHT_RETRY GUEST_INTERNET_PREFLIGHT_QGA "$VM"; then
+      GUEST_CONNECTIVITY_FAILURE VM "$VM" "Internet connectivity check failed for VM $VM; package check skipped" qga
+      return $?
+    fi
+    KERNEL=$(printf '%s\n' "$OS_INFO" | grep kernel-version || true)
+#    if [[ "$KERNEL" =~ FreeBSD ]]; then
+#      qm guest exec "$VM" -- tcsh -c "pkg update"
+#      return
+#    fi
+    if [[ ${OS,,} =~ ubuntu|mint|kali|debian|devuan ]]; then
+      local apt_count_command
+      if ! apt_count_command=$(APT_COUNT_REMOTE_COMMAND); then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apt "null" "null" error APT_COUNT_UNAVAILABLE \
+          "APT count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- bash -c "$apt_count_command"
+      if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 || "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apt "null" "null" error APT_COUNT_UNAVAILABLE \
+          "Could not determine APT update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if ! PARSE_APT_UPDATE_COUNTS "$QEMU_EXEC_STDOUT"; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apt "null" "null" error APT_COUNT_UNAVAILABLE \
+          "APT update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      if [[ "$SECURITY_APT_UPDATES" -gt 0 ]]; then SECURITY_UPDATES_AVALABLE=true; fi
+      QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- bash -c '[ -f /var/run/reboot-required.pkgs ]'
+      if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
+        echo -e "${RD}QEMU reboot check failed for VM $VM: ${QEMU_EXEC_OUTPUT}${CL}"
+        return 1
+      fi
+      EXITCODE=$QEMU_EXEC_EXITCODE
+      EXITCODE=${EXITCODE:-1}
+      if [[ "$EXITCODE" -eq 0 ]]; then
+        REBOOT_REQUIRED=true
+      fi
+      if [[ "$SECURITY_APT_UPDATES" -gt 0 || "$NORMAL_APT_UPDATES" -gt 0 || "$REBOOT_REQUIRED" == true ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      if [[ "$REBOOT_REQUIRED" == true ]]; then echo -e "${OR} Reboot required${CL}"; fi
+      if [[ "$SECURITY_APT_UPDATES" -gt 0 || "$NORMAL_APT_UPDATES" -gt 0 || "$REBOOT_REQUIRED" == true ]]; then
+        PRINT_UPDATE_SPLIT "$NORMAL_APT_UPDATES" "$SECURITY_APT_UPDATES"
+      fi
+      QEMU_APT_UPDATES=$((SECURITY_APT_UPDATES + NORMAL_APT_UPDATES))
+      QEMU_APT_STATUS=ok
+      [[ "$QEMU_APT_UPDATES" -gt 0 || "$REBOOT_REQUIRED" == true ]] && QEMU_APT_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apt "$QEMU_APT_UPDATES" "$REBOOT_REQUIRED" "$QEMU_APT_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" "$NORMAL_APT_UPDATES" "$SECURITY_APT_UPDATES" "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    elif [[ "$OS" =~ Fedora ]]; then
+      local rpm_count_command rpm_count_result
+      if ! rpm_count_command=$(RPM_COUNT_REMOTE_COMMAND); then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" dnf "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "RPM count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- bash -c "$rpm_count_command"
+      if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 || "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" dnf "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "Could not determine RPM update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      rpm_count_result="$QEMU_EXEC_STDOUT"
+      if ! PARSE_RPM_UPDATE_COUNTS "$rpm_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" dnf "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "RPM update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$RPM_COUNTS_TOTAL
+      if [[ "$UPDATES" -gt 0 ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+      QEMU_DNF_STATUS=ok
+      [[ "$UPDATES" -gt 0 ]] && QEMU_DNF_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS" dnf "$UPDATES" false "$QEMU_DNF_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    elif [[ "$OS" =~ Arch ]]; then
+      local package_count_command package_count_result
+      if ! package_count_command=$(PACKAGE_COUNT_REMOTE_COMMAND pacman); then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" pacman "null" "null" error PACKAGE_COUNT_UNAVAILABLE \
+          "Pacman count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- sh -c "$package_count_command"
+      if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 || "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" pacman "null" "null" error PACKAGE_COUNT_FAILED \
+          "Could not determine Pacman update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      package_count_result="$QEMU_EXEC_STDOUT"
+      if ! PARSE_PACKAGE_UPDATE_COUNTS "$package_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" pacman "null" "null" error PACKAGE_COUNT_INVALID \
+          "Pacman update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$PACKAGE_COUNTS_TOTAL
+      if [[ "$UPDATES" -gt 0 ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+      QEMU_PACMAN_STATUS=ok
+      [[ "$UPDATES" -gt 0 ]] && QEMU_PACMAN_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS" pacman "$UPDATES" false "$QEMU_PACMAN_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    elif [[ "$OS" =~ Alpine ]]; then
+      local package_count_command package_count_result
+      if ! package_count_command=$(PACKAGE_COUNT_REMOTE_COMMAND apk); then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apk "null" "null" error PACKAGE_COUNT_UNAVAILABLE \
+          "APK count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- sh -c "$package_count_command"
+      if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 || "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apk "null" "null" error PACKAGE_COUNT_FAILED \
+          "Could not determine APK update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      package_count_result="$QEMU_EXEC_STDOUT"
+      if ! PARSE_PACKAGE_UPDATE_COUNTS "$package_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apk "null" "null" error PACKAGE_COUNT_INVALID \
+          "APK update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$PACKAGE_COUNTS_TOTAL
+      if [[ "$UPDATES" -gt 0 ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+      QEMU_APK_STATUS=ok
+      [[ "$UPDATES" -gt 0 ]] && QEMU_APK_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apk "$UPDATES" false "$QEMU_APK_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    elif [[ "$OS" =~ CentOS ]]; then
+      local rpm_count_command rpm_count_result
+      if ! rpm_count_command=$(RPM_COUNT_REMOTE_COMMAND); then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" yum "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "RPM count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- bash -c "$rpm_count_command"
+      if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 || "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" yum "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "Could not determine RPM update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      rpm_count_result="$QEMU_EXEC_STDOUT"
+      if ! PARSE_RPM_UPDATE_COUNTS "$rpm_count_result"; then
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" yum "null" "null" error RPM_COUNT_UNAVAILABLE \
+          "RPM update count metadata is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        return 1
+      fi
+      UPDATES=$RPM_COUNTS_TOTAL
+      if [[ "$UPDATES" -gt 0 ]]; then
+        echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+      fi
+      [[ "$UPDATES" -gt 0 ]] && PRINT_UPDATE_TOTAL "$UPDATES"
+      QEMU_YUM_STATUS=ok
+      [[ "$UPDATES" -gt 0 ]] && QEMU_YUM_STATUS=updates_available
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS" yum "$UPDATES" false "$QEMU_YUM_STATUS" "" "" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now "" "" "" "" "${PACKAGE_DETAILS_JSON:-}"
+    else
+      STATUS_MODEL_RECORD "$VM" vm qga true "$OS" "" "null" "null" unsupported UNSUPPORTED_OS "No supported updater detected"
+    fi
+  fi
+}
+
+HAOS_PARSE_UPDATE_INFO () {
+  python3 -c '
+import json
+import sys
+
+try:
+    payload = json.load(sys.stdin)
+except (ValueError, TypeError):
+    raise SystemExit(1)
+
+if payload.get("result") != "ok" or not isinstance(payload.get("data"), dict):
+    raise SystemExit(1)
+
+data = payload["data"]
+version = data.get("version")
+update_available = data.get("update_available")
+
+if not isinstance(version, str) or not version:
+    raise SystemExit(1)
+if not isinstance(update_available, bool):
+    raise SystemExit(1)
+
+print("{}\t{}".format(
+    version,
+    "true" if update_available else "false"
+))
+'
+}
+
+CHECK_VM_QEMU_HAOS () {
+  local os_payload core_payload os_parsed core_parsed
+  local os_version os_update core_version core_update
+  local updates=0 status=ok display_os
+
+  QEMU_GUEST_EXEC_READONLY "$VM" --timeout 60 -- /usr/bin/ha os info --raw-json
+  if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga false "Home Assistant OS" ha \
+      "null" false error QGA_TRANSPORT \
+      "HAOS OS check failed: ${QEMU_EXEC_OUTPUT}" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 1
+  fi
+  if [[ "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga true "Home Assistant OS" ha \
+      "null" false error HAOS_CHECK \
+      "ha os info failed: ${QEMU_EXEC_OUTPUT}" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 1
+  fi
+
+  os_payload="$QEMU_EXEC_STDOUT"
+  if ! os_parsed=$(printf '%s' "$os_payload" | HAOS_PARSE_UPDATE_INFO); then
+    STATUS_MODEL_RECORD "$VM" vm qga true "Home Assistant OS" ha \
+      "null" false error HAOS_INVALID_RESPONSE \
+      "Invalid ha os info response" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 1
+  fi
+
+  IFS=$'\t' read -r os_version os_update <<< "$os_parsed"
+
+  QEMU_GUEST_EXEC_READONLY "$VM" --timeout 60 -- /usr/bin/ha core info --raw-json
+  if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga false "Home Assistant OS ${os_version}" ha \
+      "null" false error QGA_TRANSPORT \
+      "HA Core check failed: ${QEMU_EXEC_OUTPUT}" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 1
+  fi
+  if [[ "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga true "Home Assistant OS ${os_version}" ha \
+      "null" false error HAOS_CHECK \
+      "ha core info failed: ${QEMU_EXEC_OUTPUT}" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 1
+  fi
+
+  core_payload="$QEMU_EXEC_STDOUT"
+  if ! core_parsed=$(printf '%s' "$core_payload" | HAOS_PARSE_UPDATE_INFO); then
+    STATUS_MODEL_RECORD "$VM" vm qga true "Home Assistant OS ${os_version}" ha \
+      "null" false error HAOS_INVALID_RESPONSE \
+      "Invalid ha core info response" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 1
+  fi
+
+  IFS=$'\t' read -r core_version core_update <<< "$core_parsed"
+
+  [[ "$os_update" == true ]] && updates=$((updates + 1))
+  [[ "$core_update" == true ]] && updates=$((updates + 1))
+  [[ "$updates" -gt 0 ]] && status=updates_available
+
+  display_os="Home Assistant OS ${os_version}"
+  [[ -n "$core_version" ]] && display_os+=" / Core ${core_version}"
+
+  STATUS_MODEL_RECORD "$VM" vm qga true "$display_os" ha \
+    "$updates" false "$status" "" "" \
+    "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME" null null "" now
+
+  if [[ "$updates" -gt 0 ]]; then
+    echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+    PRINT_UPDATE_TOTAL "$updates"
+  fi
+
+  return 0
+}
+
+CHECK_VM_QEMU_WINDOWS () {
+  local result marker check_status updates reboot message windows_os reachable=true error_code=WINDOWS_UPDATE_CHECK
+  local windows_transport="${WINDOWS_CHECK_TRANSPORT:-qga}"
+  local history_b64 history_json="" history_only="${UU_WINDOWS_HISTORY_ONLY:-false}"
+
+  WINDOWS_CHECK_EXEC_READONLY() {
+    if [[ "$windows_transport" != ssh ]]; then
+      QEMU_GUEST_EXEC_READONLY "$@"
+      return
+    fi
+    local output rc=0
+    shift
+    while (($# > 0)) && [[ "$1" != -- ]]; do shift; done
+    [[ "${1:-}" == -- ]] && shift
+    output=$(UU_SSH_COMMAND_TIMEOUT=120 RUN_SSH_COMMAND \
+      "$WINDOWS_CHECK_SSH_HOST" "$WINDOWS_CHECK_SSH_PORT" "$WINDOWS_CHECK_SSH_USER" "$@" 2>&1) || rc=$?
+    QEMU_EXEC_STDOUT="$output"
+    QEMU_EXEC_STDERR=""
+    QEMU_EXEC_OUTPUT="$output"
+    QEMU_EXEC_EXITCODE="$rc"
+    QEMU_EXEC_TRANSPORT_RC=0
+    QEMU_EXEC_ERROR_CLASS=SSH_GUEST_EXEC
+    if [[ "$rc" == 124 || "$rc" == 255 ]]; then
+      QEMU_EXEC_TRANSPORT_RC=1
+      QEMU_EXEC_EXITCODE=0
+      [[ "$rc" == 124 ]] && QEMU_EXEC_ERROR_CLASS=SSH_TIMEOUT || QEMU_EXEC_ERROR_CLASS=SSH_CONNECTION_FAILED
+    fi
+  }
+
+  if [[ -n "${WINDOWS_CHECK_OS_NAME:-}" ]]; then
+    windows_os="$WINDOWS_CHECK_OS_NAME"
+  else
+    windows_os=$(printf '%s\n' "$OS" | sed -nE 's/^[[:space:]]*"pretty-name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -n 1)
+    if [[ -z "$windows_os" ]]; then
+      windows_os=$(printf '%s\n' "$OS" | sed -nE 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -n 1)
+    fi
+  fi
+  windows_os="${windows_os:-Windows}"
+  if ! declare -f WINDOWS_POWERSHELL_ENCODE >/dev/null 2>&1; then
+    STATUS_MODEL_RECORD "$VM" vm "$windows_transport" true "$windows_os" windows-update "null" "null" error WINDOWS_HELPER_MISSING "Windows update helper is not installed"
+    return 1
+  fi
+  if [[ "$history_only" == true ]]; then
+    WINDOWS_CHECK_EXEC_READONLY "$VM" --timeout 120 -- powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$(WINDOWS_POWERSHELL_ENCODE history 20)"
+  else
+    WINDOWS_CHECK_EXEC_READONLY "$VM" --timeout 120 -- powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$(WINDOWS_POWERSHELL_ENCODE check)"
+  fi
+  if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
+    reachable=false
+    [[ "$windows_transport" == ssh ]] && error_code=SSH_TRANSPORT || error_code=QGA_TRANSPORT
+    local qga_message="${QEMU_EXEC_OUTPUT}"
+    [[ -n "${CHECK_SSH_FALLBACK_ERROR:-}" ]] && qga_message="${CHECK_SSH_FALLBACK_ERROR}; QGA: ${qga_message}"
+    STATUS_MODEL_RECORD "$VM" vm "$windows_transport" "$reachable" "$windows_os" windows-update "null" "null" error "$error_code" "$qga_message"
+    return 1
+  fi
+  if [[ "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+    error_code=GUEST_COMMAND_FAILED
+    STATUS_MODEL_RECORD "$VM" vm "$windows_transport" "$reachable" "$windows_os" windows-update "null" "null" error "$error_code" "${QEMU_EXEC_OUTPUT}"
+    return 1
+  fi
+  if [[ "$history_only" == true ]]; then
+    history_b64=$(printf '%s\n' "$QEMU_EXEC_STDOUT" | tr -d '\r' | sed -n 's/^UU_WINDOWS|history|//p' | tail -n 1)
+    if [[ -z "$history_b64" ]]; then
+      STATUS_MODEL_RECORD "$VM" vm "$windows_transport" true "$windows_os" windows-update "null" "null" error WINDOWS_HISTORY_UNAVAILABLE "Windows Update Agent history was not returned"
+      return 1
+    fi
+    history_json=$(python3 - "$history_b64" <<'PY'
+import base64
+import json
+import sys
+
+try:
+    raw = base64.b64decode(sys.argv[1], validate=True)
+    if len(raw) > 262144:
+        raise ValueError("history payload is too large")
+    payload = json.loads(raw.decode("utf-8"))
+    entries = payload.get("entries") if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or len(entries) > 50:
+        raise ValueError("history payload is invalid")
+    if payload.get("source") != "Windows Update Agent":
+        raise ValueError("history source is invalid")
+    normalized = {"source": payload["source"], "history": entries}
+    if isinstance(payload.get("queried_at"), str):
+        normalized["queried_at"] = payload["queried_at"]
+    print(json.dumps(normalized, ensure_ascii=False, separators=(",", ":")))
+except (ValueError, UnicodeError, json.JSONDecodeError, KeyError):
+    raise SystemExit(1)
+PY
+    ) || history_json=""
+    if [[ -z "$history_json" ]]; then
+      STATUS_MODEL_RECORD "$VM" vm "$windows_transport" true "$windows_os" windows-update "null" "null" error WINDOWS_HISTORY_INVALID "Windows Update Agent history was invalid"
+      return 1
+    fi
+    STATUS_MODEL_RECORD "$VM" vm "$windows_transport" true "$windows_os" windows-update "null" "null" history_only "" "" \
+      "${STATUS_MODEL_NODE:-}" "${STATUS_MODEL_GUEST_NAME:-}" "null" "null" "$history_json"
+    return 0
+  fi
+  result=$(printf '%s' "$QEMU_EXEC_STDOUT" | tr -d '\r' | sed -n '/^UU_WINDOWS|/p' | tail -n 1)
+  IFS='|' read -r marker check_status updates reboot message <<< "$result"
+  if [[ "$marker" != UU_WINDOWS || "$check_status" != ok || ! "$updates" =~ ^[0-9]+$ || ("$reboot" != true && "$reboot" != false) ]]; then
+    STATUS_MODEL_RECORD "$VM" vm "$windows_transport" true "$windows_os" windows-update "null" "null" error WINDOWS_UPDATE_CHECK "Invalid Windows Update response: $result"
+    return 1
+  fi
+  STATUS_MODEL_STATUS=ok
+  [[ "$updates" -gt 0 || "$reboot" == true ]] && STATUS_MODEL_STATUS=updates_available
+  history_b64=$(printf '%s\n' "$QEMU_EXEC_STDOUT" | tr -d '\r' | sed -n 's/^UU_WINDOWS|history|//p' | tail -n 1)
+  if [[ -n "$history_b64" ]]; then
+    history_json=$(python3 - "$history_b64" <<'PY'
+import base64
+import json
+import sys
+
+try:
+    raw = base64.b64decode(sys.argv[1], validate=True)
+    if len(raw) > 262144:
+        raise ValueError("history payload is too large")
+    payload = json.loads(raw.decode("utf-8"))
+    entries = payload.get("entries") if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or len(entries) > 50:
+        raise ValueError("history payload is invalid")
+    if payload.get("source") != "Windows Update Agent":
+        raise ValueError("history source is invalid")
+    normalized = {"source": payload["source"], "history": entries}
+    if isinstance(payload.get("queried_at"), str):
+        normalized["queried_at"] = payload["queried_at"]
+    print(json.dumps(normalized, ensure_ascii=False, separators=(",", ":")))
+except (ValueError, UnicodeError, json.JSONDecodeError, KeyError):
+    raise SystemExit(1)
+PY
+    ) || history_json=""
+  fi
+  STATUS_MODEL_RECORD "$VM" vm "$windows_transport" true "$windows_os" windows-update "$updates" "$reboot" "$STATUS_MODEL_STATUS" "" "" \
+    "${STATUS_MODEL_NODE:-}" "${STATUS_MODEL_GUEST_NAME:-}" "null" "null" "$history_json" now
+  if [[ "$updates" -gt 0 || "$reboot" == true ]]; then
+    echo -e "${GN}VM ${BL}$VM${CL} : ${GN}$NAME${CL}"
+    PRINT_UPDATE_SPLIT Unknown Unknown
+  fi
+  [[ "$reboot" == true ]] && echo -e "${OR} Reboot required${CL}"
+  return 0
+}
+
+# Output to file
+OUTPUT_TO_FILE () {
+  if [[ "$RDU" != true && "$RICM" != true ]]; then
+    touch $LOCAL_FILES/check-output
+    exec > >(tee $LOCAL_FILES/check-output)
+    touch $LOCAL_FILES/mail-output
+  fi
+}
+
+# Exit
+# shellcheck disable=SC2329
+EXIT () {
+  # Create the mail output from the completed check output.
+  if [[ "$RDU" != true && "$RICM" != true && "${UU_DEFER_NOTIFICATION:-false}" != true ]]; then
+    # Close the tee input before waiting for its final writes.
+    exec 1>/dev/null
+    wait
+    if [[ -f "$LOCAL_FILES/check-output" ]]; then
+      local status_notification_sent=false
+      # Apply the scheduled-check policy before any legacy renderer can run.
+      # This keeps older fallback installations from bypassing the central
+      # status-model gate when scheduled notifications are disabled.
+      if [[ "${UU_JOB_SOURCE:-}" == scheduler || "${UU_SCHEDULED_CHECK:-false}" == true ]]; then
+        local scheduled_email_enabled
+        scheduled_email_enabled=$(awk -F'"' '/^EMAIL_DAILY_CHECK=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+        [[ "${scheduled_email_enabled:-true}" == true ]] || status_notification_sent=true
+      fi
+      if declare -f STATUS_MODEL_SEND_NOTIFICATION >/dev/null 2>&1 &&
+        STATUS_MODEL_SEND_NOTIFICATION "$LOCAL_FILES/status.json" "$CONFIG_FILE"; then
+        status_notification_sent=true
+      fi
+      # A scoped job owns its notification decision.  Never fall back to the
+      # legacy global renderer, which would mix unrelated status records into
+      # a single-target mail.
+      if [[ "${UU_SINGLE_TARGET:-false}" == true ]]; then
+        status_notification_sent=true
+      fi
+      if [[ "$status_notification_sent" != true ]]; then
+        {
+          echo -e "Available Updates:"
+          echo -e "S = Security / N = Normal\n"
+          if declare -f STATUS_MODEL_STRIP_ANSI >/dev/null 2>&1; then
+            STATUS_MODEL_STRIP_ANSI < "$LOCAL_FILES/check-output"
+          else
+            sed -r \
+              -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" \
+              -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
+              -e "s/\[[0-9]{1,3}(;[0-9]{1,3})*m//g" |
+              "$LOCAL_FILES/check-output"
+          fi
+        } > "$LOCAL_FILES/mail-output"
+        chmod 640 "$LOCAL_FILES/mail-output"
+        if [[ $(stat -c%s "$LOCAL_FILES/mail-output") -gt 46 ]]; then
+          if declare -f STATUS_MODEL_SEND_MULTIPART_MAIL >/dev/null 2>&1; then
+            STATUS_MODEL_SEND_MULTIPART_MAIL \
+              "Ultimate Updater summary - $HOSTNAME" \
+              "$EMAIL_SENDER" \
+              "$EMAIL_USER" < "$LOCAL_FILES/mail-output"
+          elif declare -f STATUS_MODEL_SEND_HTML_MAIL >/dev/null 2>&1; then
+            STATUS_MODEL_SEND_HTML_MAIL \
+              "Ultimate Updater summary - $HOSTNAME" \
+              "$EMAIL_SENDER" \
+              "$EMAIL_USER" < "$LOCAL_FILES/mail-output"
+          elif declare -f STATUS_MODEL_SEND_TEXT_MAIL >/dev/null 2>&1; then
+            STATUS_MODEL_SEND_TEXT_MAIL \
+              "Ultimate Updater summary - $HOSTNAME" \
+              "$EMAIL_SENDER" \
+              "$EMAIL_USER" < "$LOCAL_FILES/mail-output"
+          else
+            mail \
+              -a 'Content-Type: text/plain; charset=UTF-8' \
+              -a 'Content-Transfer-Encoding: 8bit' \
+              -r "$EMAIL_SENDER" \
+              -s "Ultimate Updater summary - $HOSTNAME" \
+              "$EMAIL_USER" < "$LOCAL_FILES/mail-output"
+          fi
+        elif [[ "$EMAIL_NO_UPDATES" == true ]]; then
+          if declare -f STATUS_MODEL_SEND_MULTIPART_MAIL >/dev/null 2>&1; then
+            printf '%s\n' "No updates found during search" |
+              STATUS_MODEL_SEND_MULTIPART_MAIL \
+                "Ultimate Updater" "$EMAIL_SENDER" "$EMAIL_USER"
+          elif declare -f STATUS_MODEL_SEND_HTML_MAIL >/dev/null 2>&1; then
+            printf '%s\n' "No updates found during search" |
+              STATUS_MODEL_SEND_HTML_MAIL \
+                "Ultimate Updater" "$EMAIL_SENDER" "$EMAIL_USER"
+          elif declare -f STATUS_MODEL_SEND_TEXT_MAIL >/dev/null 2>&1; then
+            printf '%s\n' "No updates found during search" |
+              STATUS_MODEL_SEND_TEXT_MAIL \
+                "Ultimate Updater" "$EMAIL_SENDER" "$EMAIL_USER"
+          else
+            printf '%s\n' "No updates found during search" |
+              mail \
+                -a 'Content-Type: text/plain; charset=UTF-8' \
+                -a 'Content-Transfer-Encoding: 8bit' \
+                -r "$EMAIL_SENDER" \
+                -s "Ultimate Updater" \
+                "$EMAIL_USER"
+          fi
+        fi
+      fi
+    fi
+  fi
+  if [[ "${UU_REMOTE_DEFER_STATUS_FINISH:-false}" != true ]] &&
+    declare -f STATUS_MODEL_CLEANUP >/dev/null 2>&1; then
+    STATUS_MODEL_CLEANUP
+  fi
+}
+trap EXIT EXIT
+
+# Run
+
+# Debug
+DEBUG=$(awk -F'"' '/^DEBUG=/ {print $2}' $CONFIG_FILE)
+if [[ "$DEBUG" == true ]]; then
+  set -x
+fi
+
+# Check Cluster Mode
+if [[ -f /etc/corosync/corosync.conf ]]; then
+  HOSTS=$(awk '/ring0_addr/{print $2}' "/etc/corosync/corosync.conf")
+  MODE="Cluster"
+else
+  MODE="Host"
+fi
+
+# Read config
+READ_WRITE_CONFIG
+STATUS_MODEL_ENABLED=false
+status_model_init_rc=0
+if STATUS_MODEL_INIT; then
+  STATUS_MODEL_ENABLED=true
+else
+  status_model_init_rc=$?
+  CHECK_FAILURE=1
+  mark_check_hard_failure
+fi
+STATUS_MODEL_DIAGNOSTIC "STATUS_MODEL_INIT node=${STATUS_MODEL_NODE:-${HOSTNAME:-unknown}} script=${STATUS_MODEL_SCRIPT:-unknown} file=${STATUS_MODEL_FILE:-unknown} records=${STATUS_MODEL_RECORD_FILE:-unknown} enabled=$STATUS_MODEL_ENABLED rc=$status_model_init_rc"
+if [[ -n "${UU_JOB_SOURCE:-}" ]]; then
+  STATUS_MODEL_DIAGNOSTIC "REMOTE_JOB_SOURCE=${UU_JOB_SOURCE} REMOTE_INITIAL_INVENTORY=$INITIAL_INVENTORY"
+fi
+if CHECK_GLOBAL_INTERNET_REQUIRED "${1:-}"; then
+  if ! CHECK_GLOBAL_INTERNET; then
+    echo -e "${OR} Host internet precheck failed or timed out${CL}"
+    mark_check_hard_failure
+    exit 2
+  fi
+  STATUS_MODEL_DIAGNOSTIC "HOST_INTERNET_PREFLIGHT=pass"
+fi
+ARGUMENTS "$@"
+# Print any tag selection summary captured during config parse
+if [[ "$RDU" != true && "$RICM" != true && "$TAG_OUTPUT" != false && "${UU_SINGLE_TARGET_CHECK:-false}" != true ]]; then if declare -f print_tag_log >/dev/null 2>&1; then print_tag_log; fi; fi
+
+RUN_AUTOMATIC_CHECK_DISPATCH () {
+  if [[ "$MODE" =~ Cluster ]]; then HOST_CHECK_START; else
+    if [[ "$WITH_HOST" == true ]] && { [[ "${UU_CHECK_SCOPE:-}" == host || "$USE_INTERNAL_TARGET_SELECTION" != true ]] || TARGET_SELECTION_ALLOWS check "host:$(hostname -s 2>/dev/null || hostname)" "host:$(hostname -s 2>/dev/null || hostname)"; }; then CHECK_HOST_ITSELF; fi
+    if [[ "$WITH_LXC" == true ]]; then CONTAINER_CHECK_START; fi
+    if [[ "$WITH_VM" == true ]]; then VM_CHECK_START; fi
+  fi
+}
+
+# Run without commands (Automatic Mode)
+if [[ "$COMMAND" != true && "$RDU" == true ]]; then
+  OUTPUT_TO_FILE
+elif [[ "$COMMAND" != true ]]; then
+  OUTPUT_TO_FILE
+  RUN_AUTOMATIC_CHECK_DISPATCH
+fi
+
+# Refresh the local MOTD version cache without making the login path depend on GitHub.
+UPDATE_VERSION_CACHE >/dev/null 2>&1 || true
+if [[ "$STATUS_MODEL_ENABLED" == true && "${UU_REMOTE_DEFER_STATUS_FINISH:-false}" != true ]]; then
+  if STATUS_MODEL_GLOBAL_SCOPE_IS_PARTIAL; then
+    STATUS_MODEL_PARTIAL=true
+  fi
+  if [[ "${UU_GLOBAL_CHECK:-false}" == true && ! -s "${STATUS_MODEL_RECORD_FILE:-}" ]]; then
+    STATUS_MODEL_PARTIAL=true
+    STATUS_MODEL_MARK_ZERO_TARGETS
+  fi
+  STATUS_MODEL_WRITE_RUN_META
+  if declare -f STATUS_MODEL_HAS_FAILURES >/dev/null 2>&1 && STATUS_MODEL_HAS_FAILURES; then
+    CHECK_FAILURE=1
+  fi
+  status_finish_rc=0
+  status_finish_error_file="${STATUS_MODEL_DIAGNOSTICS_FILE:-$LOCAL_FILES/.status-model-diagnostics.$$}.finish-error"
+  STATUS_MODEL_FINISH >/dev/null 2>"$status_finish_error_file" || status_finish_rc=$?
+  if [[ "$status_finish_rc" -ne 0 ]]; then
+    CHECK_FAILURE=1
+    mark_check_hard_failure
+  fi
+  status_finish_reason=none
+  if [[ -s "$status_finish_error_file" ]]; then
+    status_finish_reason=$(tr '\n' ' ' < "$status_finish_error_file" | cut -c1-500)
+  fi
+  status_finish_exists=false
+  [[ -s "${STATUS_MODEL_FILE:-}" ]] && status_finish_exists=true
+  status_finish_size=0
+  if [[ "$status_finish_exists" == true ]]; then
+    status_finish_size=$(stat -c '%s' "$STATUS_MODEL_FILE" 2>/dev/null || printf '0')
+  fi
+  STATUS_MODEL_DIAGNOSTIC "STATUS_MODEL_FINISH node=${STATUS_MODEL_NODE:-${HOSTNAME:-unknown}} file=${STATUS_MODEL_FILE:-unknown} records=${STATUS_MODEL_RECORD_FILE:-unknown} rc=$status_finish_rc exists=$status_finish_exists size=$status_finish_size reason=$status_finish_reason"
+  rm -f -- "$status_finish_error_file"
+fi
+
+exit "$CHECK_FAILURE"

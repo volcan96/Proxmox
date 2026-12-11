@@ -3,7 +3,282 @@ Changelog:
 
 **Unreleased**
 
-No changes yet.
+Added:
+- `WEB_UI_ENABLED=false` in `web-ui.conf` (default `true`, no change for
+  existing installs) keeps the installer from enabling, starting or restarting
+  the Web UI service, and the initial system inventory is skipped without
+  writing a `start_failed` marker. Only `true` or `false`, optionally in one
+  matching pair of quotes, is accepted. Refs #413.
+- `VM_DIST_UPGRADE` (default `false`): one global opt-in that lets Debian and
+  Ubuntu VM updates run `apt-get dist-upgrade` instead of `apt-get upgrade`, on
+  the SSH and QEMU Guest Agent paths alike, so packages that `upgrade` keeps
+  back (such as new versioned kernel header packages) are installed. It does
+  not start a release upgrade. `dist-upgrade` can remove packages.
+- Dashboard action areas now explain Check, Update, and Bulk selection more
+  clearly, separating node actions from bulk selection without repeating
+  `BULK` in each guest row.
+- WebUI HTTP/1.1 keep-alive requests now reset per-request authentication
+  state, preventing stale session state from causing false `401` logouts
+  during `/api/jobs` polling.
+- Web UI theme support with Modern and Classic visual styles; the selected
+  theme is a browser-local preference and defaults to Modern.
+- Proxmox Web UI login support for TOTP, single-use recovery keys, and
+  realm-enforced YubiKey OTP through a short-lived server-side challenge flow.
+- Proxmox WebAuthn login support through the same server-side challenge flow,
+  with browser assertion handling and secure origin validation.
+- API-2.6 update context propagation, target-scoped unsafe-script rejection,
+  and noninteractive external/remote dispatch safeguards.
+- API-2.7 lifecycle-safe API update preflight for originally stopped guests;
+  unsafe or unverifiable optional paths are rejected before guest start.
+- Opt-in automatic reboot handling with one-time legacy configuration migration
+  and explicit Web UI confirmation.
+- Package freshness and package-status metadata for distinguishing document
+  freshness, target observation, successful package checks, and update history.
+- Issue #378: additive API-v1 integration metadata now includes `os_display`,
+  managed-target filtering for `/api/v1/jobs`, and the read-only
+  `/api/v1/capabilities` endpoint for lifecycle and stopped-guest behavior;
+  API and schema versions remain `1`.
+- Issue #378: `/api/v1/status?include=power_state` optionally exposes the
+  current Proxmox `/cluster/resources` state with `source=proxmox` and
+  `observed_at`, securely maps VM/LXC/host targets, returns `null` for
+  External/Remote or invalid/ambiguous live data, never uses historical values
+  or changes persisted status, and leaves normal `/api/v1/status` polling
+  unchanged without the additional query.
+- Issue #378: API-v1 package details now expose normalized per-target entries
+  with `name`, `old_version`, and `new_version`; current successful checks with
+  no available updates use `packages=[]`, while missing, invalid, stale, or
+  unverifiable details use `packages=null`. APT counts remain valid when
+  version data is missing without publishing incomplete details, package lists
+  are deterministically sorted, and External DNF/YUM checks follow the same
+  empty-list/null semantics; API and schema versions remain `1` and existing
+  persistence, freshness, identity, and security semantics are unchanged.
+- Issue #378: the Web UI now provides a separate API management page with its
+  own `API` navigation entry, safe token metadata, one-time secret display,
+  authenticated CSRF-protected token revocation, and an overview of the
+  available API endpoints; API enable/disable remains CLI-only.
+- Issue #379: optional automatic repair of a clearly interrupted dpkg state is
+  available before APT updates through the disabled-by-default
+  `APT_AUTO_REPAIR_DPKG` setting.
+- Issue #379: the repair uses a read-only `dpkg --audit` preflight, allows at
+  most one bounded-timeout repair attempt per target, and supports the host,
+  LXC, VM over SSH, and VM over QEMU Guest Agent APT paths.
+- Issue #379: the Web UI exposes the setting as a Boolean field with explicit
+  maintainer-script and host-protection help, using the existing secure
+  `/api/config` persistence path.
+- Optional provider-neutral Apprise notifications can be enabled independently
+  of email with protected provider configuration, bounded delivery, and
+  deduplication.
+- Optional scheduled success heartbeats are available for fully successful
+  scheduled inventory checks through protected file configuration.
+
+Improved:
+- Classic theme target-selection controls now retain the graphite palette
+  for shared action groups, table headers, borders, backgrounds, and focus states
+  instead of inheriting Modern blue styling.
+- Global Check-all and Update-all target selection is presented consistently in
+  node cards and guest tables with labelled Default, Only, and Exclude states.
+- Target-selection changes update immediately while pending, recover visibly on
+  errors, and ignore stale responses from earlier changes.
+- Issue #312: Windows VM inventory and update paths now retain transport- and
+  agent-aware results while unsupported or unverifiable paths remain fail-closed.
+- Email notifications use UTF-8 multipart/alternative messages with plain-text
+  and escaped HTML parts; the existing mail(1) HTML/plaintext transport remains
+  available as a fallback when the sendmail-compatible interface is unavailable
+  or cannot deliver.
+- Issue #382: configured VM SSH is preferred with QEMU Guest Agent fallback,
+  including the required target-bound context for remote and global checks.
+- Issue #390: Proxmox authentication diagnostics classify realm, ticket, RBAC,
+  transport, HTTP, and malformed-response failures in the service journal
+  without exposing credentials; RBAC lookups remain bounded.
+- Issue #379: normal `/api/v1/status`, `/api/v1/status-summary`, and
+  `/api/status-summary` requests now trigger asynchronous remote
+  reconciliation without adding update, guest, snapshot, or lifecycle actions.
+- Issue #379: remote reconciliation uses an asynchronous single-flight
+  reconciler with existing locks, bounded retry handling, idempotency, and
+  identity, generation, and operations-ID gates.
+- Issue #379: update baselines are checked for freshness, target identity,
+  reachability, invalidation, and active mutations before repair and update;
+  the identity-bound baseline continues to be handed to remote workers.
+- Issue #378: the separate Jobs navigation entry was removed while Jobs, Logs,
+  live output, and download functionality remain available through the
+  Overview; the API page displays the `API under development` banner with a
+  red background, black centered text, and a note that endpoint names and
+  semantics may change before release.
+- API check-all identity and target-context handling now separates global
+  dispatch from single-target validation while retaining node and remote
+  identity guards.
+- Inventory handling preserves valid targets including stopped LXCs and VMs
+  without a supported transport, and records the correct target names.
+- Update-result semantics distinguish completed updates from no-op, skipped,
+  unsupported, failed, and completed-with-warnings runs.
+- Status-mail and summary rendering is scoped to the current run, including
+  complete cluster, external, and remote results without duplicate guest
+  sections or stale update-result data.
+- Transient guest connectivity failures use a bounded read-only retry for
+  LXC and VM SSH/QGA checks.
+- Guest dpkg repair runs after the existing snapshot/backup gates, while the
+  Proxmox host's possible lack of snapshot/backup protection is reported
+  explicitly.
+
+Fixed:
+- The welcome screen prints `Available Updates: none` when nothing is pending
+  and no reboot is needed, instead of the header and the S / N legend above
+  an empty list.
+- `cleanup_remote_ref` declares `prune_lock` in its own `local` (ShellCheck SC2318,
+  which failed the lint workflow).
+- The welcome screen no longer hides a pending reboot. Since the welcome
+  summary was rendered from status.json (16 sep 2026) a host that only needed
+  a reboot was never listed, and the host line had no reboot mark at all (the
+  earlier summary printed "Reboot required" under the host). A checked target
+  with `reboot_required` is now listed even with no updates, and the host line
+  is written as before: `Host : <node>` with ` Reboot required` on the next
+  line (guest lines keep their `Reboot` mark). Targets that were not
+  checked successfully are still left out.
+- The internet preflight of an SSH-managed VM always failed, so every such VM
+  was skipped with "Internet check fail". The retry probe passed
+  `bash -c <command>` to ssh, which joins its arguments with spaces for the
+  remote shell, so the guest ran a bare `ping` without a destination. The
+  command is now sent as one string, as the check path already does.
+- The SSH VM DPKG audit and repair preflight now sends each command as one
+  remote command string as well, so the remote login shell receives the full
+  `dpkg --audit` and configuration command instead of splitting `bash -c`
+  arguments incorrectly.
+- A target that another node only observes could stay invalidated for good
+  after one failed APT count (for example two nodes checking at the same
+  moment and colliding on the APT lock). The record loses its package check
+  time and holds no reservation, and only a check on the node that owns the
+  target, or a result carrying the reservation's operation ID, could clear it,
+  so every later successful remote check was ignored. A later valid remote
+  result with full provenance, taken outside a mutation, now replaces such a
+  record. Records with a reservation, an operation ID, an active mutation or a
+  package check time keep their existing rules.
+- The welcome screen's "Last Update Check" age and its list now come from the
+  same file. The age was the modification time of `check-output`, which every
+  run rewrites (partial runs and the cluster hand-back included), while the list
+  is rendered from `status.json`, so the two were not aligned: the age could be
+  newer than some of the checks behind the list. It is now the oldest
+  `package_checked_at` in `status.json`. When the checks are far apart the
+  oldest system is named and the most recent age is added, for example
+  `Last Update Check: 3 day(s) ago (pve), most recent 15 minute(s) ago`, so
+  one old check is not read as the age of all of them. `check-output` is only
+  the fallback when `status.json` has no usable timestamp.
+- Remote node references and worker workspaces no longer pile up. A node run
+  registered by a cluster update has a reference and a cached state line in the
+  job state directory but no local job state, so the job retention never
+  retired it, and its `/tmp/ultimate-updater-update-node-*` workspace stayed on
+  the node whenever the result was not imported (36 references and 29
+  workspaces after about two weeks on a two node cluster). An imported
+  reference is now removed after 7 days. A pending one is removed after 14
+  days, together with its workspace on the node, which is only deleted when its
+  path has the exact shape the updater creates and its owner node/transport
+  pair matches the canonical cluster inventory; unknown or contradictory
+  references are retained. Cleanup is serialized with reconciliation and a
+  node that cannot be reached keeps its reference for a later retry. This runs
+  when a node run is registered and with every job listing. The limits can be
+  changed with `UU_REMOTE_REF_DONE_DAYS` and `UU_REMOTE_REF_PENDING_DAYS`.
+- Remote reconciliation now validates persisted worker workspaces and
+  canonical owner-node mappings before reading remote artifacts or removing a
+  worker workspace; invalid or ambiguous references remain pending and fail
+  closed.
+- Issue #402: single-target numeric VMIDs from 3 through 9 digits are accepted;
+  shorter, longer, and nonnumeric target arguments remain rejected.
+- Issue #403: single-target updates for guests on another cluster node reuse
+  the controller's streamed runtime handoff, so the owning node does not need
+  a persistent Ultimate Updater installation.
+- Local and remote Proxmox host routing now uses the canonical Corosync node
+  identity; multiple interfaces and SSH transport overrides no longer change
+  the classification.
+- Issues #388 and #393: cluster updates no longer reserve the controller's
+  own node before its local host run, so the host baseline preflight no longer
+  fails with `PENDING_BEFORE_INVALID` and skips the host packages. A remote
+  node with nothing to update now carries the controller's operation ID, so
+  the controller can clear its invalidation of that node. A node run that
+  exits 0 or 10 no longer ends the cluster run with "Update result was not
+  recorded", and exit 10 (nothing to update) is stored as
+  `completed_with_warnings` instead of `failed`.
+- A plain `update` run from the command line now refreshes every guest it
+  handled (updated or skipped) right after its reservation is completed, and
+  imports a remote node's result itself once the node reservation is
+  completed. Before, both refreshes started only from the Web UI, so a CLI run
+  left all guests and the other node reported as pending until the next check.
+  `UU_POST_UPDATE_STATUS_CAPTURE=false` turns the guest refresh off.
+- APT checks no longer count phased updates that the update run defers, so a
+  successful update no longer leaves them reported as pending. With
+  `INCLUDE_PHASED_UPDATES="true"` they are counted, in both the python-apt
+  helper and the POSIX `apt-count.sh` fallback, locally and remotely.
+- Issue #395: upgrades now repair unambiguous legacy guest identities and
+  establish missing current LXC/VM status records before reserving updates;
+  incompatible or ambiguous identities remain fail-closed.
+- Issue #393: local host updates now close their mutation reservation before
+  the post-update check, preventing a stale active-mutation state from
+  invalidating the next direct host update baseline.
+- Issue #383: APT checks refresh package metadata before structured counts;
+  unsafe or failed refreshes fail closed instead of reporting stale zeroes.
+- Issue #384: the Web UI now explains the verified-backup requirement when a
+  full update is blocked, without exposing untrusted target diagnostics.
+- Intentional transport, unsupported, and no-op cases remain neutral skipped
+  results, while technical transport and update failures remain failed.
+- Issue #387: update-log cleanup now waits for active capture and atomically
+  processes a separate copy, preventing truncated logs during cleanup.
+- Issue #388: host updates establish a valid read-only baseline before any
+  package mutation.
+- Issue #389: remote VM result identity remains correlated as a VM across
+  worker handback and summary rendering.
+- Issue #391: ANSI terminal sequences are removed from plaintext, HTML, Apprise,
+  and legacy notifications while CLI and persistent logs retain their output.
+- Issue #392: LXC internet preflight preserves the actual ping result through
+  SIGHUP-safe `pct exec` cleanup.
+- Issue #386: global cluster checks now stage target-bound SSH context for
+  matching remote VMs without QGA; foreign profiles and unrelated node
+  configuration are excluded, while inventory or staging failures are reported
+  explicitly instead of silently omitting the affected VM.
+- Issue #379: update results now fail closed when `pending_before` is missing
+  or invalid. Missing baselines produce `failed`,
+  `PENDING_BEFORE_UNAVAILABLE`, and exit code 96; invalid baselines produce
+  `failed`, `PENDING_BEFORE_INVALID`, and exit code 97.
+- Issue #379: stale update baselines are rejected fail-closed instead of being
+  reused for a false update result.
+- Issue #379: `pending_before=0` remains a `skipped` no-op with exit code 10;
+  a valid baseline with actual package mutation may produce `success`/`completed`,
+  while capture/preservation failures remain `completed_with_warnings`.
+- Issue #379: remote handback applies the same baseline and provenance
+  semantics, so missing provenance cannot create a false success; existing
+  reconciliation gates remain fail-closed.
+- No-op runs and paths without actual package mutation are no longer reported
+  as successful updates.
+- Capability checks run before unnecessary snapshot, lifecycle, or guest
+  access, while supported update paths retain their existing safety gates.
+- Missing, failed, or incomplete post-update captures no longer produce a
+  completed result; completed-with-warnings is reserved for an executed update
+  with a capture warning.
+- Unknown VM operating systems are no longer rendered as Linux by default.
+- Windows icon and recognition fallback uses existing OS, updater, and Windows
+  Update Agent metadata without claiming full Windows update support.
+- Stopped or paused guests with a neutral skip are no longer presented as
+  offline solely because no package check was performed.
+- A failed dpkg repair reports `DPKG_REPAIR_FAILED` and does not start an APT
+  follow-up path; a repair itself is never counted as an update success.
+- DNF/YUM, Pacman, APK, FreeBSD, Windows, and External-APT paths remain
+  unchanged by the optional dpkg repair.
+
+Security/Safety:
+- Trusted reverse-proxy authentication and origin handling now use bounded,
+  allowlisted validation for authenticated Web UI requests.
+- Externally pinned source updates and trusted staged sources validate branch,
+  identity, ownership, permissions, and complete payloads before installation.
+- Issue #379: remote status reconciliation remains fail-closed across target
+  identity, generation, operations-ID, provenance, and active-mutation gates;
+  no status query can clear a mutation invalidation without a validated
+  terminal result.
+- Issue #379: the authorized test-cluster validation confirmed repair-only /
+  no-op handling and a real remote package update, including automatic
+  reconciliation and `status_refresh=done`; repair-only runs remain distinct
+  from update success.
+- Capability and unsupported paths remain fail-closed before mutation,
+  snapshots, or guest lifecycle actions.
+- Connectivity retry repeats only bounded, read-only connectivity probes.
+- Retry and preflight paths introduce no additional lifecycle, snapshot, or
+  update actions.
 
 **v5.1.3** (30.09.2026)
 

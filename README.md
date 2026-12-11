@@ -1,8 +1,8 @@
 <div align="center">
 
-# Ultimate Updater 5.1.3
+# Ultimate Updater 5.2
 
-Status: Stable release.
+Status: Active development cycle for 5.2. Not a stable release.
 
 <img src="https://github.com/user-attachments/assets/df181f9c-683b-4e9b-9234-80c158c7da98"
        style="max-width: 100%; height: auto; display: block; margin: 0 auto;" />
@@ -43,17 +43,16 @@ Automation is supported, but control stays with you.
 
 ### 5.1.3
 
-5.1.3 is a stability, correctness, and hardening release focused on reliable
-update execution, checks, remote operation, notifications, result handling,
-installer/self-update behavior, and terminal handling.
+Stable release focused on stability, correctness, and hardening across the
+existing 5.1 Web UI generation.
 
 ### 5.2
 
-The next development cycle is planned to focus on broader system support and
-continued UI evolution:
+The current development cycle is planned to focus on broader system support
+and continued UI evolution:
 
-- Web UI evolution, including theme and skin support while preserving Ultimate
-  Updater's independent visual identity.
+- Web UI evolution, now including Modern and Classic theme support while
+  preserving Ultimate Updater's independent visual identity.
 - More mature Windows integration through the existing QGA and PowerShell
   direction, including update detection, execution, reboot-required state,
   capability handling, and production-quality validation.
@@ -61,8 +60,8 @@ continued UI evolution:
   updates, package-manager capabilities, status integration, notifications,
   and stronger APT/RPM handling.
 
-These are planned focus areas, not guarantees of specific 5.2 scope or
-ordering.
+These remain broader planned focus areas, not guarantees of specific 5.2 scope
+or ordering.
 
 ## What it does
 
@@ -99,6 +98,9 @@ Start with these three guides:
 2. Review [configuration and safety settings](docs/configuration.md).
 3. Learn the difference between [checks and updates](docs/checks-and-updates.md).
 
+For Windows VMs, read the [Windows preparation and troubleshooting guide](docs/windows.md)
+before enabling an update path.
+
 Then use the [Web UI](docs/web-ui.md) to review the inventory and run a check
 before deliberately starting an update.
 
@@ -108,6 +110,9 @@ The authenticated Web UI is served by `ultimate-updater-web.service` on port
 8765, preferably over HTTPS. It provides the dashboard, target details,
 checks, updates, settings, Internal SSH management, persistent jobs/logs, and
 version/build information. See [Web UI](docs/web-ui.md).
+
+External read-only integrations can use the separately disabled-by-default
+[integration API v1](docs/api-v1.md).
 
 ![Ultimate Updater Web UI dashboard](docs/images/web-ui/dashboard.png)
 
@@ -145,6 +150,7 @@ and limitations in [Supported systems](docs/supported-systems.md) and
 - [Checks and updates](docs/checks-and-updates.md)
 - [Cluster operation](docs/cluster.md)
 - [Web UI](docs/web-ui.md)
+- [Integration API v1](docs/api-v1.md)
 - [SSH and VM access](docs/ssh.md)
 - [External systems](docs/external-systems.md)
 - [Backup and snapshots](docs/backup-and-snapshots.md)
@@ -153,8 +159,9 @@ and limitations in [Supported systems](docs/supported-systems.md) and
 - [Troubleshooting](docs/troubleshooting.md)
 - [Upgrading](docs/upgrading.md)
 - [Advanced operation](docs/advanced.md)
+- [Acknowledgments](docs/acknowledgments.md)
 
-Additional project documents: [Testing](TESTING.md), [5.1 release notes](RELEASE_NOTES_5.1.md), [5.1 upgrade notes](UPGRADE_NOTES_5.1.md), [security policy](SECURITY.md), and [code of conduct](CODE_OF_CONDUCT.md).
+Additional project documents: [Testing](TESTING.md), [5.2 release notes](RELEASE_NOTES_5.2.md), [5.2 upgrade notes](UPGRADE_NOTES_5.2.md), [5.1 release notes](RELEASE_NOTES_5.1.md), [5.1 upgrade notes](UPGRADE_NOTES_5.1.md), [security policy](SECURITY.md), and [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Q&A
 
