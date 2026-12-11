@@ -1351,7 +1351,7 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     document.getElementById('repair-cancel-btn')?.addEventListener('click',closeRepairModal);
     document.getElementById('repair-modal')?.addEventListener('click',event=>{if(event.target.id==='repair-modal')closeRepairModal()});
     document.getElementById('repair-form')?.addEventListener('submit',async event=>{event.preventDefault();if(!activeRepairTarget)return;const selected=event.currentTarget.querySelector('input[name="repair_action"]:checked')?.value||'full-repair';await runTargetRepair(activeRepairTarget,selected,document.getElementById('repair-run-btn'))});
-    async function rebootTarget(t){if(!rebootTargetSupported(t)||rebootTargetBlocked(t))return;const label=t.type==='host'?`node ${friendlyTarget(t)}`:t.type==='external'?`external system ${friendlyTarget(t)}`:`${t.type==='lxc'?'CT':'VM'} ${t.id} · ${friendlyTarget(t)}`;if(t.type==='host'){if(!confirm(`Reboot ${label}?\n\nRunning guests on this node may be affected.`))return;if(!confirm('Confirm node reboot\n\nThis will reboot the entire Proxmox node.'))return}else if(!confirm(`Reboot ${label} now?\n\nThe system will be restarted.`))return;const button=document.querySelector('[data-reboot-target]');if(button)button.disabled=true;try{const result=await api(`/api/targets/${encodeURIComponent(t.id)}/reboot`,{method:'POST',body:'{}'});notice(result.message||'Reboot initiated.');await loadJobs();await loadStatus()}catch(error){notice(error.message||'Reboot could not be started.',true)}finally{if(button&&document.body.contains(button))button.disabled=false}}
+    async function rebootTarget(t){if(!rebootTargetSupported(t)||rebootTargetBlocked(t))return;const label=t.type==='host'?`node ${friendlyTarget(t)}`:t.type==='external'?`external system ${friendlyTarget(t)}`:`${t.type==='lxc'?'CT':'VM'} ${t.id} · ${friendlyTarget(t)}`;if(t.type==='host'){if(!confirm(`Reboot ${label}?\n\nRunning guests on this node may be affected.`))return;if(!confirm('Confirm node reboot\n\nThis will reboot the entire Proxmox node.'))return}else if(!confirm(`Reboot ${label} now?\n\nThe system will be restarted.`))return;const button=document.querySelector('[data-reboot-target]');if(button)button.disabled=true;try{const result=await api(`/api/targets/${encodeURIComponent(t.id)}/reboot`,{method:'POST',body:'{}'});if(result?.job)lastStartedJobUnit=result.job;notice(result.message||'Reboot initiated.');await loadJobs();await loadStatus()}catch(error){notice(error.message||'Reboot could not be started.',true)}finally{if(button&&document.body.contains(button))button.disabled=false}}
     async function refreshWindowsHistory(t){if(!isWindowsTarget(t)||!t.id)return;const metadata=t.windows_update;if(metadata&&Array.isArray(metadata.history)&&metadata.queried_at){const age=Date.now()-Date.parse(metadata.queried_at);if(Number.isFinite(age)&&age<300000)return}try{await api(`/api/windows-history/${encodeURIComponent(t.id)}/refresh`,{method:'POST',body:'{}'});notice('Windows Update history refresh started.');setTimeout(()=>loadStatus(),1500)}catch(error){if(error?.code!=='JOB_ALREADY_RUNNING')notice(error.message||'Windows Update history is currently unavailable.',true)}}
     function renderDetails(t){const n=document.getElementById('details');if(openDetailId===t.id){closeDetails();return}const skipped=isSkippedTarget(t),[rawErrorText,rawErrorTone]=detailError(t),errorText=skipped?'None':rawErrorText,errorTone=skipped?'good':rawErrorTone,hasError=!skipped&&(t.check_status==='error'||Boolean(t.error)),clearErrorAction=hasError?`<div class="error-detail-action"><button type="button" class="danger clear-errors-btn" data-clear-target-error="${esc(t.id)}">Clear error</button></div>`:'',skipDetail=(skipped||t.skip_reason?.message)?`<div><span>Skip reason</span><strong>${esc(t.skip_reason?.message||'Excluded from check and update in settings.')}</strong></div>`:'',rebootAction=rebootTargetSupported(t)?`<button type="button" class="danger" data-reboot-target="${esc(t.id)}" ${rebootTargetBlocked(t)?'disabled':''}>Reboot now</button>`:'',rebootDetail=['host','lxc','vm','external'].includes(t.type)?`<div><span>Reboot required</span><strong class="${t.reboot_required===true?'reboot-required':''}">${t.reboot_required===null?'Unknown':t.reboot_required?'Yes':'No'}</strong>${rebootAction?`<div class="reboot-detail-action">${rebootAction}</div>`:''}</div>`:'',backup=t.type==='external'&&t.backup_status?text(t.backup_status.status,'Unknown'):'Not applicable',repairSection=repairTargetSupported(t)?`<section class="repair-detail-section"><h4>System repair &amp; CLI fixes</h4><p class="hint">Run safe APT/dpkg repair commands directly on ${esc(friendlyTarget(t))} to recover from broken packages, interrupted installs, stale locks, or clock skew.</p><div class="repair-quick-grid">${REPAIR_OPTIONS.map(opt=>`<button type="button" class="repair-quick-btn${opt.id==='full-repair'?' primary':''}" data-repair-action="${esc(opt.id)}" title="${esc(opt.cmd)}" ${repairTargetBlocked(t)?'disabled':''}>${esc(opt.label)}</button>`).join('')}</div></section>`:'';openDetailId=t.id;n.hidden=false;n.innerHTML=`<div class="details-heading"><h3>${esc(friendlyTarget(t))}</h3><button type="button" class="details-close">Close details</button></div><div class="detail-sections"><section><h4>System</h4><div class="detail-grid"><div><span>Type</span><strong>${esc(friendlyType(t))}</strong></div><div><span>Node</span><strong>${esc(t.node||'Not assigned')}</strong></div><div><span>Transport</span><strong>${esc(t.transport)}</strong></div><div><span>Operating system</span><strong>${esc(osDetailName(t))}</strong></div></div></section><section><h4>Updates</h4><div class="detail-grid"><div><span>Updater</span><strong>${esc(t.updater)}</strong></div>${updateFields(t)}${rebootDetail}</div></section>${windowsUpdateSection(t)}<section><h4>Status</h4><div class="detail-grid"><div><span>Check status</span><strong>${statusTone(t)}</strong></div>${skipDetail}<div><span>Last check</span><strong>${esc(date(t.last_check))}</strong></div><div><span>Last update</span><strong>${esc(t.last_update&&t.last_update.status)}</strong></div><div><span>Backup safety</span><strong>${esc(backup)}</strong></div><div><span>Error</span><strong class="error-text ${errorTone}">${esc(errorText)}</strong>${clearErrorAction}</div></div></section>${repairSection}</div>`;n.querySelector('.details-close').onclick=closeDetails;if(rebootAction)n.querySelector('[data-reboot-target]').onclick=()=>rebootTarget(t);if(clearErrorAction)n.querySelector('[data-clear-target-error]').onclick=event=>clearTargetErrors(t.id,event.currentTarget);n.querySelectorAll('[data-repair-action]').forEach(btn=>btn.addEventListener('click',event=>runTargetRepair(t,btn.dataset.repairAction,event.currentTarget)));n.scrollIntoView({behavior:'smooth',block:'nearest'});refreshWindowsHistory(t)}
     function guestIdentity(t){return esc(friendlyTarget(t))}
@@ -4888,6 +4888,126 @@ def target_preview(payload, config, tag_filter, inventory, proxmox_resources=Non
         "inventory_available": bool(targets),
         "generated_at": projected.get("generated_at"),
     }
+
+
+def _parse_iso_utc(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def local_host_boot_time():
+    """Return the local host's UTC boot timestamp from /proc/stat btime."""
+    try:
+        with open("/proc/stat", encoding="utf-8") as source:
+            for line in source:
+                if line.startswith("btime "):
+                    epoch = int(line.split()[1])
+                    return datetime.fromtimestamp(epoch, tz=timezone.utc)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def local_host_reboot_marker_present():
+    return os.path.exists("/var/run/reboot-required") or os.path.exists("/var/run/reboot-required.pkgs")
+
+
+def _target_has_zero_pending_updates(target):
+    updates = target.get("updates")
+    avail = updates.get("available") if isinstance(updates, dict) else None
+    if isinstance(avail, int) and not isinstance(avail, bool) and avail == 0:
+        return True
+    normal = target.get("normal_updates")
+    security = target.get("security_updates")
+    return (
+        isinstance(normal, int) and not isinstance(normal, bool) and normal == 0
+        and isinstance(security, int) and not isinstance(security, bool) and security == 0
+        and avail in (0, None)
+    )
+
+
+def reconcile_reboot_status(payload, jobs=None, local_node=None, boot_time=None, local_reboot_marker=None):
+    """Clear stale reboot_required flags when a completed reboot job or a
+    post-check reboot of the local host has already occurred.
+    """
+    if not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
+        return payload
+    if local_node is None:
+        local_node = socket.gethostname().split(".", 1)[0]
+    if boot_time is None:
+        boot_time = local_host_boot_time()
+    if local_reboot_marker is None:
+        local_reboot_marker = local_host_reboot_marker_present()
+
+    completed_reboots = []
+    for job in jobs or []:
+        if not isinstance(job, dict):
+            continue
+        if job.get("type") != "reboot" or job.get("state") != "completed":
+            continue
+        job_time = _parse_iso_utc(job.get("finished_at")) or _parse_iso_utc(job.get("started_at"))
+        job_target = str(job.get("target") or "").strip()
+        if job_target and job_time is not None:
+            completed_reboots.append((job_target, job_target.casefold(), job_time))
+
+    reconciled_targets = []
+    for item in payload["targets"]:
+        if not isinstance(item, dict) or item.get("reboot_required") is not True:
+            reconciled_targets.append(item)
+            continue
+
+        item_id = str(item.get("id") or "")
+        item_type = str(item.get("type") or "").lower()
+        ref_time = _parse_iso_utc(item.get("last_check"))
+        last_update = item.get("last_update") if isinstance(item.get("last_update"), dict) else None
+        if last_update and last_update.get("reboot_required") is True:
+            upd_time = _parse_iso_utc(last_update.get("timestamp"))
+            if upd_time is not None and (ref_time is None or upd_time > ref_time):
+                ref_time = upd_time
+
+        cleared = False
+        # 1. Completed reboot job recorded after the check/update that flagged reboot_required.
+        match_keys = {item_id.casefold()}
+        is_local_host = False
+        if item_type == "host":
+            node_name = item_id.removeprefix("host:")
+            match_keys.add(node_name.casefold())
+            if local_node and node_name.casefold() == local_node.casefold():
+                is_local_host = True
+                match_keys.add("local-host")
+        for _raw_target, key_lower, job_time in completed_reboots:
+            if key_lower in match_keys and (ref_time is None or job_time >= ref_time):
+                cleared = True
+                break
+
+        # 2. Local Proxmox host booted after the check that flagged reboot_required and
+        #    no longer has /var/run/reboot-required*.
+        if not cleared and is_local_host and boot_time is not None and ref_time is not None:
+            if boot_time > ref_time and not local_reboot_marker:
+                cleared = True
+
+        if not cleared:
+            reconciled_targets.append(item)
+            continue
+
+        updated = dict(item)
+        updated["reboot_required"] = False
+        if updated.get("check_status") == "updates_available" and _target_has_zero_pending_updates(updated):
+            updated["check_status"] = "ok"
+        if isinstance(updated.get("last_update"), dict) and updated["last_update"].get("reboot_required") is True:
+            updated_last = dict(updated["last_update"])
+            updated_last["reboot_required"] = False
+            updated["last_update"] = updated_last
+        reconciled_targets.append(updated)
+
+    return {**payload, "targets": reconciled_targets}
 
 
 def validate_inventory_text(content, script):
@@ -8936,8 +9056,9 @@ class StatusHandler(BaseHTTPRequestHandler):
                 # owning node.  Refresh the central import before reading the
                 # status file so a completed remote job cannot leave the UI
                 # showing pre-update values while its ref remains pending.
+                recent_jobs = []
                 try:
-                    self.jobs()
+                    recent_jobs = self.jobs()
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     # Status remains readable if the best-effort job refresh
                     # is temporarily unavailable; the next request retries.
@@ -8950,6 +9071,7 @@ class StatusHandler(BaseHTTPRequestHandler):
                 payload = canonical_inventory(
                     payload, inventory, proxmox_inventory_snapshot(), self.server.backup_state_file,
                 )
+                payload = reconcile_reboot_status(payload, jobs=recent_jobs)
                 try:
                     status_config = config_value_map(self.config_content())
                     payload = annotate_target_scope(
@@ -9559,10 +9681,16 @@ class StatusHandler(BaseHTTPRequestHandler):
         if not isinstance(target_id, str) or not target_id:
             return None
         try:
+            recent_jobs = []
+            try:
+                recent_jobs = self.jobs(reconcile=False)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                pass
             payload = json.loads(self.server.status_file.read_text(encoding="utf-8"))
             projected = canonical_inventory(
                 payload, self.inventory_data(), proxmox_inventory_snapshot(), self.server.backup_state_file,
             )
+            projected = reconcile_reboot_status(projected, jobs=recent_jobs)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
             return None
         return next((item for item in projected.get("targets", [])

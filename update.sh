@@ -2386,6 +2386,8 @@ AUTO_REBOOT_GUEST() {
     return "$reboot_rc"
   fi
   echo -e "${GN:-}Automatic reboot requested for $target.${CL:-}"
+  declare -f STATUS_MODEL_CLEAR_REBOOT_REQUIRED >/dev/null 2>&1 &&
+    STATUS_MODEL_CLEAR_REBOOT_REQUIRED "$target" "$kind" || true
   return 0
 }
 

@@ -2073,6 +2073,120 @@ PY
   return "$result"
 }
 
+STATUS_MODEL_CLEAR_REBOOT_REQUIRED() {
+  local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
+  local target_id="$1" kind="${2:-}"
+  [[ -n "$target_id" && -f "$status_file" ]] || return 0
+  local local_host=""
+  local_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+  local status_lock_file="${status_file}.lock" status_lock_fd
+  exec {status_lock_fd}>"$status_lock_file" || return 1
+  if ! flock -x "$status_lock_fd"; then
+    exec {status_lock_fd}>&-
+    return 1
+  fi
+  python3 - "$status_file" "$target_id" "$kind" "$local_host" <<'PY'
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+status_file, target_id, kind, local_host = sys.argv[1:]
+try:
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+except (FileNotFoundError, OSError, ValueError):
+    raise SystemExit(0)
+if not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
+    raise SystemExit(0)
+
+candidates = {target_id}
+if kind == "host" or target_id == "local-host":
+    bare = target_id.removeprefix("host:")
+    if bare == "local-host" and local_host:
+        candidates.add(f"host:{local_host}")
+        candidates.add(local_host)
+    elif bare:
+        candidates.add(f"host:{bare}")
+        candidates.add(bare)
+candidates_lower = {c.casefold() for c in candidates if c}
+
+matched = []
+for item in payload["targets"]:
+    if not isinstance(item, dict):
+        continue
+    item_id = str(item.get("id") or "")
+    item_type = str(item.get("type") or "").lower()
+    if item_id in candidates:
+        matched.append(item)
+    elif (kind == "host" or target_id == "local-host") and item_type == "host":
+        node_name = item_id.removeprefix("host:")
+        if item_id.casefold() in candidates_lower or node_name.casefold() in candidates_lower:
+            matched.append(item)
+
+if not matched:
+    raise SystemExit(0)
+
+timestamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+changed = False
+for record in matched:
+    if record.get("reboot_required") is True:
+        record["reboot_required"] = False
+        changed = True
+    updates_obj = record.get("updates")
+    avail = updates_obj.get("available") if isinstance(updates_obj, dict) else None
+    normal = record.get("normal_updates")
+    security = record.get("security_updates")
+    zero_updates = (
+        (isinstance(avail, int) and not isinstance(avail, bool) and avail == 0)
+        or (
+            isinstance(normal, int) and not isinstance(normal, bool) and normal == 0
+            and isinstance(security, int) and not isinstance(security, bool) and security == 0
+            and avail in (0, None)
+        )
+    )
+    if record.get("check_status") == "updates_available" and zero_updates:
+        record["check_status"] = "ok"
+        changed = True
+    last_update = record.get("last_update")
+    if isinstance(last_update, dict):
+        if last_update.get("reboot_required") is True:
+            last_update["reboot_required"] = False
+            changed = True
+        if "reboot_error" in last_update:
+            last_update.pop("reboot_error", None)
+            changed = True
+        last_update["rebooted_at"] = timestamp
+        changed = True
+
+if not changed:
+    raise SystemExit(0)
+
+payload["generated_at"] = timestamp
+directory = os.path.dirname(os.path.abspath(status_file)) or "."
+os.makedirs(directory, exist_ok=True)
+fd, temporary = tempfile.mkstemp(prefix=".status.", dir=directory, text=True)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(payload, output, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, status_file)
+except Exception:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+  local result=$?
+  exec {status_lock_fd}>&-
+  return "$result"
+}
+
 # Optional, run-scoped diagnostics for the External update-all lifecycle.
 # Disabled by default and deliberately limited to status metadata; this never
 # changes the authoritative status model.

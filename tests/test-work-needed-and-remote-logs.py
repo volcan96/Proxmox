@@ -676,6 +676,228 @@ HEADER_INFO
             assert "\x1b[1;95m" in res.stdout, "Expected bright-magenta pink fallback in install.sh HEADER_INFO"
 
 
+def test_reboot_clears_reboot_required_and_reconciles() -> None:
+    """Verify that:
+    1. STATUS_MODEL_CLEAR_REBOOT_REQUIRED atomically clears reboot_required in status.json
+       and resets check_status to 'ok' when 0 updates remain (while keeping 'updates_available'
+       when pending updates > 0).
+    2. job-runner.sh run-reboot clears status.json for both external targets and local-host.
+    3. web-ui/server.py reconcile_reboot_status() clears stale reboot_required flags using
+       completed reboot jobs and local host boot time, without false clears.
+    """
+    import json
+    from datetime import datetime, timezone
+
+    with tempfile.TemporaryDirectory(prefix="uu-reboot-clear-") as tmp:
+        tmp_path = pathlib.Path(tmp)
+        status_file = tmp_path / "status.json"
+        jobs_dir = tmp_path / "jobs"
+        bin_dir = tmp_path / "bin"
+        jobs_dir.mkdir()
+        bin_dir.mkdir()
+
+        local_host = subprocess.run(
+            ["bash", "-c", "hostname -s 2>/dev/null || hostname"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+        initial_status = {
+            "schema_version": 1,
+            "generated_at": "2026-12-11T22:50:00Z",
+            "targets": [
+                {
+                    "id": f"host:{local_host}",
+                    "type": "host",
+                    "name": local_host,
+                    "reachable": True,
+                    "check_status": "updates_available",
+                    "updates": {"available": 0},
+                    "normal_updates": 0,
+                    "security_updates": 0,
+                    "reboot_required": True,
+                    "last_check": "2026-12-11T22:50:00Z",
+                    "last_update": {"status": "success", "reboot_required": True, "timestamp": "2026-12-11T22:51:00Z"},
+                },
+                {
+                    "id": "rpi-181",
+                    "type": "external",
+                    "name": "rpi-181",
+                    "reachable": True,
+                    "check_status": "updates_available",
+                    "updates": {"available": 0},
+                    "normal_updates": 0,
+                    "security_updates": 0,
+                    "reboot_required": True,
+                    "last_check": "2026-12-11T22:50:00Z",
+                },
+                {
+                    "id": "rpi-234",
+                    "type": "external",
+                    "name": "rpi-234",
+                    "reachable": True,
+                    "check_status": "updates_available",
+                    "updates": {"available": 3},
+                    "normal_updates": 2,
+                    "security_updates": 1,
+                    "reboot_required": True,
+                    "last_check": "2026-12-11T22:50:00Z",
+                },
+            ],
+        }
+        status_file.write_text(json.dumps(initial_status, indent=2) + "\n", encoding="utf-8")
+
+        # 1. Test job-runner.sh run-reboot for external rpi-181 and local-host
+        ssh_bin = bin_dir / "ssh"
+        ssh_bin.write_text("#!/usr/bin/env bash\nprintf 'External reboot initiated\\n'\nexit 0\n", encoding="utf-8")
+        ssh_bin.chmod(0o755)
+        systemctl_bin = bin_dir / "systemctl"
+        # Verify status.json was ALREADY cleared BEFORE systemctl reboot runs!
+        systemctl_bin.write_text(
+            f"""#!/usr/bin/env bash
+python3 - {str(status_file)!r} {f'host:{local_host}'!r} <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+host = next(t for t in data["targets"] if t["id"] == sys.argv[2])
+assert host["reboot_required"] is False, f"expected reboot_required=False before systemctl reboot, got {{host}}"
+assert host["check_status"] == "ok", f"expected check_status=ok, got {{host}}"
+PY
+exit 0
+""",
+            encoding="utf-8",
+        )
+        systemctl_bin.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["UU_JOB_STATE_DIR"] = str(jobs_dir)
+        env["UU_STATUS_MODEL_SCRIPT"] = str(ROOT / "status-model.sh")
+        env["UU_STATUS_MODEL_FILE"] = str(status_file)
+        env["UU_LOCAL_FILES"] = str(tmp_path)
+
+        ext_unit = "ultimate-updater-reboot-rpi-181-20261211-230000-111111111-101"
+        (jobs_dir / f"{ext_unit}.state").write_text(
+            f"unit={ext_unit}\ntarget=rpi-181\ntype=reboot\nstate=running\nstarted_at=2026-12-11T23:00:00Z\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [str(ROOT / "job-runner.sh"), "run-reboot", ext_unit, "rpi-181", "external", "192.168.1.181", "pi", "22", "", "false"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+
+        host_unit = "ultimate-updater-reboot-local-host-20261211-230100-111111111-102"
+        (jobs_dir / f"{host_unit}.state").write_text(
+            f"unit={host_unit}\ntarget=local-host\ntype=reboot\nstate=running\nstarted_at=2026-12-11T23:01:00Z\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [str(ROOT / "job-runner.sh"), "run-reboot", host_unit, "local-host", "host", "", "root", "22", "", "true"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+
+        # Also test STATUS_MODEL_CLEAR_REBOOT_REQUIRED directly on rpi-234 (which still has 3 updates)
+        subprocess.run(
+            [
+                "bash", "-c",
+                f"set -euo pipefail; export LOCAL_FILES={str(tmp_path)!r} STATUS_MODEL_FILE={str(status_file)!r}; "
+                f"source {str(ROOT / 'status-model.sh')!r}; STATUS_MODEL_CLEAR_REBOOT_REQUIRED rpi-234 external",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+
+        after = {t["id"]: t for t in json.loads(status_file.read_text(encoding="utf-8"))["targets"]}
+        assert after[f"host:{local_host}"]["reboot_required"] is False
+        assert after[f"host:{local_host}"]["check_status"] == "ok"
+        assert after[f"host:{local_host}"]["last_update"]["reboot_required"] is False
+        assert after["rpi-181"]["reboot_required"] is False
+        assert after["rpi-181"]["check_status"] == "ok"
+        assert after["rpi-234"]["reboot_required"] is False
+        assert after["rpi-234"]["check_status"] == "updates_available", "rpi-234 still has 3 updates"
+
+    # 2. Test web-ui/server.py reconcile_reboot_status()
+    mod = load_web_module()
+    stale_payload = {
+        "schema_version": 1,
+        "generated_at": "2026-12-11T22:50:00Z",
+        "targets": [
+            {
+                "id": "host:beelink4",
+                "type": "host",
+                "name": "beelink4",
+                "check_status": "updates_available",
+                "updates": {"available": 0},
+                "normal_updates": 0,
+                "security_updates": 0,
+                "reboot_required": True,
+                "last_check": "2026-12-11T22:50:00Z",
+            },
+            {
+                "id": "rpi-181",
+                "type": "external",
+                "name": "rpi-181",
+                "check_status": "updates_available",
+                "updates": {"available": 0},
+                "normal_updates": 0,
+                "security_updates": 0,
+                "reboot_required": True,
+                "last_check": "2026-12-11T22:50:00Z",
+            },
+            {
+                "id": "rpi-234",
+                "type": "external",
+                "name": "rpi-234",
+                "check_status": "updates_available",
+                "updates": {"available": 0},
+                "normal_updates": 0,
+                "security_updates": 0,
+                "reboot_required": True,
+                "last_check": "2026-12-11T23:10:00Z",  # newer check AFTER reboot job
+            },
+        ],
+    }
+    completed_jobs = [
+        {"type": "reboot", "state": "completed", "target": "rpi-181", "finished_at": "2026-12-11T23:00:00Z"},
+        {"type": "reboot", "state": "completed", "target": "rpi-234", "finished_at": "2026-12-11T23:00:00Z"},
+        {"type": "reboot", "state": "completed", "target": "local-host", "finished_at": "2026-12-11T23:01:00Z"},
+    ]
+    reconciled = mod.reconcile_reboot_status(
+        stale_payload,
+        jobs=completed_jobs,
+        local_node="beelink4",
+        boot_time=datetime(2026, 12, 11, 22, 0, 0, tzinfo=timezone.utc),
+        local_reboot_marker=False,
+    )
+    by_id = {t["id"]: t for t in reconciled["targets"]}
+    assert by_id["host:beelink4"]["reboot_required"] is False
+    assert by_id["host:beelink4"]["check_status"] == "ok"
+    assert by_id["rpi-181"]["reboot_required"] is False
+    assert by_id["rpi-181"]["check_status"] == "ok"
+    # rpi-234 had a check AFTER the reboot job that still said reboot_required=True -> must remain True!
+    assert by_id["rpi-234"]["reboot_required"] is True
+
+    # Local host rebooted via SSH (no reboot job, boot_time > last_check, no reboot marker)
+    ssh_rebooted = mod.reconcile_reboot_status(
+        stale_payload,
+        jobs=[],
+        local_node="beelink4",
+        boot_time=datetime(2026, 12, 11, 23, 5, 0, tzinfo=timezone.utc),
+        local_reboot_marker=False,
+    )
+    by_id_ssh = {t["id"]: t for t in ssh_rebooted["targets"]}
+    assert by_id_ssh["host:beelink4"]["reboot_required"] is False
+    assert by_id_ssh["host:beelink4"]["check_status"] == "ok"
+    assert by_id_ssh["rpi-181"]["reboot_required"] is True
+
+    # If /var/run/reboot-required STILL exists on local host, do NOT clear via boot_time
+    marker_present = mod.reconcile_reboot_status(
+        stale_payload,
+        jobs=[],
+        local_node="beelink4",
+        boot_time=datetime(2026, 12, 11, 23, 5, 0, tzinfo=timezone.utc),
+        local_reboot_marker=True,
+    )
+    assert marker_present["targets"][0]["reboot_required"] is True
+
+
 if __name__ == "__main__":
     test_job_runner_remote_log_local_and_parent_fallback()
     test_job_runner_rate_limit_property_enabled_even_in_debug()
@@ -686,5 +908,6 @@ if __name__ == "__main__":
     test_reboot_only_work_needed_and_external_reboot_support()
     test_fetch_remote_version_no_debug_body_dump()
     test_tui_ascii_welcome_banner_is_pink()
+    test_reboot_clears_reboot_required_and_reconciles()
     print("work-needed dashboard & remote log regression tests: PASS")
 

@@ -440,6 +440,9 @@ REMOTE_REBOOT
     RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$reboot_script" 2>&1) || reboot_rc=$?
   if [[ "$reboot_out" == *UU_REBOOT_INITIATED* ]]; then
     printf '%s: automatic reboot initiated (REBOOT_IF_NEEDED=true)\n' "$EXTERNAL_TARGET"
+    if declare -f STATUS_MODEL_CLEAR_REBOOT_REQUIRED >/dev/null 2>&1; then
+      STATUS_MODEL_CLEAR_REBOOT_REQUIRED "$EXTERNAL_TARGET" external || true
+    fi
     return 0
   fi
   if [[ "$reboot_out" == *UU_REBOOT_NOT_NEEDED* ]]; then

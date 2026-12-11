@@ -2019,6 +2019,28 @@ start_reboot_job() {
     "$target" "$unit" "$unit"
 }
 
+clear_reboot_required_status() {
+  local target="$1" kind="$2" local_target="${3:-false}" status_target="$target"
+  if [[ "$kind" == host ]]; then
+    if [[ "$local_target" == true || "$target" == local-host ]]; then
+      status_target="host:$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf '%s' "$target")"
+    else
+      status_target="host:${target#host:}"
+    fi
+  fi
+  if ! declare -f STATUS_MODEL_CLEAR_REBOOT_REQUIRED >/dev/null 2>&1; then
+    if [[ -f "$STATUS_MODEL_SCRIPT" ]]; then
+      # shellcheck disable=SC2034
+      LOCAL_FILES="${UU_LOCAL_FILES:-$(dirname -- "$STATUS_MODEL_FILE")}"
+      # shellcheck disable=SC1090
+      source "$STATUS_MODEL_SCRIPT" >/dev/null 2>&1 || return 0
+    fi
+  fi
+  if declare -f STATUS_MODEL_CLEAR_REBOOT_REQUIRED >/dev/null 2>&1; then
+    STATUS_MODEL_FILE="$STATUS_MODEL_FILE" STATUS_MODEL_CLEAR_REBOOT_REQUIRED "$status_target" "$kind" || true
+  fi
+}
+
 run_reboot_job() {
   local unit="$1" target="$2" kind="$3" host="$4" user="$5" port="$6" identity="$7" local_target="$8"
   local file started exit_code remote_command
@@ -2082,15 +2104,22 @@ run_reboot_job() {
     command+=( -p "$port" "$user@$host" "$remote_command" )
   fi
   # A node disappears as soon as the accepted reboot starts.  Persist the
-  # accepted state before issuing that one-way command; guest reboots use the
-  # normal success-after-return path below.
+  # accepted state (and clear reboot_required on disk for the local host)
+  # before issuing that one-way command; remote/guest reboots clear after
+  # the reboot command returns successfully.
   if [[ "$kind" == host ]]; then
     UU_JOB_TYPE=reboot write_state "$unit" "$target" completed "$started" "$(now)" 0 "Reboot initiated" || return 1
+    if [[ "$local_target" == true ]]; then
+      clear_reboot_required_status "$target" "$kind" "$local_target"
+    fi
   fi
   "${command[@]}"
   exit_code=$?
   if [[ "$exit_code" -eq 0 || ( "$kind" == host && "$local_target" == false && "$exit_code" -eq 255 ) ]]; then
     [[ "$kind" == host ]] || UU_JOB_TYPE=reboot write_state "$unit" "$target" completed "$started" "$(now)" 0 "Reboot initiated"
+    if [[ "$kind" != host || "$local_target" == false ]]; then
+      clear_reboot_required_status "$target" "$kind" "$local_target"
+    fi
     return 0
   else
     UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" "$exit_code" "Reboot command failed"
