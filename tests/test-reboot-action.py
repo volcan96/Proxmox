@@ -10,7 +10,7 @@ runner = (ROOT / "job-runner.sh").read_text(encoding="utf-8")
 assert "POST /api/targets/<target>/reboot" not in server  # no documentation-only fake route
 assert 'parts[3] == "reboot"' in server
 assert "def action_reboot(self, target_id)" in server
-assert 'kind not in {"host", "lxc", "vm"}' in server
+assert 'kind not in {"host", "lxc", "vm", "external"}' in server
 assert 'target.get("reboot_required") is not True' in server
 assert 'target.get("reachable") is not True' in server
 assert '"start-reboot"' in server
@@ -30,7 +30,7 @@ assert "data-reboot-target" not in server.split("function targetRow(t)", 1)[1].s
 assert "REBOOT_PREFIX=\"ultimate-updater-reboot-\"" in runner
 assert "start-reboot)" in runner
 assert "run-reboot)" in runner
-assert '[[ "$kind" == host || "$kind" == lxc || "$kind" == vm ]]' in runner
+assert '[[ "$kind" == host || "$kind" == lxc || "$kind" == vm || "$kind" == external ]]' in runner
 assert "running_job_conflict" in runner
 assert 'remote_command="pct reboot $target"' in runner
 assert 'remote_command="qm reboot $target"' in runner

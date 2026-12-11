@@ -119,9 +119,8 @@ FETCH_REMOTE_VERSION() {
     rm -f -- "$headers" "$body"
     return 1
   fi
-  content=$(<"$body")
+  version=$(awk -F'"' '/^VERSION=/ {print $2; exit}' "$body")
   rm -f -- "$headers" "$body"
-  version=$(printf '%s\n' "$content" | awk -F'"' '/^VERSION=/ {print $2; exit}')
   [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
   printf '%s\n' "$version"
 }

@@ -309,12 +309,20 @@ OR="\e[1;33m"
 RD="\e[1;91m"
 GN="\e[1;92m"
 CL="\e[0m"
+if [[ "${UU_COLOR:-auto}" == never || -n "${NO_COLOR+x}" || "${TERM:-}" == dumb ]]; then
+  PK=""
+elif [[ "${TERM:-}" == *256color* || "${COLORTERM:-}" == truecolor || "${COLORTERM:-}" == 24bit ]]; then
+  PK="\e[1;38;5;212m"
+else
+  PK="\e[1;95m"
+fi
 
 #Header
 HEADER_INFO () {
   CLEAR_INSTALLER_HEADER
   echo -e "\n \
       https://github.com/$UU_REPO_SLUG\n"
+  printf '%b' "${PK}"
   cat <<'EOF'
  The __  ______  _                 __
     / / / / / /_(_)___ ___  ____ _/ /____
@@ -328,6 +336,7 @@ HEADER_INFO () {
   \____/ ____/\____/\____/\__/\___/_/
       /_/                for Proxmox VE
 EOF
+  printf '%b' "${PK:+${CL}}"
   echo -e "\n \
       *** Install and/or Update *** \n \
       ***   Ultimate Updater   *** \n"

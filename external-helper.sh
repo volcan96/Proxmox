@@ -12,7 +12,7 @@ APT_COUNT_SCRIPT=${UU_APT_COUNT_SCRIPT:-/usr/local/lib/ultimate-updater/apt-coun
 APT_COUNT_SHELL_SCRIPT=${UU_APT_COUNT_SHELL_SCRIPT:-/usr/local/lib/ultimate-updater/apt-count.sh}
 
 usage() {
-  printf 'Usage: %s version | status | apt-refresh | config-read | config-write | update\n' "$0" >&2
+  printf 'Usage: %s version | status | apt-refresh | config-read | config-write | update | reboot\n' "$0" >&2
 }
 
 validate_config() {
@@ -168,6 +168,18 @@ update_dnf() {
   /usr/bin/dnf -y upgrade
 }
 
+reboot_system() {
+  [ "$(id -u)" -eq 0 ] || { printf 'external-helper: reboot requires root\n' >&2; return 70; }
+  if command -v systemctl >/dev/null 2>&1; then
+    nohup sh -c 'sleep 1; systemctl reboot' >/dev/null 2>&1 </dev/null &
+  elif [ -x /sbin/reboot ]; then
+    nohup sh -c 'sleep 1; /sbin/reboot' >/dev/null 2>&1 </dev/null &
+  else
+    nohup sh -c 'sleep 1; reboot' >/dev/null 2>&1 </dev/null &
+  fi
+  printf 'External reboot initiated\n'
+}
+
 action="${1:-}"
 case "$action" in
   version)
@@ -211,6 +223,11 @@ case "$action" in
       *rocky*|*rhel*|*almalinux*|*fedora*) update_dnf ;;
       *) printf 'external-helper: unsupported operating system\n' >&2; exit 21 ;;
     esac
+    ;;
+  reboot)
+    [ "$#" -eq 1 ] || { usage; exit 64; }
+    reboot_system
+    exit $?
     ;;
   *)
     usage

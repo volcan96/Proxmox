@@ -1981,8 +1981,8 @@ start_reboot_job() {
   local unit timestamp conflict identity_key identity_var identity_value
   local -a systemd_env=("--setenv=UU_JOB_STATE_DIR=$JOB_STATE_DIR" "--setenv=UU_JOB_TYPE=reboot")
   valid_target "$target" || { printf 'Unsupported reboot target: %s\n' "$target" >&2; return 2; }
-  [[ "$kind" == host || "$kind" == lxc || "$kind" == vm ]] || { printf 'Unsupported reboot target type.\n' >&2; return 2; }
-  if [[ "$kind" != host && ! "$target" =~ ^[0-9]+$ ]]; then
+  [[ "$kind" == host || "$kind" == lxc || "$kind" == vm || "$kind" == external ]] || { printf 'Unsupported reboot target type.\n' >&2; return 2; }
+  if [[ "$kind" != host && "$kind" != external && ! "$target" =~ ^[0-9]+$ ]]; then
     printf 'Guest reboot targets must be numeric.\n' >&2
     return 2
   fi
@@ -2025,9 +2025,9 @@ run_reboot_job() {
   local -a command
   valid_unit "$unit" || return 2
   valid_target "$target" || return 2
-  [[ "$kind" == host || "$kind" == lxc || "$kind" == vm ]] || return 2
+  [[ "$kind" == host || "$kind" == lxc || "$kind" == vm || "$kind" == external ]] || return 2
   [[ "$local_target" == true || "$local_target" == false ]] || return 2
-  [[ "$kind" == host || "$target" =~ ^[0-9]+$ ]] || return 2
+  [[ "$kind" == host || "$kind" == external || "$target" =~ ^[0-9]+$ ]] || return 2
   file=$(state_file "$unit")
   started=$(state_value "$file" started_at)
   exec 9>"$JOB_STATE_DIR/$target.lock" || { UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 1 "could not open target lock"; return 1; }
@@ -2056,8 +2056,7 @@ run_reboot_job() {
           return 46
         }
       fi
-    fi
-    if [[ "$kind" != host ]]; then
+    elif [[ "$kind" != external ]]; then
       if ! declare -f cluster_target_api_identity_matches >/dev/null 2>&1 ||
         ! cluster_target_api_identity_matches "$target" "${UU_API_EXPECTED_TARGET_KIND:-}" \
           "${UU_API_EXPECTED_TARGET_NODE:-}" "${UU_API_EXPECTED_TARGET_LOCAL:-remote}"; then
@@ -2068,6 +2067,8 @@ run_reboot_job() {
   fi
   if [[ "$kind" == host ]]; then
     remote_command='systemctl reboot'
+  elif [[ "$kind" == external ]]; then
+    remote_command='if [ "$(id -u)" -eq 0 ]; then nohup sh -c "sleep 1; (systemctl reboot || /sbin/reboot || reboot)" >/dev/null 2>&1 </dev/null & printf "External reboot initiated\n"; elif command -v sudo >/dev/null 2>&1 && [ -x /usr/local/sbin/ultimate-updater-external ] && sudo -n /usr/local/sbin/ultimate-updater-external reboot; then true; elif command -v sudo >/dev/null 2>&1 && sudo -n -l systemctl reboot >/dev/null 2>&1; then nohup sh -c "sleep 1; sudo -n systemctl reboot" >/dev/null 2>&1 </dev/null & printf "External reboot initiated\n"; elif command -v sudo >/dev/null 2>&1 && sudo -n -l /sbin/reboot >/dev/null 2>&1; then nohup sh -c "sleep 1; sudo -n /sbin/reboot" >/dev/null 2>&1 </dev/null & printf "External reboot initiated\n"; else printf "External reboot requires root SSH or passwordless sudo for reboot. Re-run external-bootstrap.sh on this target.\n" >&2; exit 70; fi'
   elif [[ "$kind" == lxc ]]; then
     remote_command="pct reboot $target"
   else
@@ -2088,8 +2089,9 @@ run_reboot_job() {
   fi
   "${command[@]}"
   exit_code=$?
-  if [[ "$exit_code" -eq 0 ]]; then
+  if [[ "$exit_code" -eq 0 || ( "$kind" == host && "$local_target" == false && "$exit_code" -eq 255 ) ]]; then
     [[ "$kind" == host ]] || UU_JOB_TYPE=reboot write_state "$unit" "$target" completed "$started" "$(now)" 0 "Reboot initiated"
+    return 0
   else
     UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" "$exit_code" "Reboot command failed"
   fi

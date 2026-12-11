@@ -387,6 +387,69 @@ REMOTE_UPDATE
     RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$remote_script"
 }
 
+remote_reboot_if_needed() {
+  local configured_reboot="${REBOOT_IF_NEEDED:-}" config_path="${CONFIG_FILE:-$LOCAL_FILES/update.conf}"
+  if [[ -z "$configured_reboot" && -r "$config_path" ]]; then
+    configured_reboot=$(awk -F'"' '/^REBOOT_IF_NEEDED=/ {print $2; exit}' "$config_path")
+  fi
+  [[ "$configured_reboot" == true ]] || return 0
+  if [[ "${UU_API_ACTION:-}" == update || "${UU_API_REBOOT_ALLOWED:-true}" != true ]]; then
+    printf '%s: reboot required; automatic reboot is disabled for API updates\n' "$EXTERNAL_TARGET"
+    return 0
+  fi
+  local helper_path_q reboot_script reboot_out reboot_rc=0
+  printf -v helper_path_q '%q' "$EXTERNAL_HELPER_PATH"
+  reboot_script=$(cat <<'REMOTE_REBOOT'
+set -u
+helper=__EXTERNAL_HELPER_PATH__
+if [ ! -e /var/run/reboot-required ] && [ ! -e /var/run/reboot-required.pkgs ]; then
+  printf 'UU_REBOOT_NOT_NEEDED\n'
+  exit 0
+fi
+if [ "$(id -u)" -eq 0 ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    nohup sh -c 'sleep 1; systemctl reboot' >/dev/null 2>&1 </dev/null &
+  else
+    nohup sh -c 'sleep 1; /sbin/reboot || reboot' >/dev/null 2>&1 </dev/null &
+  fi
+  printf 'UU_REBOOT_INITIATED\n'
+  exit 0
+fi
+if command -v sudo >/dev/null 2>&1; then
+  if [ -x "$helper" ] && sudo -n "$helper" reboot >/dev/null 2>&1; then
+    printf 'UU_REBOOT_INITIATED\n'
+    exit 0
+  fi
+  if sudo -n -l systemctl reboot >/dev/null 2>&1; then
+    nohup sh -c 'sleep 1; sudo -n systemctl reboot' >/dev/null 2>&1 </dev/null &
+    printf 'UU_REBOOT_INITIATED\n'
+    exit 0
+  fi
+  if sudo -n -l /sbin/reboot >/dev/null 2>&1; then
+    nohup sh -c 'sleep 1; sudo -n /sbin/reboot' >/dev/null 2>&1 </dev/null &
+    printf 'UU_REBOOT_INITIATED\n'
+    exit 0
+  fi
+fi
+printf 'UU_REBOOT_PRIVILEGE_REQUIRED\n' >&2
+exit 70
+REMOTE_REBOOT
+  )
+  reboot_script=${reboot_script//__EXTERNAL_HELPER_PATH__/$helper_path_q}
+  reboot_out=$(RUN_SSH_IDENTITY_FILE="$EXTERNAL_IDENTITY_FILE" UU_SSH_COMMAND_TIMEOUT=30 \
+    RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$reboot_script" 2>&1) || reboot_rc=$?
+  if [[ "$reboot_out" == *UU_REBOOT_INITIATED* ]]; then
+    printf '%s: automatic reboot initiated (REBOOT_IF_NEEDED=true)\n' "$EXTERNAL_TARGET"
+    return 0
+  fi
+  if [[ "$reboot_out" == *UU_REBOOT_NOT_NEEDED* ]]; then
+    return 0
+  fi
+  printf '%s: reboot required, but automatic reboot could not be triggered (%s); reboot manually or re-run external-bootstrap.sh\n' \
+    "$EXTERNAL_TARGET" "${reboot_out:-exit $reboot_rc}" >&2
+  return 0
+}
+
 update_target() {
   local output rc code operation_id="${UU_PACKAGE_MUTATION_OPERATION_ID:-}" pending_before=""
   local -a safety_args=("$EXTERNAL_SAFETY_SCRIPT" check "$EXTERNAL_TARGET")
@@ -459,6 +522,7 @@ PY
     STATUS_MODEL_TRACE_EVENT external_after_result_write "$EXTERNAL_TARGET" "" || true
     [[ "$result_rc" -eq 0 ]] || return 43
     printf '%s: update completed successfully\n' "$EXTERNAL_TARGET"
+    remote_reboot_if_needed || true
     if [[ "$pending_before" == 0 ]]; then
       STATUS_MODEL_TRACE_EVENT external_returned "$EXTERNAL_TARGET" "${UU_UPDATE_WARNING_RC:-10}" || true
       return "${UU_UPDATE_WARNING_RC:-10}"

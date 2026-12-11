@@ -871,8 +871,13 @@ if ! declare -f STATUS_MODEL_CONFIGURE_CLI_COLORS >/dev/null 2>&1; then
     fi
     if [[ "$use_color" == true ]]; then
       BL="\e[36m"; OR="\e[1;33m"; RD="\e[1;91m"; GN="\e[1;92m"; CL="\e[0m"
+      if [[ "${TERM:-}" == *256color* || "${COLORTERM:-}" == truecolor || "${COLORTERM:-}" == 24bit ]]; then
+        PK="\e[1;38;5;212m"
+      else
+        PK="\e[1;95m"
+      fi
     else
-      BL=""; OR=""; RD=""; GN=""; CL=""
+      BL=""; OR=""; RD=""; GN=""; PK=""; CL=""
     fi
   }
 fi
@@ -959,6 +964,7 @@ HEADER_INFO () {
   CLEAR_UPDATE_HEADER
   echo -e "\n \
     https://github.com/${UU_REPO_SLUG:-volcan96/Proxmox}\n"
+  printf '%b' "${PK:-}"
   cat <<'EOF'
  The __  ______  _                 __
     / / / / / /_(_)___ ___  ____ _/ /____
@@ -972,6 +978,7 @@ HEADER_INFO () {
   \____/ ____/\____/\____/\__/\___/_/
       /_/                for Proxmox VE
 EOF
+  printf '%b' "${CL:-}"
   if [[ "$INFO" != false ]]; then
     echo -e "\n \
           ***  Mode: $MODE***"

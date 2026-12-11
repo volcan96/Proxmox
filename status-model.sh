@@ -2441,12 +2441,18 @@ STATUS_MODEL_CONFIGURE_CLI_COLORS() {
     OR="\e[1;33m"
     RD="\e[1;91m"
     GN="\e[1;92m"
+    if [[ "${TERM:-}" == *256color* || "${COLORTERM:-}" == truecolor || "${COLORTERM:-}" == 24bit ]]; then
+      PK="\e[1;38;5;212m"
+    else
+      PK="\e[1;95m"
+    fi
     CL="\e[0m"
   else
     BL=""
     OR=""
     RD=""
     GN=""
+    PK=""
     CL=""
   fi
 }

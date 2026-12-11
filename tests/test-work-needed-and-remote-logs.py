@@ -496,6 +496,186 @@ console.log('NODE_JS_ALIGNMENT_TEST_OK');
     assert "NODE_JS_ALIGNMENT_TEST_OK" in res.stdout
 
 
+def test_reboot_only_work_needed_and_external_reboot_support() -> None:
+    """Targets with 0 updates and reboot_required=true (even when check_status is
+    'updates_available', as emitted by external-apt.sh) must show ONLY 'Reboot required'
+    (never 'Updates available'), and external Linux targets must support manual & auto reboots.
+    """
+    mod = load_web_module()
+    page = mod.PAGE
+
+    # Static checks for external reboot support in WebUI, job-runner, helper, bootstrap, external-apt
+    assert "['host','lxc','vm','external'].includes(t.type)&&t.reboot_required===true&&!isWindowsTarget(t)" in page
+    assert "['host','lxc','vm','external'].includes(t.type)" in page
+
+    runner_src = (ROOT / "job-runner.sh").read_text(encoding="utf-8")
+    assert '[[ "$kind" == host || "$kind" == lxc || "$kind" == vm || "$kind" == external ]]' in runner_src
+    assert 'elif [[ "$kind" == external ]]; then' in runner_src
+
+    helper_src = (ROOT / "external-helper.sh").read_text(encoding="utf-8")
+    assert "reboot_system()" in helper_src
+    assert "  reboot)\n" in helper_src and "    reboot_system\n" in helper_src
+
+    bootstrap_src = (ROOT / "external-bootstrap.sh").read_text(encoding="utf-8")
+    assert "%s reboot" in bootstrap_src
+
+    ext_apt_src = (ROOT / "external-apt.sh").read_text(encoding="utf-8")
+    assert "remote_reboot_if_needed()" in ext_apt_src
+    assert "remote_reboot_if_needed || true" in ext_apt_src
+
+    # Execute describeTargetWork & targetNeedsAttention in Node.js for rpi-181/rpi-234/beelink4 case
+    import re
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", page, re.S)
+    all_scripts = "\n".join(scripts)
+    s = all_scripts.index("const knownUpdates=")
+    e = all_scripts.index("const isWindowsTarget=", s)
+    part1 = all_scripts[s:e]
+    s2 = all_scripts.index("function targetNeedsAttention(")
+    e2 = all_scripts.index("function workTargetTypeTag(", s2)
+    part2 = all_scripts[s2:e2]
+
+    node_test = f"""
+const esc=v=>String(v??'').replace(/[&<>\"']/g,m=>({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}}[m]));
+const targetSelection={{enabled:false,check:{{}},update:{{}}}};
+const selectionKey=t=>String(t.type||'').toLowerCase()==='host'?`host:${{String(t.id||'').replace(/^host:/,'')}}`:String(t.id||'');
+{part1}
+{part2}
+
+const rpi181={{id:'rpi-181',type:'external',name:'rpi-181',reachable:true,check_status:'updates_available',health_state:'known',updater:'apt',security_split_supported:true,normal_updates:0,security_updates:0,updates:{{available:0}},reboot_required:true}};
+const beelink4={{id:'host:beelink4',type:'host',name:'beelink4',reachable:true,check_status:'ok',health_state:'known',updater:'apt',security_split_supported:true,normal_updates:0,security_updates:0,updates:{{available:0}},reboot_required:true}};
+const unknownCountExt={{id:'nas',type:'external',name:'nas',reachable:true,check_status:'updates_available',health_state:'known',updater:'windows_update',security_split_supported:false,updates:{{}},reboot_required:false}};
+
+const wRpi = describeTargetWork(rpi181);
+if (!targetNeedsAttention(rpi181)) throw new Error('rpi-181 must need attention due to reboot');
+if (wRpi.hasUpdates !== false) throw new Error('rpi-181 has 0 updates, hasUpdates must be false');
+if (wRpi.reboot !== true) throw new Error('rpi-181 reboot must be true');
+if (wRpi.reasons.map(r=>r.label).join('|') !== 'Reboot required') throw new Error('Unexpected rpi-181 reasons: ' + JSON.stringify(wRpi.reasons));
+
+const wHost = describeTargetWork(beelink4);
+if (!targetNeedsAttention(beelink4)) throw new Error('beelink4 must need attention due to reboot');
+if (wHost.hasUpdates !== false || wHost.reboot !== true) throw new Error('beelink4 must be reboot-only');
+if (wHost.reasons.map(r=>r.label).join('|') !== 'Reboot required') throw new Error('Unexpected beelink4 reasons: ' + JSON.stringify(wHost.reasons));
+
+const wNas = describeTargetWork(unknownCountExt);
+if (wNas.hasUpdates !== true) throw new Error('Target with check_status=updates_available and unknown count must still report hasUpdates');
+console.log('REBOOT_ONLY_WORK_TEST_OK');
+"""
+    res = subprocess.run(["node", "-e", node_test], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node reboot-only test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    assert "REBOOT_ONLY_WORK_TEST_OK" in res.stdout
+
+
+def test_fetch_remote_version_no_debug_body_dump() -> None:
+    """FETCH_REMOTE_VERSION must not load the entire downloaded file into a shell variable
+    (which floods job logs when DEBUG=true / set -x is active).
+    """
+    with tempfile.TemporaryDirectory(prefix="uu-fetch-ver-") as tmp:
+        tmp_path = pathlib.Path(tmp)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        fake_curl = bin_dir / "curl"
+        fake_curl.write_text(
+            """#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+{
+  printf '#!/usr/bin/env bash\\n'
+  printf 'VERSION="5.0.1"\\n'
+  for i in $(seq 1 200); do
+    printf '# filler line %d SENTINEL_SHOULD_NOT_LEAK\\n' "$i"
+  done
+} > "$out"
+printf '200'
+""",
+            encoding="utf-8",
+        )
+        fake_curl.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        script = f"""
+set -euo pipefail
+source {str(ROOT / 'tag-filter.sh')!r}
+set -x
+ver=$(FETCH_REMOTE_VERSION "https://example.invalid/update.sh" {str(tmp_path)!r})
+set +x
+printf 'VER=%s\\n' "$ver"
+"""
+        res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
+        assert "VER=5.0.1" in res.stdout
+        assert "SENTINEL_SHOULD_NOT_LEAK" not in res.stderr, "FETCH_REMOTE_VERSION leaked downloaded body into xtrace!"
+
+
+def test_tui_ascii_welcome_banner_is_pink() -> None:
+    """The TUI ASCII banner 'The ULTIMATE UPDATER for Proxmox VE' in update.sh and
+    install.sh must render in pink when color is enabled and emit no ANSI when NO_COLOR=1.
+    """
+    for script_name, extra_env in [
+        ("update.sh", {"UU_COLOR": "always", "TERM": "xterm-256color"}),
+        ("update.sh", {"UU_COLOR": "always", "TERM": "xterm"}),
+        ("update.sh", {"NO_COLOR": "1", "UU_COLOR": "auto", "TERM": "xterm-256color"}),
+    ]:
+        env = os.environ.copy()
+        env.pop("NO_COLOR", None)
+        env.pop("COLORTERM", None)
+        env.update(extra_env)
+        cmd = f"""
+set -euo pipefail
+export LOCAL_FILES={str(ROOT)!r}
+source {str(ROOT / 'status-model.sh')!r}
+STATUS_MODEL_CONFIGURE_CLI_COLORS
+CLEAR_UPDATE_HEADER() {{ :; }}
+CHECK_ROOT() {{ :; }}
+CHECK_INTERNET() {{ :; }}
+INFO=false
+CHECK_VERSION=false
+eval "$(awk '/^HEADER_INFO \\(\\) \\{{/ {{p=1}} p {{print}} /^\\}}$/ && p {{exit}}' {str(ROOT / script_name)!r})"
+HEADER_INFO
+"""
+        res = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"update.sh HEADER_INFO failed (rc={res.returncode}):\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+        assert "for Proxmox VE" in res.stdout
+        if "NO_COLOR" in extra_env:
+            assert "\x1b" not in res.stdout, "NO_COLOR leaked ANSI escape into update.sh HEADER_INFO"
+        elif extra_env["TERM"] == "xterm-256color":
+            assert "\x1b[1;38;5;212m" in res.stdout, "Expected 256-color pink in update.sh HEADER_INFO"
+            assert "\x1b[0m" in res.stdout
+        else:
+            assert "\x1b[1;95m" in res.stdout, "Expected bright-magenta pink fallback in update.sh HEADER_INFO"
+            assert "\x1b[0m" in res.stdout
+
+    # Also verify install.sh HEADER_INFO pink styling & NO_COLOR suppression
+    for extra_env in [
+        {"TERM": "xterm-256color"},
+        {"TERM": "xterm"},
+        {"NO_COLOR": "1", "TERM": "xterm-256color"},
+    ]:
+        env = os.environ.copy()
+        env.pop("NO_COLOR", None)
+        env.pop("COLORTERM", None)
+        env.update(extra_env)
+        cmd = f"""
+set -euo pipefail
+UU_REPO_SLUG="example/repo"
+CLEAR_INSTALLER_HEADER() {{ :; }}
+CHECK_ROOT() {{ :; }}
+eval "$(awk '/^#Colors$/ {{p=1}} /^#Check root$/ {{exit}} p {{print}}' {str(ROOT / 'install.sh')!r})"
+HEADER_INFO
+"""
+        res = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=True)
+        assert "for Proxmox VE" in res.stdout
+        if "NO_COLOR" in extra_env:
+            assert "\x1b" not in res.stdout, "NO_COLOR leaked ANSI escape into install.sh HEADER_INFO"
+        elif extra_env["TERM"] == "xterm-256color":
+            assert "\x1b[1;38;5;212m" in res.stdout, "Expected 256-color pink in install.sh HEADER_INFO"
+        else:
+            assert "\x1b[1;95m" in res.stdout, "Expected bright-magenta pink fallback in install.sh HEADER_INFO"
+
+
 if __name__ == "__main__":
     test_job_runner_remote_log_local_and_parent_fallback()
     test_job_runner_rate_limit_property_enabled_even_in_debug()
@@ -503,5 +683,8 @@ if __name__ == "__main__":
     test_web_ui_work_needed_and_remote_fallback_helpers()
     test_scope_annotation_marks_excluded_targets_skipped_and_preview_status()
     test_dashboard_kpi_systems_alignment_and_skipped_omission()
+    test_reboot_only_work_needed_and_external_reboot_support()
+    test_fetch_remote_version_no_debug_body_dump()
+    test_tui_ascii_welcome_banner_is_pink()
     print("work-needed dashboard & remote log regression tests: PASS")
 
