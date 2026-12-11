@@ -1,2 +1,0 @@
-UPDATE 910 · debian12 completed
-REBOOT REQUIRED

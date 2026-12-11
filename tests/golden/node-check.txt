@@ -1,1 +1,0 @@
-CHECK Proxmox-Test-1 completed: 0 updates available
