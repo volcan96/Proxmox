@@ -2452,7 +2452,7 @@ recover_job() {
 }
 
 refresh_running_jobs() {
-  local file unit target state active_state load_state started age_seconds type show_rc systemd_details
+  local file unit target state active_state load_state result_state exec_status started age_seconds type show_rc systemd_details
   command -v systemctl >/dev/null 2>&1 || return 0
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
@@ -2462,15 +2462,19 @@ refresh_running_jobs() {
     if [[ "$state" == running ]]; then
       # A transient unit can be briefly invisible between the state file
       # write and systemd registering the unit.  Do not turn that startup
-      # window into a false interrupted state.
+      # window into a false terminal state.
       active_state=""
       load_state=""
+      result_state=""
+      exec_status=""
       show_rc=0
-      systemd_details=$(systemctl show "$unit" -p ActiveState -p LoadState 2>/dev/null) || show_rc=$?
+      systemd_details=$(systemctl show "$unit" -p ActiveState -p LoadState -p Result -p ExecMainStatus 2>/dev/null) || show_rc=$?
       while IFS= read -r line; do
         case "$line" in
           ActiveState=*) active_state=${line#ActiveState=} ;;
           LoadState=*) load_state=${line#LoadState=} ;;
+          Result=*) result_state=${line#Result=} ;;
+          ExecMainStatus=*) exec_status=${line#ExecMainStatus=} ;;
         esac
       done <<< "$systemd_details"
       case "$active_state" in
@@ -2479,10 +2483,13 @@ refresh_running_jobs() {
           if (( show_rc == 0 )) && [[ -n "$load_state" ]]; then
             started=$(state_value "$file" started_at)
             age_seconds=$(( $(date -u +%s) - $(date -u -d "$started" +%s 2>/dev/null || date -u +%s) ))
-            if (( age_seconds >= 30 )); then
+            if (( age_seconds >= 10 )); then
               type=$(state_value "$file" type)
               if cancel_requested "$unit"; then
                 write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." "${type:-update}" || true
+              elif [[ "$active_state" == failed || "$result_state" == exit-code || "$result_state" == signal || "$result_state" == timeout ]]; then
+                [[ "$exec_status" =~ ^[0-9]+$ && "$exec_status" -ne 0 ]] || exec_status=1
+                write_state "$unit" "$target" failed "$started" "$(now)" "$exec_status" "unit is $active_state" "${type:-update}" || true
               else
                 write_state "$unit" "$target" interrupted "$started" "$(now)" '' "unit is $active_state" "${type:-update}" || true
               fi
@@ -2494,7 +2501,7 @@ refresh_running_jobs() {
           if (( show_rc == 0 )) && [[ -n "$load_state" && "$load_state" != loaded ]]; then
             started=$(state_value "$file" started_at)
             age_seconds=$(( $(date -u +%s) - $(date -u -d "$started" +%s 2>/dev/null || date -u +%s) ))
-            if (( age_seconds >= 30 )); then
+            if (( age_seconds >= 10 )); then
               type=$(state_value "$file" type)
               if cancel_requested "$unit"; then
                 write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." "${type:-update}" || true
@@ -2603,6 +2610,10 @@ list_jobs_cached() {
   local file unit target state started finished exit_code interactive socket_available socket_path
   local owner_node owner_host port remote_state cached_file
   shopt -s nullglob
+  local -a state_files=("$JOB_STATE_DIR"/*.state)
+  if (( ${#state_files[@]} > 0 )) && grep -Fqx 'state=running' "${state_files[@]}" 2>/dev/null; then
+    refresh_running_jobs
+  fi
   for file in "$JOB_STATE_DIR"/*.state; do
     if ! grep -Fqx 'interactive=true' "$file" 2>/dev/null; then
       cached_local_state_line "$file" || true

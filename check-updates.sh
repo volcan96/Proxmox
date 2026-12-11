@@ -35,7 +35,9 @@ else
   RUN_SSH_COMMAND() { local host="$1" port="$2" user="$3"; shift 3; timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh -q -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$user@$host" "$@"; }
   REFRESH_APT_PACKAGE_LISTS() {
     local refresh_output refresh_rc lock_attempt=1 dns_attempt=1 clock_retried=0 _apt_had_xtrace=false
+    local tmp_lists="" sandbox_opt=""
     local -a extra_opts=()
+    UU_APT_LISTS_DIR=""
     while :; do
       _apt_had_xtrace=false
       if [[ $- == *x* ]]; then
@@ -59,10 +61,38 @@ else
           fi
           ;;
         *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*)
-          if [[ "$lock_attempt" -lt 12 ]]; then
+          if [[ "$lock_attempt" -lt 6 ]]; then
             lock_attempt=$((lock_attempt + 1))
             sleep 5
             continue
+          fi
+          tmp_lists=$(mktemp -d "${TMPDIR:-/tmp}/uu-apt-lists.XXXXXX" 2>/dev/null) || tmp_lists=""
+          if [[ -n "$tmp_lists" ]]; then
+            chmod 0755 "$tmp_lists" 2>/dev/null || true
+            mkdir -p "$tmp_lists/partial" 2>/dev/null || true
+            chmod 0777 "$tmp_lists/partial" 2>/dev/null || true
+            sandbox_opt=""
+            [[ "$(id -u 2>/dev/null || printf '1')" -eq 0 ]] && sandbox_opt="-o APT::Sandbox::User=root"
+            _apt_had_xtrace=false
+            if [[ $- == *x* ]]; then
+              _apt_had_xtrace=true
+              set +x
+            fi
+            refresh_rc=0
+            # shellcheck disable=SC2086
+            refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
+              env DEBIAN_FRONTEND=noninteractive apt-get update -y \
+              -o "Dir::State::lists=$tmp_lists" \
+              -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= \
+              $sandbox_opt "${extra_opts[@]}" 2>&1) || refresh_rc=$?
+            [[ "$_apt_had_xtrace" == true ]] && set -x
+            if [[ "$refresh_rc" -eq 0 ]]; then
+              UU_APT_LISTS_DIR="$tmp_lists"
+              [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
+              return 0
+            fi
+            rm -rf -- "$tmp_lists" 2>/dev/null || true
+            tmp_lists=""
           fi
           ;;
         *"Temporary failure resolving"*|*"Could not resolve"*)
@@ -81,18 +111,20 @@ else
   READ_APT_UPDATE_COUNTS() {
     local script="${APT_COUNT_SHELL_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.sh}"
     local python_script="${APT_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.py}"
-    local result
+    local result lists_dir="" count_rc=0
+    UU_APT_LISTS_DIR=""
     REFRESH_APT_PACKAGE_LISTS || return 1
+    lists_dir="${UU_APT_LISTS_DIR:-}"
     if [[ ! -f "$script" ]]; then
-      result=$(UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" python3 "$python_script") || {
-        SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null; return 1
-      }
+      result=$(UU_APT_LISTS_DIR="$lists_dir" UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" python3 "$python_script") || count_rc=$?
     else
-      result=$(UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" APT_COUNT_PYTHON_SCRIPT="$python_script" sh "$script") || {
-        SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null; return 1
-      }
+      result=$(UU_APT_LISTS_DIR="$lists_dir" UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" APT_COUNT_PYTHON_SCRIPT="$python_script" sh "$script") || count_rc=$?
     fi
-    if [[ -z "$result" ]]; then
+    if [[ -n "$lists_dir" ]]; then
+      rm -rf -- "$lists_dir" 2>/dev/null || true
+      UU_APT_LISTS_DIR=""
+    fi
+    if [[ "$count_rc" -ne 0 || -z "$result" ]]; then
       SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null; return 1
     fi
     PARSE_APT_UPDATE_COUNTS "$result"
@@ -147,19 +179,21 @@ except Exception:
     else
       # APT metadata refresh needs write access to /var/lib/apt/lists.  Keep
       # non-root SSH users fail-closed unless their existing non-interactive
-      # sudo policy explicitly permits apt-get update.
+      # sudo policy explicitly permits apt-get update.  Fall back to an isolated
+      # temporary Dir::State::lists directory if another process still holds
+      # /var/lib/apt/lists/lock after bounded retries.
       # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-      refresh_command='_uu_la=1; _uu_da=1; _uu_clk=0; _uu_extra=""; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"is not valid yet"*) if [ "$_uu_clk" -eq 0 ]; then _uu_clk=1; _uu_extra="-o Acquire::Max-FutureTime=900"; continue; fi ;; *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*) if [ "$_uu_la" -lt 12 ]; then _uu_la=$((_uu_la + 1)); sleep 5; continue; fi ;; *"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_da" -lt 3 ]; then _uu_da=$((_uu_da + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
+      refresh_command='_uu_la=1; _uu_da=1; _uu_clk=0; _uu_extra=""; _uu_tmp_lists=""; UU_APT_LISTS_DIR=""; trap '\''[ -n "${_uu_tmp_lists:-}" ] && rm -rf -- "$_uu_tmp_lists"'\'' EXIT; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"is not valid yet"*) if [ "$_uu_clk" -eq 0 ]; then _uu_clk=1; _uu_extra="-o Acquire::Max-FutureTime=900"; continue; fi ;; *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*) if [ "$_uu_la" -lt 6 ]; then _uu_la=$((_uu_la + 1)); sleep 5; continue; fi; _uu_tmp_lists=$(mktemp -d "${TMPDIR:-/tmp}/uu-apt-lists.XXXXXX" 2>/dev/null || true); if [ -n "$_uu_tmp_lists" ]; then chmod 0755 "$_uu_tmp_lists" 2>/dev/null || true; mkdir -p "$_uu_tmp_lists/partial" 2>/dev/null || true; chmod 0777 "$_uu_tmp_lists/partial" 2>/dev/null || true; if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o Dir::State::lists="$_uu_tmp_lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o APT::Sandbox::User=root $_uu_extra 2>&1); else _uu_out=$(sudo -n apt-get update -y -o Dir::State::lists="$_uu_tmp_lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= $_uu_extra 2>&1); fi; _uu_rc=$?; if [ "$_uu_rc" -eq 0 ]; then UU_APT_LISTS_DIR="$_uu_tmp_lists"; export UU_APT_LISTS_DIR; break; fi; rm -rf -- "$_uu_tmp_lists" 2>/dev/null || true; _uu_tmp_lists=""; fi ;; *"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_da" -lt 3 ]; then _uu_da=$((_uu_da + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
     fi
     if [[ ! -f "$shell_script" ]]; then
       python_encoded=$(base64 -w0 "$python_script") || return 1
-      printf '%s && UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' python3 -c %q' \
+      printf '%s && UU_APT_LISTS_DIR="${UU_APT_LISTS_DIR:-}" UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' python3 -c %q' \
         "$refresh_command" "import base64;exec(base64.b64decode('$python_encoded'))"
       return 0
     fi
     shell_encoded=$(base64 -w0 "$shell_script") || return 1
     python_encoded=$(base64 -w0 "$python_script") || return 1
-    printf '%s && printf %%s %q | base64 -d | UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' APT_COUNT_PYTHON_B64=%q sh -s' \
+    printf '%s && printf %%s %q | base64 -d | UU_APT_LISTS_DIR="${UU_APT_LISTS_DIR:-}" UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' APT_COUNT_PYTHON_B64=%q sh -s' \
       "$refresh_command" "$shell_encoded" "$python_encoded"
   }
   PARSE_RPM_UPDATE_COUNTS() {

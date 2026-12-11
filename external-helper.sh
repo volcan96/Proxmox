@@ -74,15 +74,56 @@ detect_os() {
 }
 
 apt_status() {
-  DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1 || return $?
+  _uu_la=1
+  _uu_rc=0
+  _uu_out=""
+  _uu_tmp_lists=""
+  UU_APT_LISTS_DIR=""
+  while :; do
+    _uu_rc=0
+    _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1) || _uu_rc=$?
+    [ "$_uu_rc" -eq 0 ] && break
+    case "$_uu_out" in
+      *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*)
+        if [ "$_uu_la" -lt 6 ]; then
+          _uu_la=$((_uu_la + 1))
+          sleep 5
+          continue
+        fi
+        _uu_tmp_lists=$(mktemp -d "${TMPDIR:-/tmp}/uu-apt-lists.XXXXXX" 2>/dev/null || true)
+        if [ -n "$_uu_tmp_lists" ]; then
+          chmod 0755 "$_uu_tmp_lists" 2>/dev/null || true
+          mkdir -p "$_uu_tmp_lists/partial" 2>/dev/null || true
+          chmod 0777 "$_uu_tmp_lists/partial" 2>/dev/null || true
+          _uu_rc=0
+          _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y \
+            -o "Dir::State::lists=$_uu_tmp_lists" \
+            -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= \
+            -o APT::Sandbox::User=root 2>&1) || _uu_rc=$?
+          if [ "$_uu_rc" -eq 0 ]; then
+            UU_APT_LISTS_DIR="$_uu_tmp_lists"
+            break
+          fi
+          rm -rf -- "$_uu_tmp_lists" 2>/dev/null || true
+          _uu_tmp_lists=""
+        fi
+        ;;
+    esac
+    return "$_uu_rc"
+  done
+  _uu_count_rc=0
   if [ -r "$APT_COUNT_SHELL_SCRIPT" ]; then
-    APT_COUNT_PYTHON_SCRIPT="$APT_COUNT_SCRIPT" sh "$APT_COUNT_SHELL_SCRIPT"
+    UU_APT_LISTS_DIR="$UU_APT_LISTS_DIR" APT_COUNT_PYTHON_SCRIPT="$APT_COUNT_SCRIPT" sh "$APT_COUNT_SHELL_SCRIPT" || _uu_count_rc=$?
   elif [ -r "$APT_COUNT_SCRIPT" ]; then
-    /usr/bin/python3 "$APT_COUNT_SCRIPT"
+    UU_APT_LISTS_DIR="$UU_APT_LISTS_DIR" /usr/bin/python3 "$APT_COUNT_SCRIPT" || _uu_count_rc=$?
   else
     printf 'APT_COUNTS|unknown|unknown|unknown|false\n'
-    return 2
+    _uu_count_rc=2
   fi
+  if [ -n "$_uu_tmp_lists" ]; then
+    rm -rf -- "$_uu_tmp_lists" 2>/dev/null || true
+  fi
+  return "$_uu_count_rc"
 }
 
 apt_refresh() {

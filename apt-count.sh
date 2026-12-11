@@ -32,6 +32,9 @@ command -v apt-get >/dev/null 2>&1 || {
 # apt-get defers phased updates by default, as the update run does; count them
 # only when the update run is configured to install them.
 set -- -s -o Debug::NoLocking=true
+if [ -n "${UU_APT_LISTS_DIR:-}" ]; then
+  set -- "$@" -o "Dir::State::lists=${UU_APT_LISTS_DIR}" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+fi
 if [ "${UU_INCLUDE_PHASED_UPDATES:-false}" = true ]; then
   set -- "$@" -o APT::Get::Always-Include-Phased-Updates=true
 fi

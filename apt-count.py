@@ -15,6 +15,12 @@ def main():
         return 2
 
     try:
+        lists_dir = os.environ.get("UU_APT_LISTS_DIR", "").strip()
+        if lists_dir:
+            import apt_pkg
+            apt_pkg.config.set("Dir::State::lists", lists_dir)
+            apt_pkg.config.set("Dir::Cache::pkgcache", "")
+            apt_pkg.config.set("Dir::Cache::srcpkgcache", "")
         cache = apt.Cache()
         # apt-get upgrade defers phased updates, so counting them would report
         # packages that an upgrade run never installs.
