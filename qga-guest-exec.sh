@@ -123,6 +123,11 @@ raise SystemExit(1)
   else
     deadline=0
   fi
+  local _qga_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _qga_had_xtrace=true
+    set +x
+  fi
   while :; do
     if raw=$(timeout 10 qm guest exec-status "$vmid" "$pid" 2>&1); then
       start_rc=0
@@ -145,6 +150,7 @@ raise SystemExit(1)
       QEMU_EXEC_STDERR="$raw"
       QEMU_EXEC_OUTPUT="$raw"
       QEMU_EXEC_TRANSPORT_RC=$start_rc
+      [[ "$_qga_had_xtrace" == true ]] && set -x
       return 0
     fi
     status_failures=0
@@ -203,11 +209,13 @@ ${QEMU_EXEC_STDERR}"
           else
             QEMU_EXEC_OUTPUT="${QEMU_EXEC_STDOUT}${QEMU_EXEC_STDERR}"
           fi
+          [[ "$_qga_had_xtrace" == true ]] && set -x
           return 0
         fi
         QEMU_EXEC_ERROR_CLASS=$([[ "$readonly_retry" == true ]] && printf 'QGA_TRANSIENT' || printf 'QGA_GUEST_EXEC_STATUS')
         QEMU_EXEC_OUTPUT="Invalid guest-exec-status response"
         QEMU_EXEC_TRANSPORT_RC=1
+        [[ "$_qga_had_xtrace" == true ]] && set -x
         return 0
       fi
     else
@@ -216,6 +224,7 @@ ${QEMU_EXEC_STDERR}"
       QEMU_EXEC_OUTPUT="Invalid guest-exec-status response"
       [[ -n "$raw" ]] && QEMU_EXEC_OUTPUT+=" ($raw)"
       QEMU_EXEC_TRANSPORT_RC=1
+      [[ "$_qga_had_xtrace" == true ]] && set -x
       return 0
     fi
 
@@ -223,6 +232,7 @@ ${QEMU_EXEC_STDERR}"
       QEMU_EXEC_ERROR_CLASS=QGA_TIMEOUT
       QEMU_EXEC_OUTPUT="QEMU guest-exec timed out after ${timeout}s"
       QEMU_EXEC_TRANSPORT_RC=1
+      [[ "$_qga_had_xtrace" == true ]] && set -x
       return 0
     fi
     sleep 1

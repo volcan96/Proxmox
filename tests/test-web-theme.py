@@ -14,13 +14,16 @@ page = module.PAGE
 
 assert 'data-theme="porkmox"' in page
 assert 'data-theme="classic"' in page
-assert "value==='classic'?'classic':value==='modern'?'modern':'porkmox'" in page
+assert "(value==='classic'||value==='modern'||value==='porkmox-light'||value==='porkmox')?value:'porkmox'" in page
 assert "localStorage.getItem('ultimate-updater-theme')" in page
 assert 'id="theme-select"' in page
-assert '<option value="porkmox">PorkMox (Pig)</option>' in page
+assert 'id="theme-quick-toggle"' in page
+assert '<option value="porkmox">PorkMox (Dark)</option>' in page
+assert '<option value="porkmox-light">PorkMox (Light)</option>' in page
 assert '<option value="modern">Modern</option>' in page
 assert '<option value="classic">Classic</option>' in page
 assert 'html[data-theme="porkmox"]' in page
+assert 'html[data-theme="porkmox-light"]' in page
 assert 'html[data-theme="classic"]' in page
 assert '--surface-terminal:' in page
 assert '--theme-card-radius:' in page
@@ -121,26 +124,36 @@ assert config_result.returncode == 0, config_result.stderr or config_result.stdo
 assert "config toggle without legacy button: PASS" in config_result.stdout
 
 normalize = re.search(r"const normalizeTheme=value=>.*?;", page).group(0)
+is_light = re.search(r"const isLightTheme=theme=>.*?;", page).group(0)
 supported = re.search(r"const SUPPORTED_THEMES=.*?;", page).group(0)
 storage_key = re.search(r"const THEME_STORAGE_KEY=.*?;", page).group(0)
+last_dark_key = re.search(r"const LAST_DARK_THEME_KEY=.*?;", page).group(0)
 apply_theme = re.search(r"function applyTheme\(value,persist=false\)\{.*?\n", page).group(0)
+toggle_theme = re.search(r"function toggleLightDarkTheme\(\)\{.*?\n", page).group(0)
 node_script = f"""
 {supported}
 {storage_key}
+{last_dark_key}
 {normalize}
+{is_light}
 let stored = {{}};
 const select = {{value: ''}};
-const document = {{documentElement: {{dataset: {{}}}}, getElementById: id => id === 'theme-select' ? select : null}};
+const document = {{documentElement: {{dataset: {{}}, style: {{}}}}, getElementById: id => id === 'theme-select' ? select : null}};
 const localStorage = {{getItem: key => stored[key] || null, setItem: (key, value) => stored[key] = value}};
 {apply_theme}
+{toggle_theme}
 const porkmox = applyTheme(undefined);
-if (porkmox !== 'porkmox' || document.documentElement.dataset.theme !== 'porkmox') process.exit(1);
+if (porkmox !== 'porkmox' || document.documentElement.dataset.theme !== 'porkmox' || document.documentElement.style.colorScheme !== 'dark') process.exit(1);
 const modern = applyTheme('modern', true);
 if (modern !== 'modern' || document.documentElement.dataset.theme !== 'modern' || select.value !== 'modern' || stored['ultimate-updater-theme'] !== 'modern') process.exit(2);
+const light = toggleLightDarkTheme();
+if (light !== 'porkmox-light' || document.documentElement.dataset.theme !== 'porkmox-light' || document.documentElement.style.colorScheme !== 'light' || select.value !== 'porkmox-light') process.exit(3);
+const backToDark = toggleLightDarkTheme();
+if (backToDark !== 'modern' || document.documentElement.dataset.theme !== 'modern') process.exit(4);
 const classic = applyTheme('classic', true);
-if (classic !== 'classic' || document.documentElement.dataset.theme !== 'classic' || select.value !== 'classic' || stored['ultimate-updater-theme'] !== 'classic') process.exit(3);
+if (classic !== 'classic' || document.documentElement.dataset.theme !== 'classic' || select.value !== 'classic' || stored['ultimate-updater-theme'] !== 'classic') process.exit(5);
 const safe = applyTheme('inject-me');
-if (safe !== 'porkmox' || document.documentElement.dataset.theme !== 'porkmox' || select.value !== 'porkmox') process.exit(4);
+if (safe !== 'porkmox' || document.documentElement.dataset.theme !== 'porkmox' || select.value !== 'porkmox') process.exit(6);
 console.log('web theme behavior: PASS');
 """
 result = subprocess.run(["node", "-e", node_script], check=False, capture_output=True, text=True)

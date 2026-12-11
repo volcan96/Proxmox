@@ -1397,14 +1397,36 @@ run_external_checks() {
   targets=$(inventory_targets) || return 1
   [[ -n "$targets" ]] || return 0
   require_file "$EXTERNAL_APT_SCRIPT" "external Linux helper" || return 1
+  local ext_done=0 ext_total=0
+  if [[ -n "${UU_JOB_PROGRESS_FILE:-}" && -f "${UU_JOB_PROGRESS_FILE}" ]]; then
+    ext_done=$(awk -F= '$1=="completed"{print $2; exit}' "$UU_JOB_PROGRESS_FILE" 2>/dev/null || printf '0')
+    ext_total=$(awk -F= '$1=="total"{print $2; exit}' "$UU_JOB_PROGRESS_FILE" 2>/dev/null || printf '0')
+    [[ "$ext_done" =~ ^[0-9]+$ ]] || ext_done=0
+    [[ "$ext_total" =~ ^[0-9]+$ ]] || ext_total=0
+  fi
   while IFS= read -r target; do
     [[ -n "$target" ]] || continue
     if ! external_target_selected_for_check "$target"; then
       printf 'CHECK external-linux: %s skipped by central check filter\n' "$target"
       continue
     fi
+    if [[ -n "${UU_JOB_PROGRESS_FILE:-}" ]]; then
+      local _p_pct=0 _p_tot="$ext_total" _p_tmp="${UU_JOB_PROGRESS_FILE}.tmp.$$"
+      (( _p_tot <= ext_done )) && _p_tot=$((ext_done + 1))
+      _p_pct=$(( ext_done * 100 / _p_tot ))
+      (( _p_pct > 99 )) && _p_pct=99
+      printf 'completed=%s\ntotal=%s\npercent=%s\nlabel=Checking external %s…\n' "$ext_done" "$_p_tot" "$_p_pct" "$target" >"$_p_tmp" 2>/dev/null && mv -f -- "$_p_tmp" "$UU_JOB_PROGRESS_FILE" 2>/dev/null || rm -f -- "$_p_tmp" 2>/dev/null || true
+    fi
     "$EXTERNAL_APT_SCRIPT" check "$target"
     target_result=$?
+    if [[ -n "${UU_JOB_PROGRESS_FILE:-}" ]]; then
+      ext_done=$((ext_done + 1))
+      local _p_pct=0 _p_tot="$ext_total" _p_tmp="${UU_JOB_PROGRESS_FILE}.tmp.$$"
+      (( _p_tot < ext_done )) && _p_tot="$ext_done"
+      _p_pct=$(( ext_done * 100 / _p_tot ))
+      (( _p_pct > 99 )) && _p_pct=99
+      printf 'completed=%s\ntotal=%s\npercent=%s\nlabel=Checked external %s\n' "$ext_done" "$_p_tot" "$_p_pct" "$target" >"$_p_tmp" 2>/dev/null && mv -f -- "$_p_tmp" "$UU_JOB_PROGRESS_FILE" 2>/dev/null || rm -f -- "$_p_tmp" 2>/dev/null || true
+    fi
     if [[ "$target_result" -ne 0 ]]; then
       if status_target_is_expected "$STATUS_FILE" "$target"; then
         printf 'CHECK external-linux: %s skipped by target capability\n' "$target"

@@ -2514,6 +2514,8 @@ HOST_UPDATE_START () {
     done)" export UU_FILTER_SCOPE UU_FILTER_ELIGIBLE_IDS
   fi
   if [[ "$RICM" != true ]]; then true > $LOCAL_FILES/check-output; fi
+  local _uu_upd_hosts_total=0 _uu_upd_hosts_done=0 _uu_upd_h
+  for _uu_upd_h in $HOSTS; do _uu_upd_hosts_total=$((_uu_upd_hosts_total + 1)); done
   for HOST in $HOSTS; do
     if declare -f cluster_target_node_for_host >/dev/null 2>&1; then
       HOST_NODE=$(cluster_target_node_for_host "$HOST")
@@ -2544,6 +2546,9 @@ HOST_UPDATE_START () {
       TARGET_SELECTION_HOST_REQUIRED update "host:$HOST_NODE" || host_required=false
       [[ "$host_required" == true ]] || continue
     fi
+    if [[ -n "${UU_JOB_PROGRESS_FILE:-}" ]] && declare -F UU_JOB_PROGRESS_WRITE >/dev/null 2>&1 && (( _uu_upd_hosts_total > 0 )); then
+      UU_JOB_PROGRESS_WRITE "$_uu_upd_hosts_done" "$_uu_upd_hosts_total" "Updating node $HOST_NODE…" 80
+    fi
     INTERNAL_SSH_RESOLVE_NODE "$HOST_NODE" "$HOST" "$SSH_PORT" || { UPDATE_FAILURE=true; continue; }
     [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || { UPDATE_FAILURE=true; continue; }
     HOST="${INTERNAL_SSH_HOST:-$HOST}"; SSH_PORT="${INTERNAL_SSH_PORT:-$SSH_PORT}"; INTERNAL_SSH_USE_IDENTITY
@@ -2566,6 +2571,10 @@ HOST_UPDATE_START () {
         UPDATE_RESULT_RECORDED=true
       fi
       unset UU_INTERNAL_SKIP_HOST_TARGET
+    fi
+    _uu_upd_hosts_done=$((_uu_upd_hosts_done + 1))
+    if [[ -n "${UU_JOB_PROGRESS_FILE:-}" ]] && declare -F UU_JOB_PROGRESS_WRITE >/dev/null 2>&1 && (( _uu_upd_hosts_total > 0 )); then
+      UU_JOB_PROGRESS_WRITE "$_uu_upd_hosts_done" "$_uu_upd_hosts_total" "Finished node $HOST_NODE" 80
     fi
   done
 }

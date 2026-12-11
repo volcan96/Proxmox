@@ -167,6 +167,44 @@ state_file() {
   printf '%s/%s.state' "$JOB_STATE_DIR" "$1"
 }
 
+progress_file() {
+  printf '%s/%s.progress' "$JOB_STATE_DIR" "$1"
+}
+
+write_job_progress() {
+  local unit="$1" completed="${2:-0}" total="${3:-0}" label="${4:-}" file tmp percent=0
+  [[ -n "$unit" ]] || return 0
+  file=$(progress_file "$unit")
+  [[ "$completed" =~ ^[0-9]+$ ]] || completed=0
+  [[ "$total" =~ ^[0-9]+$ ]] || total=0
+  if [[ "$total" -gt 0 ]]; then
+    percent=$(( completed * 100 / total ))
+    (( percent > 100 )) && percent=100
+  fi
+  label=${label//$'\n'/ }
+  label=${label//$'\r'/ }
+  mkdir -p "$JOB_STATE_DIR" 2>/dev/null || return 0
+  tmp=$(mktemp "$JOB_STATE_DIR/.progress.XXXXXX" 2>/dev/null) || return 0
+  if printf 'completed=%s\ntotal=%s\npercent=%s\nlabel=%s\n' \
+    "$completed" "$total" "$percent" "$label" >"$tmp" 2>/dev/null; then
+    chmod 0644 "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$file" 2>/dev/null || rm -f -- "$tmp" 2>/dev/null || true
+  else
+    rm -f -- "$tmp" 2>/dev/null || true
+  fi
+}
+
+complete_job_progress() {
+  local unit="$1" label="${2:-Completed}" file total=1
+  [[ -n "$unit" ]] || return 0
+  file=$(progress_file "$unit")
+  if [[ -f "$file" ]]; then
+    total=$(state_value "$file" total 2>/dev/null || printf '1')
+    [[ "$total" =~ ^[1-9][0-9]*$ ]] || total=1
+  fi
+  write_job_progress "$unit" "$total" "$total" "$label"
+}
+
 interactive_job_dir() {
   local key
   key=$(printf '%s' "$1" | sha256sum | cut -c1-16)
@@ -335,7 +373,7 @@ clear_job_queue() {
             stopped=$((stopped + 1))
           fi
           cleanup_interactive_runtime "$unit" || true
-          rm -f -- "$file" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" 2>/dev/null || true
+          rm -f -- "$file" "$(progress_file "$unit")" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" 2>/dev/null || true
           cleared=$((cleared + 1))
         else
           remaining=$((remaining + 1))
@@ -345,7 +383,7 @@ clear_job_queue() {
         if valid_unit "$unit"; then
           cleanup_interactive_runtime "$unit" || true
         fi
-        rm -f -- "$file" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" 2>/dev/null || true
+        rm -f -- "$file" "$(progress_file "$unit")" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" 2>/dev/null || true
         cleared=$((cleared + 1))
         ;;
     esac
@@ -360,9 +398,9 @@ clear_job_queue() {
       fi
     done
   fi
-  # Remove any orphaned cancel markers without a corresponding state file.
-  for file in "$JOB_STATE_DIR"/*.cancel; do
-    unit=${file##*/}; unit=${unit%.cancel}
+  # Remove any orphaned cancel markers or progress files without a corresponding state file.
+  for file in "$JOB_STATE_DIR"/*.cancel "$JOB_STATE_DIR"/*.progress; do
+    unit=${file##*/}; unit=${unit%.cancel}; unit=${unit%.progress}
     [[ -f "$JOB_STATE_DIR/$unit.state" ]] || rm -f -- "$file" 2>/dev/null || true
   done
   printf 'cleared=%d\nstopped=%d\nremaining=%d\n' "$cleared" "$stopped" "$remaining"
@@ -983,7 +1021,7 @@ cleanup_completed_jobs() {
       while IFS=$'\t' read -r _ file; do
         [[ -n "$file" && -f "$file" ]] || continue
         unit=${file##*/}; unit=${unit%.state}
-        rm -f -- "$file" "$(remote_ref_file "$unit")" 2>/dev/null || true
+        rm -f -- "$file" "$(progress_file "$unit")" "$(remote_ref_file "$unit")" 2>/dev/null || true
       done
   fi
   rm -f -- "$index_file" 2>/dev/null || true
@@ -1471,12 +1509,15 @@ run_job() {
     write_state "$unit" "$target" failed "$started" "$(now)" 75 "target update already locked"
     return 75
   fi
+  export UU_JOB_PROGRESS_FILE="$(progress_file "$unit")"
+  write_job_progress "$unit" 5 100 "Updating $target…"
   if [[ "${UU_JOB_INTERACTIVE:-false}" == true ]]; then
     UU_DEFER_UPDATE_MAIL=true "$update_script" "$target"
   else
     UU_DEFER_UPDATE_MAIL=true "$update_script" "$target" </dev/null
   fi
   exit_code=$?
+  [[ "$exit_code" -eq 0 ]] && write_job_progress "$unit" 80 100 "Refreshing status for $target…"
   job_exit_code="$exit_code"
   unresolved_file=$(windows_unresolved_file)
   if [[ -f "$unresolved_file" && "$exit_code" -ne 0 ]]; then
@@ -1615,6 +1656,7 @@ run_job() {
     send_update_notification "$STATUS_MODEL_FILE" "$started"
   fi
   if [[ "$job_exit_code" -eq 0 || "$job_exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
+    complete_job_progress "$unit" "Completed"
     write_state "$unit" "$target" "$terminal_state" "$started" "$(now)" "$job_exit_code" "$post_check_message" || return 1
   else
     write_state "$unit" "$target" failed "$started" "$(now)" "$job_exit_code" "$post_check_message" || return 1
@@ -1662,6 +1704,8 @@ run_global_job() {
       }
     fi
   fi
+  export UU_JOB_PROGRESS_FILE="$(progress_file "$unit")"
+  write_job_progress "$unit" 2 100 "Starting cluster update…"
   UU_DEFER_UPDATE_MAIL=true "$update_script"
   exit_code=$?
   job_exit_code="$exit_code"
@@ -1689,9 +1733,10 @@ run_global_job() {
       trace_external_event after_result_snapshot
     fi
     printf 'Post-update status refresh started for all systems.\n'
+    write_job_progress "$unit" 85 100 "Refreshing status across all systems…"
     trace_external_event before_post_check
     if [[ -x "$CHECK_CLI" ]]; then
-      UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true "$CHECK_CLI" check </dev/null || post_check_rc=$?
+      UU_JOB_PROGRESS_FILE="" UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true "$CHECK_CLI" check </dev/null || post_check_rc=$?
       post_check_message="post-update full status refresh rc=$post_check_rc"
     else
       post_check_rc=127
@@ -1767,6 +1812,7 @@ run_global_job() {
   [[ -z "$pre_update_snapshot" ]] || rm -f -- "$pre_update_snapshot"
   cleanup_interactive_runtime "$unit" || true
   if [[ "$job_exit_code" -eq 0 || "$job_exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
+    complete_job_progress "$unit" "Completed"
     write_state "$unit" "$target" "$terminal_state" "$started" "$(now)" "$job_exit_code" "$post_check_message" || return 1
   else
     write_state "$unit" "$target" failed "$started" "$(now)" "$job_exit_code" "$post_check_message" || return 1
@@ -2035,12 +2081,16 @@ run_check_job() {
     UU_JOB_TYPE=check write_state "$unit" "$target" failed "$started" "$(now)" 75 "target already locked"
     return 75
   fi
+  export UU_JOB_PROGRESS_FILE="$(progress_file "$unit")"
   case "$mode" in
     target)
+      write_job_progress "$unit" 15 100 "Checking $target…"
       if [[ "$interactive" == true ]]; then UU_CHECK_JOB_EXECUTION=true "$cli" check "$target"; else UU_CHECK_JOB_EXECUTION=true "$cli" check "$target" </dev/null; fi ;;
     node)
+      write_job_progress "$unit" 10 100 "Checking node $target…"
       if [[ "$interactive" == true ]]; then UU_CHECK_JOB_EXECUTION=true "$cli" check-node "$target"; else UU_CHECK_JOB_EXECUTION=true "$cli" check-node "$target" </dev/null; fi ;;
     all)
+      write_job_progress "$unit" 0 0 "Discovering targets…"
       if [[ "$interactive" == true ]]; then UU_CHECK_JOB_EXECUTION=true "$cli" check; else UU_CHECK_JOB_EXECUTION=true "$cli" check </dev/null; fi ;;
   esac
   exit_code=$?
@@ -2053,11 +2103,13 @@ run_check_job() {
     send_check_notification "$STATUS_MODEL_FILE"
   fi
   if [[ "$mode" != target && "$exit_code" -eq "$CHECK_WARNING_RC" ]]; then
+    complete_job_progress "$unit" "Completed with warnings"
     # Keep the normalized non-zero check result visible to API/UI consumers
     # while returning success to systemd for a completed job with warnings.
     UU_JOB_TYPE=check write_state "$unit" "$target" completed_with_warnings "$started" "$(now)" "$exit_code" "Check completed with warnings" || return 1
     return 0
   elif [[ "$exit_code" -eq 0 ]]; then
+    complete_job_progress "$unit" "Completed"
     UU_JOB_TYPE=check write_state "$unit" "$target" completed "$started" "$(now)" "$exit_code" || return 1
   else
     UU_JOB_TYPE=check write_state "$unit" "$target" failed "$started" "$(now)" "$exit_code" || return 1

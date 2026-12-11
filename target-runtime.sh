@@ -65,21 +65,32 @@ RUN_SSH_COMMAND() {
 }
 
 REFRESH_APT_PACKAGE_LISTS() {
-  local refresh_output refresh_rc
-  refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
-    env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1)
-  refresh_rc=$?
-  if [[ "$refresh_rc" -ne 0 ]]; then
+  local refresh_output refresh_rc attempt=1
+  while :; do
+    refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
+      env DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1)
+    refresh_rc=$?
+    if [[ "$refresh_rc" -eq 0 ]]; then
+      [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
+        printf '%s\n' "$refresh_output"
+      return 0
+    fi
+    case "$refresh_output" in
+      *"Could not get lock"*|*"Unable to acquire"*|*"is held by process"*|*"Temporary failure resolving"*|*"Could not resolve"*)
+        if [[ "$attempt" -lt 3 ]]; then
+          attempt=$((attempt + 1))
+          sleep 5
+          continue
+        fi
+        ;;
+    esac
     SECURITY_APT_UPDATES=null
     NORMAL_APT_UPDATES=null
     APT_COUNTS_TOTAL=null
     [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
       printf '%s\n' "$refresh_output"
     return "$refresh_rc"
-  fi
-  [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
-    printf '%s\n' "$refresh_output"
-  return 0
+  done
 }
 
 READ_APT_UPDATE_COUNTS() {
@@ -176,9 +187,11 @@ APT_COUNT_REMOTE_COMMAND() {
   else
     # APT metadata refresh needs write access to /var/lib/apt/lists.  Keep
     # non-root SSH users fail-closed unless their existing non-interactive
-    # sudo policy explicitly permits apt-get update.
+    # sudo policy explicitly permits apt-get update.  Wait on APT/dpkg locks
+    # and retry transient post-boot lock or DNS errors, surfacing concise
+    # stderr diagnostics on final failure without polluting stdout.
     # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-    refresh_command='if [ "$(id -u)" -eq 0 ]; then DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1; elif command -v sudo >/dev/null 2>&1; then sudo -n apt-get update -y >/dev/null 2>&1; else exit 126; fi'
+    refresh_command='_uu_a=1; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"Could not get lock"*|*"Unable to acquire"*|*"is held by process"*|*"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_a" -lt 3 ]; then _uu_a=$((_uu_a + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
   fi
   if [[ ! -f "$shell_script" ]]; then
     python_encoded=$(base64 -w0 "$python_script") || return 1
@@ -287,3 +300,57 @@ RUN_PROXMOX_CAPTURE() {
   fi
   return "$rc"
 }
+
+UU_JOB_PROGRESS_WRITE() {
+  local file="${UU_JOB_PROGRESS_FILE:-}"
+  [[ -n "$file" ]] || return 0
+  local completed="${1:-0}" total="${2:-0}" label="${3:-}" max_pct="${4:-99}" percent=0 tmp
+  [[ "$completed" =~ ^[0-9]+$ ]] || completed=0
+  [[ "$total" =~ ^[0-9]+$ ]] || total=0
+  [[ "$max_pct" =~ ^[0-9]+$ ]] || max_pct=99
+  if [[ "$total" -gt 0 ]]; then
+    if (( completed > total )); then
+      total="$completed"
+    fi
+    percent=$(( completed * 100 / total ))
+    if (( percent > max_pct )); then
+      percent="$max_pct"
+    fi
+  fi
+  label=${label//$'\n'/ }
+  label=${label//$'\r'/ }
+  tmp="${file}.tmp.$$"
+  if printf 'completed=%s\ntotal=%s\npercent=%s\nlabel=%s\n' \
+    "$completed" "$total" "$percent" "$label" >"$tmp" 2>/dev/null; then
+    chmod 0644 "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$file" 2>/dev/null || rm -f -- "$tmp" 2>/dev/null || true
+  else
+    rm -f -- "$tmp" 2>/dev/null || true
+  fi
+}
+
+UU_JOB_PROGRESS_INIT() {
+  local total="${1:-0}" label="${2:-Starting…}"
+  [[ "$total" =~ ^[0-9]+$ ]] || total=0
+  UU_PROGRESS_COMPLETED=0
+  UU_PROGRESS_TOTAL="$total"
+  UU_JOB_PROGRESS_WRITE 0 "$total" "$label" 99
+}
+
+UU_JOB_PROGRESS_LABEL() {
+  [[ -n "${UU_JOB_PROGRESS_FILE:-}" ]] || return 0
+  local label="${1:-}"
+  UU_JOB_PROGRESS_WRITE "${UU_PROGRESS_COMPLETED:-0}" "${UU_PROGRESS_TOTAL:-0}" "$label" 99
+}
+
+UU_JOB_PROGRESS_STEP() {
+  [[ -n "${UU_JOB_PROGRESS_FILE:-}" ]] || return 0
+  local delta="${1:-1}" label="${2:-}"
+  [[ "$delta" =~ ^[0-9]+$ ]] || delta=1
+  UU_PROGRESS_COMPLETED=$(( ${UU_PROGRESS_COMPLETED:-0} + delta ))
+  if [[ "${UU_PROGRESS_TOTAL:-0}" =~ ^[0-9]+$ ]] && (( UU_PROGRESS_TOTAL > 0 && UU_PROGRESS_COMPLETED > UU_PROGRESS_TOTAL )); then
+    UU_PROGRESS_TOTAL="$UU_PROGRESS_COMPLETED"
+  fi
+  UU_JOB_PROGRESS_WRITE "$UU_PROGRESS_COMPLETED" "${UU_PROGRESS_TOTAL:-0}" "$label" 99
+}
+

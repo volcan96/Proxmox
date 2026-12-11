@@ -816,7 +816,7 @@ PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark"><link rel="icon" href="/assets/favicon.png" type="image/png"><script>(function(){try{var value=localStorage.getItem('ultimate-updater-theme');document.documentElement.dataset.theme=value==='classic'?'classic':value==='modern'?'modern':'porkmox'}catch(_error){document.documentElement.dataset.theme='porkmox'}})();</script><link rel="stylesheet" href="/assets/vendor/xterm/xterm.css"><script src="/assets/vendor/xterm/xterm.js"></script><script src="/assets/vendor/xterm/addon-fit.js"></script><title>PorkMox Updater</title>
+  <meta name="color-scheme" content="dark light"><link rel="icon" href="/assets/favicon.png" type="image/png"><script>(function(){try{var value=localStorage.getItem('ultimate-updater-theme');var theme=(value==='classic'||value==='modern'||value==='porkmox-light'||value==='porkmox')?value:'porkmox';document.documentElement.dataset.theme=theme;document.documentElement.style.colorScheme=theme==='porkmox-light'?'light':'dark'}catch(_error){document.documentElement.dataset.theme='porkmox';document.documentElement.style.colorScheme='dark'}})();</script><link rel="stylesheet" href="/assets/vendor/xterm/xterm.css"><script src="/assets/vendor/xterm/xterm.js"></script><script src="/assets/vendor/xterm/addon-fit.js"></script><title>PorkMox Updater</title>
   <style>
     :root { color-scheme:dark; --bg:#0b1020; --panel:#151d34e8; --strong:#19233f; --text:#edf3ff; --muted:#91a0bd; --line:#94a3b82e; --accent:#73a7ff; --good:#55d39a; --warn:#f7c66b; --security:#f0a83a; --bad:#ff7e8b; font-family:Inter,ui-sans-serif,system-ui,sans-serif; }
     * { box-sizing:border-box } .visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0 } body { margin:0; min-height:100vh; color:var(--text); background:radial-gradient(circle at top right,#1e3567 0,var(--bg) 42rem) }
@@ -1195,11 +1195,11 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
   <section id="auth-loading" class="modal-backdrop open" aria-live="polite"><div class="modal auth-loading"><img class="login-branding" src="/assets/ultimate-updater-header.png" alt="PorkMox Updater"><p id="auth-loading-message">Loading…</p><button id="auth-loading-retry" type="button" hidden>Retry</button></div></section>
   <section id="login-screen" class="modal-backdrop" aria-label="Sign in"><form id="login-form" class="modal"><img class="login-branding" src="/assets/ultimate-updater-header.png" alt="PorkMox Updater"><h2>Ultimate Updater</h2><p class="hint">Sign in to access system status and actions.</p><p id="login-version" class="login-version" aria-live="polite">Ultimate Updater · checking local version…</p><p class="login-account-hint">Sign in with your Proxmox administrator account.</p><label data-login-factor="first">Username<input name="username" autocomplete="username" required></label><label data-login-factor="first">Password<input name="password" type="password" autocomplete="current-password" required></label><label data-login-factor="first">Domain<select name="realm" id="login-realm" autocomplete="off" required><option value="">Loading authentication domains…</option></select></label><div id="login-tfa" hidden><p id="login-tfa-message" class="hint">Two-factor authentication is required.</p><label>Method<select id="login-tfa-type" autocomplete="off"></select></label><label id="login-tfa-response-label">Response<input id="login-tfa-response" autocomplete="one-time-code" inputmode="text"></label><button id="login-tfa-webauthn" type="button" hidden>Use WebAuthn</button><div class="form-actions"><button id="login-tfa-cancel" type="button">Cancel</button></div></div><div class="form-actions"><button class="primary" type="submit">Sign in</button></div><div id="login-progress" class="login-progress" role="status" aria-live="polite"><span class="login-spinner" aria-hidden="true"></span><span>Signing in…</span></div><div id="login-message" class="management-message" role="alert"></div></form></section>
   <main class="app-main" id="dashboard" hidden>
-    <header class="dashboard-header"><div class="dashboard-header-top"><div class="dashboard-brand"><div class="brand-lockup"><div class="brand-copy"><img class="brand-header-art" src="/assets/ultimate-updater-header.png" alt="PorkMox Updater"><h1 class="visually-hidden">PorkMox Updater</h1></div></div><p id="page-subtitle" class="subtitle">PorkMox Updater · A clear overview of updates across your systems.</p></div><div class="dashboard-meta"><span id="generated">Loading status…</span><button id="job-running-indicator" class="job-running-indicator" type="button" hidden aria-controls="jobs"><span class="job-running-dot" aria-hidden="true"></span><span id="job-running-label">Job running</span></button><button id="updater-version-indicator" class="updater-update-indicator" type="button" hidden>Updater update available</button><button id="logout" type="button">Log out</button></div></div><nav class="page-nav" aria-label="Primary"><a href="/" data-page="overview">Overview</a><a href="/settings" data-page="settings">Settings</a><a href="/scheduler" data-page="scheduler">Scheduler</a></nav><section class="summary dashboard-kpis" hidden><div class="metric"><strong id="total">–</strong><span>known systems</span></div><div class="metric"><strong id="online">–</strong><span>reachable</span></div><div class="metric"><strong id="normal-updates">–</strong><span>normal updates</span></div><div class="metric"><strong id="security-updates">–</strong><span>security updates</span></div><div class="metric"><strong id="other-updates">–</strong><span>other updates</span></div><div class="metric"><strong id="attention">–</strong><span>needs attention</span></div></section></header>
+    <header class="dashboard-header"><div class="dashboard-header-top"><div class="dashboard-brand"><div class="brand-lockup"><div class="brand-copy"><img class="brand-header-art" src="/assets/ultimate-updater-header.png" alt="PorkMox Updater"><h1 class="visually-hidden">PorkMox Updater</h1></div></div><p id="page-subtitle" class="subtitle">PorkMox Updater · A clear overview of updates across your systems.</p></div><div class="dashboard-meta"><span id="generated">Loading status…</span><button id="job-running-indicator" class="job-running-indicator" type="button" hidden aria-controls="jobs"><span class="job-running-dot" aria-hidden="true"></span><span id="job-running-label">Job running</span></button><button id="updater-version-indicator" class="updater-update-indicator" type="button" hidden>Updater update available</button><button id="theme-quick-toggle" class="theme-quick-toggle" type="button" aria-label="Switch to light theme" title="Toggle light or dark theme" aria-pressed="false"><span class="theme-toggle-icon" aria-hidden="true"></span><span class="theme-toggle-label">Light</span></button><button id="logout" type="button">Log out</button></div></div><nav class="page-nav" aria-label="Primary"><a href="/" data-page="overview">Overview</a><a href="/settings" data-page="settings">Settings</a><a href="/scheduler" data-page="scheduler">Scheduler</a></nav><section class="summary dashboard-kpis" hidden><div class="metric"><strong id="total">–</strong><span>known systems</span></div><div class="metric"><strong id="online">–</strong><span>reachable</span></div><div class="metric"><strong id="normal-updates">–</strong><span>normal updates</span></div><div class="metric"><strong id="security-updates">–</strong><span>security updates</span></div><div class="metric"><strong id="other-updates">–</strong><span>other updates</span></div><div class="metric"><strong id="attention">–</strong><span>needs attention</span></div></section></header>
     <div id="notice" hidden></div>
     <section id="overview-page" class="page-section">
     <section class="global-actions" aria-labelledby="global-actions-title"><div class="global-actions-copy"><strong id="global-actions-title">Run the configured updater</strong><span>Configured include/exclude and safety rules are respected.</span></div><div class="global-actions-buttons"><div class="global-action-group"><button id="check-all" class="global-action check-all" type="button">Check all systems</button><span class="global-selection-summary" role="status" aria-live="polite"><span class="global-selection-summary-label">Targets in scope</span><strong id="check-all-selection-summary">Target selection loading…</strong></span></div><div class="global-action-group"><button id="update-all" class="global-action update-all" type="button">Update all systems</button><span class="global-selection-summary" role="status" aria-live="polite"><span class="global-selection-summary-label">Targets in scope</span><strong id="update-all-selection-summary">Target selection loading…</strong></span></div></div></section>
-    <section id="systems" class="systems-panel"><div class="section-title"><div class="heading-with-help"><div><h2>Systems</h2><span class="hint">Organized by Proxmox node and external target</span></div><span class="help-control"><button class="help-trigger" type="button" aria-label="About Systems" aria-expanded="false" aria-controls="systems-help-popover">?</button><span id="systems-help-popover" class="help-popover" role="tooltip"><p>Systems shows the complete active inventory grouped by Proxmox node and external target. Status and update information comes from the latest available check data.</p><p>Guests without current update information remain part of the inventory; status data is only an enrichment of the inventory.</p></span></span></div><span class="view-note">Checks and updates use the existing CLI</span></div><p class="node-scope-help">Check/Update node: Only this node. LXCs and VMs are not checked or updated.</p><div id="system-data-loading" class="system-data-loading" role="status" aria-live="polite" hidden><span class="system-data-loading-spinner" aria-hidden="true"></span><span>Loading system inventory and status…</span></div><div id="targets" class="targets"></div><section id="details" class="details" hidden></section></section>
+    <section id="systems" class="systems-panel"><div class="section-title"><div class="heading-with-help"><div><h2>Systems</h2><span class="hint">Organized by Proxmox node and external target</span></div><span class="help-control"><button class="help-trigger" type="button" aria-label="About Systems" aria-expanded="false" aria-controls="systems-help-popover">?</button><span id="systems-help-popover" class="help-popover" role="tooltip"><p>Systems shows the complete active inventory grouped by Proxmox node and external target. Status and update information comes from the latest available check data.</p><p>Guests without current update information remain part of the inventory; status data is only an enrichment of the inventory.</p></span></span></div><div class="systems-header-actions"><button type="button" id="clear-errors-btn" class="danger clear-errors-btn" hidden>Clear errors</button><span class="view-note">Checks and updates use the existing CLI</span></div></div><p class="node-scope-help">Check/Update node: Only this node. LXCs and VMs are not checked or updated.</p><div id="system-data-loading" class="system-data-loading" role="status" aria-live="polite" hidden><span class="system-data-loading-spinner" aria-hidden="true"></span><span>Loading system inventory and status…</span></div><div id="targets" class="targets"></div><section id="details" class="details" hidden></section></section>
     <section id="jobs" class="jobs" hidden></section>
     <section id="interactive-terminal-panel" class="interactive-terminal-panel" hidden aria-live="polite"><div class="interactive-terminal-dialog" role="dialog" aria-modal="true" aria-labelledby="interactive-terminal-heading"><div class="section-title"><div><h2 id="interactive-terminal-heading">Live terminal</h2><span id="interactive-terminal-title" class="hint"></span></div><div class="interactive-terminal-header-actions"><span id="interactive-terminal-status" class="pill warn">Disconnected</span><button id="interactive-terminal-stop" class="danger" type="button" hidden>Stop job</button><button id="interactive-terminal-detach" type="button" aria-label="Close window">Close window</button></div></div><div id="interactive-terminal" class="interactive-terminal" aria-label="Interactive job terminal"></div><div id="interactive-terminal-keybar" class="interactive-terminal-keybar" aria-label="Terminal keys" hidden><button type="button" data-interactive-key="Escape" disabled>Esc</button><button type="button" data-interactive-key="Tab" disabled>Tab</button><button type="button" data-interactive-key="ArrowLeft" aria-label="Left" disabled>←</button><button type="button" data-interactive-key="ArrowUp" aria-label="Up" disabled>↑</button><button type="button" data-interactive-key="ArrowDown" aria-label="Down" disabled>↓</button><button type="button" data-interactive-key="ArrowRight" aria-label="Right" disabled>→</button><button type="button" data-interactive-key="Enter" disabled>Enter</button></div><p id="interactive-terminal-help" class="interactive-terminal-help">Ctrl-C detaches from the terminal; the job keeps running.</p><div id="interactive-terminal-message" class="management-message" hidden></div><div class="interactive-terminal-actions"><div class="interactive-terminal-font-controls" aria-label="Terminal font size"><button id="interactive-terminal-font-decrease" type="button" aria-label="Decrease terminal font size">A−</button><span id="interactive-terminal-font-size">11px</span><button id="interactive-terminal-font-increase" type="button" aria-label="Increase terminal font size">A+</button></div><a id="interactive-terminal-download" class="job-download" href="#" download>Download full log</a></div></div></section>
     </section>
@@ -1239,6 +1239,8 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function startDashboardLoad(generation=authGeneration){beginInitialSystemDataLoad(generation);loadStatus(generation);loadJobs(generation);loadTargets(generation);loadTargetSelection(generation);loadGlobalActionSelectionPreviews();scheduleUpdaterVersionCheck()}
     function applyPageRoute(push=false,requestedPage=null){let page=requestedPage|| (location.pathname==='/settings'?'settings':location.pathname==='/api'?'api':location.pathname==='/scheduler'?'scheduler':'overview');if(push)history.pushState({},'',page==='overview'?'/':`/${page}`);const subtitles={overview:'PorkMox Updater · A clear overview of updates across your systems.',settings:'Manage configuration without leaving your authenticated session.',api:'Manage API access and token metadata securely.',scheduler:''};document.querySelectorAll('.page-nav a').forEach(link=>{const active=link.dataset.page===page;link.classList.toggle('active',active);link.setAttribute('aria-current',active?'page':'false')});document.getElementById('page-subtitle').textContent=subtitles[page];document.querySelector('.dashboard-kpis').hidden=page!=='overview';document.getElementById('overview-page').hidden=page!=='overview';document.getElementById('settings-page').hidden=page!=='settings';document.getElementById('api-page').hidden=page!=='api';document.getElementById('scheduler-page').hidden=page!=='scheduler';if(page==='settings')loadConfig();if(page==='api'&&window.loadApiManagement)window.loadApiManagement()}
     document.getElementById('theme-select')?.addEventListener('change',event=>applyTheme(event.target.value,true));
+    document.getElementById('theme-quick-toggle')?.addEventListener('click',()=>toggleLightDarkTheme());
+    document.getElementById('clear-errors-btn')?.addEventListener('click',event=>clearTargetErrors(null,event.currentTarget));
     const nav=document.querySelector('.page-nav'),navToggle=document.querySelector('.nav-toggle');
     const navScrim=document.createElement('button');navScrim.type='button';navScrim.className='nav-scrim';navScrim.setAttribute('aria-label','Close navigation');navScrim.hidden=true;document.body.append(navScrim);
     const setNavOpen=open=>{nav.classList.toggle('expanded',open);navScrim.hidden=!open;document.body.classList.toggle('nav-open',open);if(navToggle){navToggle.setAttribute('aria-expanded',String(open));navToggle.setAttribute('aria-label',open?'Close navigation':'Open navigation')}};
@@ -1319,7 +1321,7 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function rebootTargetBlocked(t){return running(t.id)||running(t.node||'')||t.reachable!==true||t.check_status==='offline'}
     async function rebootTarget(t){if(!rebootTargetSupported(t)||rebootTargetBlocked(t))return;const label=t.type==='host'?`node ${friendlyTarget(t)}`:`${t.type==='lxc'?'CT':'VM'} ${t.id} · ${friendlyTarget(t)}`;if(t.type==='host'){if(!confirm(`Reboot ${label}?\n\nRunning guests on this node may be affected.`))return;if(!confirm('Confirm node reboot\n\nThis will reboot the entire Proxmox node.'))return}else if(!confirm(`Reboot ${label} now?\n\nThe system will be restarted.`))return;const button=document.querySelector('[data-reboot-target]');if(button)button.disabled=true;try{const result=await api(`/api/targets/${encodeURIComponent(t.id)}/reboot`,{method:'POST',body:'{}'});notice(result.message||'Reboot initiated.');await loadJobs();await loadStatus()}catch(error){notice(error.message||'Reboot could not be started.',true)}finally{if(button&&document.body.contains(button))button.disabled=false}}
     async function refreshWindowsHistory(t){if(!isWindowsTarget(t)||!t.id)return;const metadata=t.windows_update;if(metadata&&Array.isArray(metadata.history)&&metadata.queried_at){const age=Date.now()-Date.parse(metadata.queried_at);if(Number.isFinite(age)&&age<300000)return}try{await api(`/api/windows-history/${encodeURIComponent(t.id)}/refresh`,{method:'POST',body:'{}'});notice('Windows Update history refresh started.');setTimeout(()=>loadStatus(),1500)}catch(error){if(error?.code!=='JOB_ALREADY_RUNNING')notice(error.message||'Windows Update history is currently unavailable.',true)}}
-    function renderDetails(t){const n=document.getElementById('details');if(openDetailId===t.id){closeDetails();return}const [errorText,errorTone]=detailError(t),rebootAction=rebootTargetSupported(t)?`<button type="button" class="danger" data-reboot-target="${esc(t.id)}" ${rebootTargetBlocked(t)?'disabled':''}>Reboot now</button>`:'',rebootDetail=['host','lxc','vm'].includes(t.type)?`<div><span>Reboot required</span><strong class="${t.reboot_required===true?'reboot-required':''}">${t.reboot_required===null?'Unknown':t.reboot_required?'Yes':'No'}</strong>${rebootAction?`<div class="reboot-detail-action">${rebootAction}</div>`:''}</div>`:'',backup=t.type==='external'&&t.backup_status?text(t.backup_status.status,'Unknown'):'Not applicable';openDetailId=t.id;n.hidden=false;n.innerHTML=`<div class="details-heading"><h3>${esc(friendlyTarget(t))}</h3><button type="button" class="details-close">Close details</button></div><div class="detail-sections"><section><h4>System</h4><div class="detail-grid"><div><span>Type</span><strong>${esc(friendlyType(t))}</strong></div><div><span>Node</span><strong>${esc(t.node||'Not assigned')}</strong></div><div><span>Transport</span><strong>${esc(t.transport)}</strong></div><div><span>Operating system</span><strong>${esc(osDetailName(t))}</strong></div></div></section><section><h4>Updates</h4><div class="detail-grid"><div><span>Updater</span><strong>${esc(t.updater)}</strong></div>${updateFields(t)}${rebootDetail}</div></section>${windowsUpdateSection(t)}<section><h4>Status</h4><div class="detail-grid"><div><span>Check status</span><strong>${statusTone(t)}</strong></div><div><span>Last check</span><strong>${esc(date(t.last_check))}</strong></div><div><span>Last update</span><strong>${esc(t.last_update&&t.last_update.status)}</strong></div><div><span>Backup safety</span><strong>${esc(backup)}</strong></div><div><span>Error</span><strong class="error-text ${errorTone}">${esc(errorText)}</strong></div></div></section></div>`;n.querySelector('.details-close').onclick=closeDetails;if(rebootAction)n.querySelector('[data-reboot-target]').onclick=()=>rebootTarget(t);n.scrollIntoView({behavior:'smooth',block:'nearest'});refreshWindowsHistory(t)}
+    function renderDetails(t){const n=document.getElementById('details');if(openDetailId===t.id){closeDetails();return}const [errorText,errorTone]=detailError(t),hasError=t.check_status==='error'||Boolean(t.error),clearErrorAction=hasError?`<div class="error-detail-action"><button type="button" class="danger clear-errors-btn" data-clear-target-error="${esc(t.id)}">Clear error</button></div>`:'',rebootAction=rebootTargetSupported(t)?`<button type="button" class="danger" data-reboot-target="${esc(t.id)}" ${rebootTargetBlocked(t)?'disabled':''}>Reboot now</button>`:'',rebootDetail=['host','lxc','vm'].includes(t.type)?`<div><span>Reboot required</span><strong class="${t.reboot_required===true?'reboot-required':''}">${t.reboot_required===null?'Unknown':t.reboot_required?'Yes':'No'}</strong>${rebootAction?`<div class="reboot-detail-action">${rebootAction}</div>`:''}</div>`:'',backup=t.type==='external'&&t.backup_status?text(t.backup_status.status,'Unknown'):'Not applicable';openDetailId=t.id;n.hidden=false;n.innerHTML=`<div class="details-heading"><h3>${esc(friendlyTarget(t))}</h3><button type="button" class="details-close">Close details</button></div><div class="detail-sections"><section><h4>System</h4><div class="detail-grid"><div><span>Type</span><strong>${esc(friendlyType(t))}</strong></div><div><span>Node</span><strong>${esc(t.node||'Not assigned')}</strong></div><div><span>Transport</span><strong>${esc(t.transport)}</strong></div><div><span>Operating system</span><strong>${esc(osDetailName(t))}</strong></div></div></section><section><h4>Updates</h4><div class="detail-grid"><div><span>Updater</span><strong>${esc(t.updater)}</strong></div>${updateFields(t)}${rebootDetail}</div></section>${windowsUpdateSection(t)}<section><h4>Status</h4><div class="detail-grid"><div><span>Check status</span><strong>${statusTone(t)}</strong></div><div><span>Last check</span><strong>${esc(date(t.last_check))}</strong></div><div><span>Last update</span><strong>${esc(t.last_update&&t.last_update.status)}</strong></div><div><span>Backup safety</span><strong>${esc(backup)}</strong></div><div><span>Error</span><strong class="error-text ${errorTone}">${esc(errorText)}</strong>${clearErrorAction}</div></div></section></div>`;n.querySelector('.details-close').onclick=closeDetails;if(rebootAction)n.querySelector('[data-reboot-target]').onclick=()=>rebootTarget(t);if(clearErrorAction)n.querySelector('[data-clear-target-error]').onclick=event=>clearTargetErrors(t.id,event.currentTarget);n.scrollIntoView({behavior:'smooth',block:'nearest'});refreshWindowsHistory(t)}
     function guestIdentity(t){return esc(friendlyTarget(t))}
     function toggleGroup(key){if(openNodes.has(key))openNodes.clear();else{openNodes.clear();openNodes.add(key)}render(currentStatus)}
     async function nodeAction(node,update=false,target=null){const key=`${update?'update':'check'}:${node}`,button=document.querySelector(`[data-node-action="${CSS.escape(key)}"]`);if(button?.disabled)return;const gate=update&&target?updateGate(target):{enabled:true,warning:null};if(update&&!gate.enabled)return;if(update&&!confirm(`${gate.warning?`${gate.warning}\n\n`:''}Update ${node.replace(/^host:/,'')}?\n\nOnly this Proxmox node will be updated. LXCs and VMs are not updated.`))return;document.querySelectorAll(`[data-node="${CSS.escape(node)}"]`).forEach(item=>{item.disabled=true});try{const d=await api(`/api/${update?'update-node':'check-node'}/${encodeURIComponent(node)}`,{method:'POST',body:'{}'});notice(d.message||'Action accepted.');jobsUserCollapsed=false;jobsExpanded=true;await loadStatus();await loadJobs();document.getElementById('jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(error){notice(error.message,true)}finally{document.querySelectorAll(`[data-node="${CSS.escape(node)}"]`).forEach(item=>{item.disabled=false})}}
@@ -1327,17 +1329,19 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function globalAction(update=false){const button=document.getElementById(update?'update-all':'check-all');if(button?.disabled)return;if(update){const ts=Array.isArray(currentStatus.targets)?currentStatus.targets:[],updates=ts.map(knownUpdates).filter(Number.isInteger).reduce((a,v)=>a+v,0),offline=ts.filter(t=>t.reachable===false).length;if(!confirm(`Update all systems?\n\n${updates} available updates are currently reported across the visible status. ${offline} system${offline===1?' is':'s are'} offline.\n\nConfigured update rules and safety checks will be respected.`))return}document.querySelectorAll('.global-action').forEach(item=>{item.disabled=true});button.textContent=update?'Starting updates…':'Starting check…';api(`/api/${update?'update-all':'check-all'}`,{method:'POST',body:'{}'}).then(async d=>{notice(d.message||'Action accepted.');jobsUserCollapsed=false;jobsExpanded=true;await loadStatus();await loadJobs();document.getElementById('jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'});refreshStatusSoon()}).catch(error=>notice(error.message,true)).finally(()=>{document.querySelectorAll('.global-action').forEach(item=>{item.disabled=false});button.textContent=update?'Update all systems':'Check all systems'})}
     function nodeGroup(node,guests,host){const actionNode=host?.id||node,open=openNodes.has(node),guestLabel=`${guests.length} guest${guests.length===1?'':'s'}`,rebootBadge=host?.reboot_required===true?'<span class="reboot-required-badge">Reboot required</span>':'',statusBadges=host?`${statusTone(host)}${rebootBadge}`:'',card=document.createElement('article');card.className=`node-group${open?' open':''}`;card.innerHTML=`<div class="group-header"><button class="group-toggle" type="button" aria-expanded="${open}" aria-label="${open?'Collapse':'Expand'} ${esc(node)}"><span class="chevron" aria-hidden="true"></span></button><div class="group-title"><strong>${esc(node)}</strong><small>Proxmox node</small></div>${host?`<div class="group-status">${statusBadges}</div>`:''}</div><div class="group-info"><span class="group-updates">${updateSummary((host?[host]:guests).filter(Boolean))} · ${guestLabel}</span></div><div class="group-actions"><button class="node-action node-check" data-node-action="check:${esc(actionNode)}" data-node="${esc(actionNode)}" type="button">Check node</button><button class="node-action node-update" data-node-action="update:${esc(actionNode)}" data-node="${esc(actionNode)}" type="button">Update node</button><button class="node-details">Details</button></div>`;const nodeGate=host?updateGate(host):{enabled:true,warning:null};card.querySelector('.node-update').disabled=!nodeGate.enabled;card.querySelector('.group-header').addEventListener('click',e=>{if(e.target.closest('.group-toggle'))return;toggleGroup(node)});card.querySelector('.group-toggle').addEventListener('click',e=>{e.stopPropagation();toggleGroup(node)});card.querySelector('.node-details').addEventListener('click',e=>{e.stopPropagation();if(host)renderDetails(host)});card.querySelector('.node-check').addEventListener('click',e=>{e.stopPropagation();nodeAction(actionNode)});card.querySelector('.node-update').addEventListener('click',e=>{e.stopPropagation();nodeAction(actionNode,true,host)});const groupActions=card.querySelector('.group-actions'),groupActionsLabel=document.createElement('span');groupActionsLabel.className='group-actions-label';groupActionsLabel.textContent='Node actions';groupActions.prepend(groupActionsLabel,selectionControls(host||{id:actionNode,type:'host'},true));let panel=null;if(open){panel=document.createElement('section');panel.className='guest-panel';panel.innerHTML=`<div class="guest-panel-title">Guests on ${esc(node)}</div>${selectionHeader()}<div class="guest-list"></div>`;guests.forEach(t=>panel.querySelector('.guest-list').appendChild(targetRow(t)))}return{card,panel}}
     function externalGroup(targets){const group=document.createElement('section');const open=openNodes.has('__external__');group.className=`external-group${open?' open':''}`;group.innerHTML=`<div class="group-header"><button class="group-toggle" type="button" aria-expanded="${open}" aria-label="${open?'Collapse':'Expand'} external systems"><span class="chevron" aria-hidden="true"></span></button><div class="group-title"><div><strong>External systems</strong><small>${targets.length} target${targets.length===1?'':'s'}</small></div></div><div class="group-summary"><span>${updateSummary(targets)}</span></div></div><div class="group-body">${selectionHeader()}<div class="guest-list"></div></div>`;group.querySelector('.group-header').addEventListener('click',()=>toggleGroup('__external__'));group.querySelector('.group-toggle').addEventListener('click',e=>{e.stopPropagation();toggleGroup('__external__')});targets.forEach(t=>group.querySelector('.guest-list').appendChild(targetRow(t)));return group}
-    function render(data){currentStatus=data;const ts=Array.isArray(data.targets)?data.targets:[],nodes=sortNodes(ts.filter(isProxmoxNode)),guests=ts.filter(t=>t.type==='lxc'||t.type==='vm'),external=ts.filter(t=>!isProxmoxNode(t)&&t.type!=='lxc'&&t.type!=='vm');set('total',ts.length);set('online',ts.filter(t=>t.reachable===true).length);set('attention',ts.filter(t=>healthState(t)==='attention'||t.check_status==='updates_available').length);set('generated',`Schema ${text(data.schema_version)} · generated ${date(data.generated_at)}`);const list=document.getElementById('targets');list.replaceChildren();if(!ts.length){list.innerHTML='<div class="empty">No target status is available yet. Run a check to populate the view.</div>';return}if(nodes.length){const grid=document.createElement('div');grid.className='node-grid';let openPanel=null,assigned=new Set();nodes.forEach(host=>{const node=nodeLabel(host),members=guests.filter(t=>targetNode(t,nodes)===node);members.forEach(t=>assigned.add(t.id));const parts=nodeGroup(node,members,host);grid.appendChild(parts.card);if(parts.panel)openPanel=parts.panel});const unassigned=guests.filter(t=>!assigned.has(t.id));if(unassigned.length){const parts=nodeGroup('Guests without node assignment',unassigned,null);grid.appendChild(parts.card);if(parts.panel)openPanel=parts.panel}list.appendChild(grid);if(openPanel)list.appendChild(openPanel)}else if(guests.length){const grid=document.createElement('div');grid.className='node-grid';const parts=nodeGroup('Guests without node assignment',guests,null);grid.appendChild(parts.card);list.appendChild(grid);if(parts.panel)list.appendChild(parts.panel)}if(external.length)list.appendChild(externalGroup(external))}
+    function render(data){currentStatus=data;const ts=Array.isArray(data.targets)?data.targets:[],nodes=sortNodes(ts.filter(isProxmoxNode)),guests=ts.filter(t=>t.type==='lxc'||t.type==='vm'),external=ts.filter(t=>!isProxmoxNode(t)&&t.type!=='lxc'&&t.type!=='vm'),errorCount=ts.filter(t=>t&&(t.check_status==='error'||Boolean(t.error))).length,clearErrorsBtn=document.getElementById('clear-errors-btn');if(clearErrorsBtn){clearErrorsBtn.hidden=errorCount===0;clearErrorsBtn.disabled=errorCount===0;clearErrorsBtn.textContent=errorCount>0?`Clear errors (${errorCount})`:'Clear errors'}set('total',ts.length);set('online',ts.filter(t=>t.reachable===true).length);set('attention',ts.filter(t=>healthState(t)==='attention'||t.check_status==='updates_available').length);set('generated',`Schema ${text(data.schema_version)} · generated ${date(data.generated_at)}`);const list=document.getElementById('targets');list.replaceChildren();if(!ts.length){list.innerHTML='<div class="empty">No target status is available yet. Run a check to populate the view.</div>';return}if(nodes.length){const grid=document.createElement('div');grid.className='node-grid';let openPanel=null,assigned=new Set();nodes.forEach(host=>{const node=nodeLabel(host),members=guests.filter(t=>targetNode(t,nodes)===node);members.forEach(t=>assigned.add(t.id));const parts=nodeGroup(node,members,host);grid.appendChild(parts.card);if(parts.panel)openPanel=parts.panel});const unassigned=guests.filter(t=>!assigned.has(t.id));if(unassigned.length){const parts=nodeGroup('Guests without node assignment',unassigned,null);grid.appendChild(parts.card);if(parts.panel)openPanel=parts.panel}list.appendChild(grid);if(openPanel)list.appendChild(openPanel)}else if(guests.length){const grid=document.createElement('div');grid.className='node-grid';const parts=nodeGroup('Guests without node assignment',guests,null);grid.appendChild(parts.card);list.appendChild(grid);if(parts.panel)list.appendChild(parts.panel)}if(external.length)list.appendChild(externalGroup(external))}
     function renderJobs(){const n=document.getElementById('jobs');if(!jobs.length){n.hidden=true;openJobLogId=null;return}if(openJobLogId&&!jobs.some(j=>j.unit===openJobLogId))openJobLogId=null;const runningCount=jobs.filter(isActiveJob).length,finished=jobs.length-runningCount;n.hidden=false;suppressLogScroll=true;n.innerHTML=`<div class="section-title"><button class="job-toggle"><span class="chevron" aria-hidden="true"></span><span>Jobs <span class="job-count">(${runningCount} running, ${finished} finished)</span></span></button><span class="job-summary">Server-side state · safe across browser/device changes</span></div><div class="job-list"></div>`;suppressLogScroll=false;n.classList.toggle('collapsed',!jobsExpanded);n.querySelector('.job-toggle').addEventListener('click',()=>{jobsExpanded=!jobsExpanded;jobsUserCollapsed=!jobsExpanded;n.classList.toggle('collapsed',!jobsExpanded)});const list=n.querySelector('.job-list');jobs.forEach(j=>{const item=document.createElement('div');item.className='job';const open=j.unit===openJobLogId;item.innerHTML=`<code>${esc(j.unit)}</code><span>${esc(j.target)}</span><span class="pill ${j.state==='completed'?'good':j.state==='failed'||j.state==='interrupted'?'bad':'warn'}">${esc(j.state==='completed_with_warnings'?'Please check':j.state)}</span><button data-job="${esc(j.unit)}">${open?'Hide log':'Show log'}</button><div class="log" id="log-${esc(j.unit)}"${open?'':' hidden'}></div>`;list.appendChild(item)});n.querySelectorAll('button[data-job]').forEach(b=>b.addEventListener('click',async()=>{const unit=b.dataset.job,node=document.getElementById(`log-${unit}`);jobsUserCollapsed=false;jobsExpanded=true;n.classList.remove('collapsed');if(openJobLogId===unit){openJobLogId=null;node.hidden=true;b.textContent='Show log';return}openJobLogId=unit;logAutoFollow=true;logScrollTop=0;node.hidden=false;b.textContent='Hide log';await loadJobLog(unit,node);attachLogScroll(node)}));if(openJobLogId){const node=document.getElementById(`log-${openJobLogId}`);if(node){node.scrollTop=logAutoFollow?node.scrollHeight:logScrollTop;loadJobLog(openJobLogId,node).then(()=>{if(openJobLogId===node.id.slice(4))attachLogScroll(node)})}}}
     document.getElementById('jobs').addEventListener('click',e=>{const button=e.target.closest('button[data-job]');if(button&&button.textContent==='Show log')finalLogLoaded.delete(button.dataset.job)},true);
     async function stopJobByUnit(unit,button=null){const job=jobs.find(item=>item.unit===unit);if(!job||!isActiveJob(job))return;const targetLabel=friendlyJobTarget(job.target)||unit,kind=String(job.type||'update');const prompt=kind==='check'?`Stop running check job for ${targetLabel}?\n\nThe check will be stopped gracefully.`:`Stop running ${kind} job for ${targetLabel}?\n\nInterrupting package management or an update process may leave the target in an incomplete state.`;if(!confirm(prompt))return;if(button){button.disabled=true;button.textContent='Stopping…'}try{const data=await api(`/api/jobs/${encodeURIComponent(unit)}/cancel`,{method:'POST',body:'{}'});notice(data.already_requested?'Job stop was already requested.':'Stopping job gracefully…');await loadJobs();await loadStatus()}catch(error){notice(error.message||'The job could not be stopped.',true);if(button&&button.isConnected){button.disabled=false;button.textContent='Stop job'}}}
     async function clearJobQueue(includeRunning=false,button=null){const prompt=includeRunning?'Stop all running jobs and clear the entire job queue?\n\nActive checks or updates will be stopped gracefully before removing all job history.':'Clear all finished jobs from the queue?';if(!confirm(prompt))return;if(button){button.disabled=true;button.textContent=includeRunning?'Stopping & clearing…':'Clearing…'}try{const data=await api('/api/jobs/clear',{method:'POST',body:JSON.stringify({include_running:includeRunning})});if(includeRunning&&interactiveTerminal)await disposeInteractiveTerminal(true);notice(data.message||'Job queue cleared.');await loadJobs();await loadStatus()}catch(error){notice(error.message||'Job queue could not be cleared.',true)}finally{if(button&&button.isConnected){button.disabled=false;button.textContent=includeRunning?'Stop & clear all':'Clear finished'}}}
-    function renderRunningIndicator(){const indicator=document.getElementById('job-running-indicator'),label=document.getElementById('job-running-label'),runningJobs=jobs.filter(isActiveJob);if(!indicator||!label)return;indicator.hidden=runningJobs.length===0;if(runningJobs.length)label.textContent=runningJobs.length===1?'Job running':`${runningJobs.length} jobs running`}
+    async function clearTargetErrors(targetId=null,button=null){const prompt=targetId?`Clear the recorded error for ${friendlyJobTarget(targetId)}?\n\nThe target will be reset to "Not checked" until the next check runs.`:'Clear all recorded system errors?\n\nTargets with errors will be reset to "Not checked" until the next check runs.';if(!confirm(prompt))return;if(button){button.disabled=true;button.textContent='Clearing…'}try{const body=targetId?{target_id:targetId}:{all:true};const data=await api('/api/status/clear-errors',{method:'POST',body:JSON.stringify(body)});notice(data.message||'Errors cleared.');const wasDetail=openDetailId;await loadStatus();if(wasDetail){const refreshed=(currentStatus.targets||[]).find(item=>item&&item.id===wasDetail);if(refreshed){openDetailId=null;renderDetails(refreshed)}else closeDetails()}}catch(error){notice(error.message||'Errors could not be cleared.',true);if(button&&button.isConnected){button.disabled=false;button.textContent=targetId?'Clear error':'Clear errors'}}}
+    const jobProgressSummary=job=>{const p=job&&typeof job.progress==='object'?job.progress:null;if(!p)return null;const pct=Number.isFinite(Number(p.percent))?Math.max(0,Math.min(100,Math.round(Number(p.percent)))):null,total=Number.isInteger(p.total)?p.total:0,completed=Number.isInteger(p.completed)?p.completed:0,label=typeof p.label==='string'?p.label.trim():'';return {percent:pct,total,completed,label,indeterminate:total<=0&&(!pct||pct<=0)}};
+    function renderRunningIndicator(){const indicator=document.getElementById('job-running-indicator'),label=document.getElementById('job-running-label'),runningJobs=jobs.filter(isActiveJob);if(!indicator||!label)return;indicator.hidden=runningJobs.length===0;if(!runningJobs.length)return;const pcts=runningJobs.map(j=>jobProgressSummary(j)).filter(p=>p&&!p.indeterminate&&p.percent!==null).map(p=>p.percent);const pctSuffix=pcts.length?` · ${Math.round(pcts.reduce((a,b)=>a+b,0)/pcts.length)}%`:'';label.textContent=(runningJobs.length===1?'Job running':`${runningJobs.length} jobs running`)+pctSuffix}
     document.getElementById('job-running-indicator').addEventListener('click',()=>{applyPageRoute(false,'overview');const section=document.getElementById('jobs');if(!section)return;jobsUserCollapsed=false;jobsExpanded=true;renderJobs();section.classList.remove('collapsed');section.scrollIntoView({behavior:'smooth',block:'start'});const first=section.querySelector('.job[data-running="true"]');first?.scrollIntoView({behavior:'smooth',block:'nearest'})});
     function renderJobsStable(){const n=document.getElementById('jobs');if(!jobs.length){n.hidden=true;openJobLogId=null;return}if(openJobLogId&&!jobs.some(j=>j.unit===openJobLogId))openJobLogId=null;n.hidden=false;const runningCount=jobs.filter(isActiveJob).length,finishedCount=jobs.length-runningCount;if(runningCount>0&&!jobsUserCollapsed)jobsExpanded=true;let list=n.querySelector('.job-list');if(!list||!n.querySelector('.job-toggle')){n.innerHTML='<div class="section-title"><button class="job-toggle"><span class="chevron" aria-hidden="true"></span><span>Jobs <span class="job-count"></span></span></button><div class="job-header-actions"><span class="job-summary">Server-side state · safe across browser/device changes</span><button type="button" id="jobs-clear-finished" class="job-clear-btn">Clear finished</button><button type="button" id="jobs-clear-all" class="danger job-clear-btn" hidden>Stop &amp; clear all</button></div></div><div class="job-list"></div>';n.querySelector('.job-toggle').addEventListener('click',()=>{jobsExpanded=!jobsExpanded;jobsUserCollapsed=!jobsExpanded;n.classList.toggle('collapsed',!jobsExpanded)});n.querySelector('#jobs-clear-finished').addEventListener('click',event=>clearJobQueue(false,event.currentTarget));n.querySelector('#jobs-clear-all').addEventListener('click',event=>clearJobQueue(true,event.currentTarget));list=n.querySelector('.job-list')}n.classList.toggle('collapsed',!jobsExpanded);n.querySelector('.job-count').textContent=`(${runningCount} running, ${finishedCount} finished)`;const clearFinishedBtn=n.querySelector('#jobs-clear-finished'),clearAllBtn=n.querySelector('#jobs-clear-all');if(clearFinishedBtn)clearFinishedBtn.disabled=finishedCount===0;if(clearAllBtn){clearAllBtn.hidden=runningCount===0;clearAllBtn.disabled=jobs.length===0}const existing=new Map([...list.querySelectorAll('.job')].map(item=>[item.dataset.unit,item]));const seen=new Set();for(const j of jobs){let item=existing.get(j.unit);if(!item){item=document.createElement('div');item.className='job';item.dataset.unit=j.unit;item.innerHTML=`<code></code><span></span><span class="pill"></span><button data-job="${esc(j.unit)}">Show log</button><div class="log" id="log-${esc(j.unit)}" hidden></div>`;const button=item.querySelector('button[data-job]');button.addEventListener('click',async()=>{const unit=button.dataset.job,node=document.getElementById(`log-${unit}`);if(openJobLogId===unit){openJobLogId=null;finalLogLoaded.delete(unit);node.hidden=true;item.querySelector('.log-actions')?.remove();button.textContent='Show log';return}if(openJobLogId&&openJobLogId!==unit){const previous=[...document.querySelectorAll('.job')].find(candidate=>candidate.dataset.unit===openJobLogId);previous?.querySelector('.log-actions')?.remove();const previousLog=previous?.querySelector('.log');if(previousLog)previousLog.hidden=true;const previousButton=previous?.querySelector('button[data-job]');if(previousButton)previousButton.textContent='Show log'}openJobLogId=unit;finalLogLoaded.delete(unit);logAutoFollow=true;logScrollTop=0;node.hidden=false;button.textContent='Hide log';createLogActions(node,unit);const latest=createLogLatest(node,unit);latest.hidden=true;await loadJobLog(unit,node);attachLogScroll(node)});list.appendChild(item)}seen.add(j.unit);item.querySelector('code').textContent=j.unit;item.querySelector('code').title=j.unit;item.querySelector('span').textContent=j.owner_node?`${friendlyJobTarget(j.target)} · ${j.owner_node}`:friendlyJobTarget(j.target);const state=item.querySelector('.pill');state.textContent=j.state==='completed_with_warnings'?'Please check':j.state;state.className=`pill ${j.state==='completed'?'good':j.state==='failed'||j.state==='interrupted'?'bad':'warn'}`;const button=item.querySelector('button[data-job]'),node=item.querySelector('.log'),open=j.unit===openJobLogId;button.textContent=open?'Hide log':'Show log';node.hidden=!open}for(const [unit,item] of existing){if(!seen.has(unit))item.remove()}if(openJobLogId){const job=jobs.find(j=>j.unit===openJobLogId),node=document.getElementById(`log-${openJobLogId}`);if(job&&node){node.hidden=false;loadJobLog(openJobLogId,node).then(()=>{if(openJobLogId===node.id.slice(4))attachLogScroll(node)})}}}
     renderJobs=renderJobsStable;window.renderJobs=renderJobsStable;
     function normalizeJobsHeading(){const toggle=document.querySelector('#jobs .job-toggle'),label=toggle?.querySelector('span:not(.chevron)');if(!label)return;const count=label.querySelector('.job-count');label.textContent='Jobs ';if(count)label.appendChild(count)}
-    function decorateJobRows(){normalizeJobsHeading();const list=document.querySelector('#jobs .job-list');if(!list)return;for(const item of list.querySelectorAll('.job')){const job=jobs.find(candidate=>candidate.unit===item.dataset.unit);if(!job)continue;item.dataset.running=String(isActiveJob(job));const target=item.querySelector('span');if(target){const label=job.source==='initial-inventory'?'INITIAL INVENTORY':String(job.type||'update').toUpperCase();target.textContent=`${label} · ${job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target)}`}let meta=item.querySelector('.job-meta');if(!meta){meta=document.createElement('small');meta.className='job-meta';item.appendChild(meta)}const started=job.started_at?date(job.started_at):'Unknown';let duration='';if(job.started_at){const end=job.finished_at?Date.parse(job.finished_at):Date.now(),start=Date.parse(job.started_at);if(Number.isFinite(start)&&Number.isFinite(end))duration=` · ${Math.max(0,Math.round((end-start)/1000))}s`};meta.textContent=`Started ${started}${duration} · Exit ${job.exit_code===null||job.exit_code===undefined?'—':job.exit_code}`}}
+    function decorateJobRows(){normalizeJobsHeading();const list=document.querySelector('#jobs .job-list');if(!list)return;for(const item of list.querySelectorAll('.job')){const job=jobs.find(candidate=>candidate.unit===item.dataset.unit);if(!job)continue;const active=isActiveJob(job);item.dataset.running=String(active);const target=item.querySelector('span');if(target){const label=job.source==='initial-inventory'?'INITIAL INVENTORY':String(job.type||'update').toUpperCase();target.textContent=`${label} · ${job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target)}`}let progressWrap=item.querySelector('.job-progress');if(active){const progress=jobProgressSummary(job)||{percent:0,total:0,completed:0,label:job.type==='check'?'Running check…':'Running update…',indeterminate:true};if(!progressWrap){progressWrap=document.createElement('div');progressWrap.className='job-progress';progressWrap.innerHTML='<div class="job-progress-head"><span class="job-progress-label"></span><strong class="job-progress-pct"></strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="job-progress-fill"></div></div>';const logNode=item.querySelector('.log');if(logNode)item.insertBefore(progressWrap,logNode);else item.appendChild(progressWrap)}const pLabel=progressWrap.querySelector('.job-progress-label'),pPct=progressWrap.querySelector('.job-progress-pct'),pTrack=progressWrap.querySelector('.job-progress-track'),pFill=progressWrap.querySelector('.job-progress-fill');pLabel.textContent=progress.label||(job.type==='check'?'Running check…':'Running update…');if(progress.indeterminate){pPct.textContent='In progress…';pTrack.removeAttribute('aria-valuenow');pFill.classList.add('indeterminate');pFill.style.width='35%'}else{const countText=(progress.total>1&&progress.total!==100)?` · ${progress.completed}/${progress.total}`:'';pPct.textContent=`${progress.percent}%${countText}`;pTrack.setAttribute('aria-valuenow',String(progress.percent));pFill.classList.remove('indeterminate');pFill.style.width=`${Math.max(4,progress.percent)}%`}}else if(progressWrap){progressWrap.remove()}let meta=item.querySelector('.job-meta');if(!meta){meta=document.createElement('small');meta.className='job-meta';item.appendChild(meta)}const started=job.started_at?date(job.started_at):'Unknown';let duration='';if(job.started_at){const end=job.finished_at?Date.parse(job.finished_at):Date.now(),start=Date.parse(job.started_at);if(Number.isFinite(start)&&Number.isFinite(end))duration=` · ${Math.max(0,Math.round((end-start)/1000))}s`};meta.textContent=`Started ${started}${duration} · Exit ${job.exit_code===null||job.exit_code===undefined?'—':job.exit_code}`}}
     const interactiveAttached=new Set(),interactiveAttachments=new Map(),interactiveQueues=new Map(),finalOutputLoaded=new Set(),finalOutputLoading=new Set();let interactiveTerminal=null,userClosedTerminal=false,reconnectTimer=null,terminalGeneration=0;
     const INPUT_BATCH_DELAY=15,INPUT_CHUNK_BYTES=2048,RESIZE_DEBOUNCE=150,TERMINAL_FONT_MIN=8,TERMINAL_FONT_MAX=16,TERMINAL_FONT_KEY='ultimate-updater-terminal-font-size';
     const interactiveKeyData={Escape:'\x1b',Tab:'\t',ArrowLeft:'\x1b[D',ArrowUp:'\x1b[A',ArrowDown:'\x1b[B',ArrowRight:'\x1b[C',Enter:'\r'};
@@ -1515,9 +1519,15 @@ PAGE = PAGE.replace(
     '<script>\n    const labels=',
     '''<script>
     const THEME_STORAGE_KEY='ultimate-updater-theme';
-    const SUPPORTED_THEMES=Object.freeze(['porkmox','modern','classic']);
+    const LAST_DARK_THEME_KEY='ultimate-updater-last-dark-theme';
+    const SUPPORTED_THEMES=Object.freeze(['porkmox','porkmox-light','modern','classic']);
     const normalizeTheme=value=>SUPPORTED_THEMES.includes(value)?value:'porkmox';
-    function applyTheme(value,persist=false){const theme=normalizeTheme(value);document.documentElement.dataset.theme=theme;if(persist){try{localStorage.setItem(THEME_STORAGE_KEY,theme)}catch(_error){}}const select=document.getElementById('theme-select');if(select)select.value=theme;return theme}
+    const isLightTheme=theme=>theme==='porkmox-light';
+    const THEME_SUN_SVG='<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.8 4.8l1.6 1.6M17.6 17.6l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.8 19.2l1.6-1.6M17.6 6.4l1.6-1.6"/></svg>';
+    const THEME_MOON_SVG='<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20.2 14.8A8.5 8.5 0 0 1 9.2 3.8a8.5 8.5 0 1 0 11 11Z"/></svg>';
+    function syncThemeQuickToggle(theme){const btn=document.getElementById('theme-quick-toggle');if(!btn)return;const light=isLightTheme(theme);btn.setAttribute('aria-pressed',String(light));btn.setAttribute('aria-label',light?'Switch to dark theme':'Switch to light theme');btn.title=light?'Switch to dark theme':'Switch to light theme';const icon=btn.querySelector('.theme-toggle-icon'),label=btn.querySelector('.theme-toggle-label');if(icon)icon.innerHTML=light?THEME_MOON_SVG:THEME_SUN_SVG;if(label)label.textContent=light?'Dark':'Light'}
+    function applyTheme(value,persist=false){const theme=normalizeTheme(value);document.documentElement.dataset.theme=theme;if(document.documentElement.style)document.documentElement.style.colorScheme=isLightTheme(theme)?'light':'dark';if(persist){try{localStorage.setItem(THEME_STORAGE_KEY,theme);if(!isLightTheme(theme))localStorage.setItem(LAST_DARK_THEME_KEY,theme)}catch(_error){}}const select=document.getElementById('theme-select');if(select)select.value=theme;if(typeof syncThemeQuickToggle==='function')syncThemeQuickToggle(theme);return theme}
+    function toggleLightDarkTheme(){const current=normalizeTheme(document.documentElement.dataset.theme);if(isLightTheme(current)){let darkTheme='porkmox';try{const saved=localStorage.getItem(LAST_DARK_THEME_KEY);if(saved&&SUPPORTED_THEMES.includes(saved)&&!isLightTheme(saved))darkTheme=saved}catch(_error){}return applyTheme(darkTheme,true)}return applyTheme('porkmox-light',true)}
     function initializeTheme(){let stored=document.documentElement.dataset.theme||'porkmox';try{stored=localStorage.getItem(THEME_STORAGE_KEY)||stored}catch(_error){}return applyTheme(stored)}
     initializeTheme();
     const labels=''',
@@ -1525,7 +1535,7 @@ PAGE = PAGE.replace(
 )
 PAGE = PAGE.replace(
     '<section class="management-grid settings-grid"><section class="settings-config-area" id="config-panel">',
-    '<section class="management-grid settings-grid"><section class="management-panel theme-panel" id="theme-panel"><div class="section-title"><div><h2>Appearance</h2><span class="hint">Choose the Web UI visual style for this browser.</span></div></div><label class="theme-picker" for="theme-select">Theme<select id="theme-select"><option value="porkmox">PorkMox (Pig)</option><option value="modern">Modern</option><option value="classic">Classic</option></select></label></section><section class="settings-config-area" id="config-panel">',
+    '<section class="management-grid settings-grid"><section class="management-panel theme-panel" id="theme-panel"><div class="section-title"><div><h2>Appearance</h2><span class="hint">Choose the Web UI visual style for this browser.</span></div></div><label class="theme-picker" for="theme-select">Theme<select id="theme-select"><option value="porkmox">PorkMox (Dark)</option><option value="porkmox-light">PorkMox (Light)</option><option value="modern">Modern</option><option value="classic">Classic</option></select></label></section><section class="settings-config-area" id="config-panel">',
     1,
 )
 PAGE = PAGE.replace("Schema ${text(data.schema_version)} · generated ${date(data.generated_at)}",
@@ -2724,6 +2734,347 @@ html[data-theme="porkmox"] .target-selection-menu {
   border-color:#ff8fab66;
   background:#231420;
 }
+/* Live job progress bar, clear-errors controls, and dashboard light/dark toggle */
+.systems-header-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; justify-content:flex-end; }
+.clear-errors-btn { padding:6px 11px; font-size:.73rem; font-weight:650; white-space:nowrap; }
+.error-detail-action { margin-top:8px; }
+.job-progress { grid-column:1 / -1; display:flex; flex-direction:column; gap:6px; margin-top:4px; padding:8px 10px; border-radius:10px; border:1px solid var(--line); background:rgba(255,255,255,0.03); }
+.job-progress-head { display:flex; align-items:center; justify-content:space-between; gap:12px; font-size:.74rem; }
+.job-progress-label { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.job-progress-pct { color:var(--text); font-variant-numeric:tabular-nums; font-weight:700; white-space:nowrap; }
+.job-progress-track { position:relative; width:100%; height:8px; border-radius:999px; overflow:hidden; background:rgba(148,163,184,0.22); }
+.job-progress-fill { height:100%; border-radius:999px; background:linear-gradient(90deg,var(--accent),var(--good)); transition:width .35s ease; }
+.job-progress-fill.indeterminate { position:relative; animation:uu-progress-indeterminate 1.6s ease-in-out infinite; }
+@keyframes uu-progress-indeterminate { 0% { transform:translateX(-85%); } 50% { transform:translateX(120%); } 100% { transform:translateX(295%); } }
+@media (prefers-reduced-motion:reduce) { .job-progress-fill.indeterminate { animation:none; transform:none; width:100% !important; opacity:.55; } }
+.dashboard-meta .theme-quick-toggle { display:inline-flex; align-items:center; gap:6px; height:32px; min-height:32px; margin:0; padding:0 10px; border-radius:9px; font-size:.72rem; font-weight:650; cursor:pointer; }
+.dashboard-meta .theme-quick-toggle .theme-toggle-icon { display:inline-flex; width:15px; height:15px; align-items:center; justify-content:center; }
+.dashboard-meta .theme-quick-toggle svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+@media (max-width:760px) {
+  .dashboard-meta .theme-quick-toggle { width:34px; min-width:34px; height:32px; padding:0; justify-content:center; }
+  .dashboard-meta .theme-quick-toggle .theme-toggle-label { display:none; }
+}
+html[data-theme="porkmox"] .dashboard-meta .theme-quick-toggle {
+  border-color:#ff8fab88;
+  color:#ffd6e2;
+  background:#34182acc;
+}
+html[data-theme="porkmox"] .dashboard-meta .theme-quick-toggle:hover,
+html[data-theme="porkmox"] .dashboard-meta .theme-quick-toggle:focus-visible {
+  color:#fff;
+  background:#c83e6d66;
+  border-color:#ffb3c6;
+}
+html[data-theme="porkmox"] .job-progress {
+  border-color:#ff8fab44;
+  background:#2a1525aa;
+}
+html[data-theme="porkmox"] .job-progress-fill {
+  background:linear-gradient(90deg,#ff6f9c,#ff9bb5 55%,#5ad89c);
+}
+
+/* PorkMox Light Theme: warm blush-porcelain canvas, crisp white elevated cards,
+   deep plum ink (WCAG AA+), and dark-plum badge frame for header artwork */
+html[data-theme="porkmox-light"] {
+  color-scheme:light;
+  --bg:#fdf4f7;
+  --panel:#ffffff;
+  --strong:#f9e6ee;
+  --text:#2a1320;
+  --muted:#684457;
+  --line:#e3b6c7;
+  --accent:#c22b5f;
+  --good:#137a47;
+  --warn:#9e5c00;
+  --security:#b45309;
+  --bad:#be123c;
+  --surface-subtle:#faf0f4;
+  --surface-input:#ffffff;
+  --surface-terminal:#1a0f16;
+  --theme-panel:#ffffff;
+  --theme-panel-alt:#fdf7fa;
+  --theme-nav:#ffffff;
+  --theme-nav-active:#c22b5f;
+  --theme-shadow:0 12px 32px rgba(42,19,32,0.08);
+}
+html[data-theme="porkmox-light"] body {
+  color:var(--text);
+  background:
+    radial-gradient(circle at 8% 0,#ffd6e5 0,transparent 30rem),
+    radial-gradient(circle at 96% 12%,#ffe9d6 0,transparent 32rem),
+    linear-gradient(155deg,#fdf4f7 0%,#fbf0f4 55%,#f7e7ee 100%);
+}
+html[data-theme="porkmox-light"] #auth-loading,
+html[data-theme="porkmox-light"] #login-screen {
+  background:
+    radial-gradient(circle at 18% 12%,#ffd6e5 0,transparent 30rem),
+    linear-gradient(155deg,#fdf4f7,#f7e5ed);
+}
+html[data-theme="porkmox-light"] #login-screen .modal,
+html[data-theme="porkmox-light"] #auth-loading .modal,
+html[data-theme="porkmox-light"] .modal,
+html[data-theme="porkmox-light"] .version-dialog,
+html[data-theme="porkmox-light"] .details {
+  background:#ffffff;
+  border-color:#dfa6bc;
+  box-shadow:0 20px 56px rgba(42,19,32,0.14);
+  color:var(--text);
+}
+html[data-theme="porkmox-light"] .dashboard-header-top,
+html[data-theme="porkmox-light"] .overview-actions-card,
+html[data-theme="porkmox-light"] .systems-panel,
+html[data-theme="porkmox-light"] .jobs,
+html[data-theme="porkmox-light"] .management-panel,
+html[data-theme="porkmox-light"] .settings-config-area,
+html[data-theme="porkmox-light"] .theme-panel,
+html[data-theme="porkmox-light"] .notice {
+  border-color:#e3b6c7;
+  background:#fffffff5;
+  box-shadow:0 12px 34px rgba(42,19,32,0.07);
+}
+html[data-theme="porkmox-light"] .dashboard-brand .brand-header-art,
+html[data-theme="porkmox-light"] .login-branding {
+  background:linear-gradient(135deg,#2d1626,#1d0e19);
+  padding:8px 16px;
+  border-radius:14px;
+  border:1px solid #d84b7a55;
+  box-shadow:0 6px 18px rgba(42,19,32,0.16);
+  filter:none;
+}
+html[data-theme="porkmox-light"] .dashboard-brand .subtitle {
+  color:#8f244b;
+  font-weight:500;
+}
+html[data-theme="porkmox-light"] .dashboard-meta { color:#684457; }
+html[data-theme="porkmox-light"] .overview-actions-card h2 { color:#2a1320; }
+html[data-theme="porkmox-light"] .dashboard-kpis {
+  border-color:#e3b6c7;
+  background:#faf0f4;
+  box-shadow:none;
+}
+html[data-theme="porkmox-light"] .dashboard-kpis .metric {
+  border-color:#e8c4d2;
+  background:#ffffff;
+}
+html[data-theme="porkmox-light"] .dashboard-kpis .metric:nth-child(1) .metric-top,
+html[data-theme="porkmox-light"] .dashboard-kpis .metric:nth-child(6) .metric-top {
+  color:#c22b5f;
+}
+html[data-theme="porkmox-light"] .node-group,
+html[data-theme="porkmox-light"] .external-group,
+html[data-theme="porkmox-light"] .guest-panel,
+html[data-theme="porkmox-light"] .scheduler-card,
+html[data-theme="porkmox-light"] .scheduler-summary > div,
+html[data-theme="porkmox-light"] .schedule-targets,
+html[data-theme="porkmox-light"] #settings-page #config-form .settings-group,
+html[data-theme="porkmox-light"] #settings-page .internal-ssh-view .settings-group {
+  border-color:#e3b6c7;
+  background:#fffafc;
+}
+html[data-theme="porkmox-light"] .guest-panel-title,
+html[data-theme="porkmox-light"] .guest-table-header,
+html[data-theme="porkmox-light"] .schedule-target-table th {
+  background:#f8e6ee;
+  border-color:#e3b6c7;
+  color:#2a1320;
+}
+html[data-theme="porkmox-light"] .group-header:hover,
+html[data-theme="porkmox-light"] .target-row:hover {
+  background:#fcecf3;
+}
+html[data-theme="porkmox-light"] .target-row { border-top-color:#f0d2de; }
+html[data-theme="porkmox-light"] .target-card { background:#ffffff; border-color:#e3b6c7; }
+html[data-theme="porkmox-light"] .target-card:hover,
+html[data-theme="porkmox-light"] .target-card:focus-within {
+  border-color:#c22b5f;
+  background:#fff6f9;
+}
+html[data-theme="porkmox-light"] button,
+html[data-theme="porkmox-light"] .button,
+html[data-theme="porkmox-light"] .job-download {
+  border-color:#d9a4b8;
+  background:#fff4f8;
+  color:#2a1320;
+}
+html[data-theme="porkmox-light"] button:hover:not(:disabled),
+html[data-theme="porkmox-light"] button:focus-visible,
+html[data-theme="porkmox-light"] .button:hover,
+html[data-theme="porkmox-light"] .job-download:hover,
+html[data-theme="porkmox-light"] .job-download:focus-visible {
+  border-color:#c22b5f;
+  background:#fce1ec;
+  color:#2a1320;
+  outline-color:#c22b5f55;
+}
+html[data-theme="porkmox-light"] button.primary,
+html[data-theme="porkmox-light"] .button.primary,
+html[data-theme="porkmox-light"] .global-action.update-all,
+html[data-theme="porkmox-light"] .node-group .group-actions .node-update {
+  background:linear-gradient(135deg,#cf356b,#ad2152);
+  border-color:#9e1c4a;
+  color:#ffffff;
+  font-weight:650;
+}
+html[data-theme="porkmox-light"] button.primary:hover:not(:disabled),
+html[data-theme="porkmox-light"] .global-action.update-all:hover:not(:disabled),
+html[data-theme="porkmox-light"] .node-group .group-actions .node-update:hover:not(:disabled) {
+  background:linear-gradient(135deg,#dd4077,#bd275b);
+  border-color:#8a173f;
+  color:#ffffff;
+}
+html[data-theme="porkmox-light"] .global-action.check-all {
+  background:linear-gradient(135deg,#197a52,#136140);
+  border-color:#0f5034;
+  color:#ffffff;
+  font-weight:650;
+}
+html[data-theme="porkmox-light"] .global-action.check-all:hover:not(:disabled) {
+  background:linear-gradient(135deg,#1e8d5f,#17714b);
+  border-color:#0c422b;
+  color:#ffffff;
+}
+html[data-theme="porkmox-light"] button.danger {
+  border-color:#e11d4899;
+  background:#fff1f4;
+  color:#9f1239;
+}
+html[data-theme="porkmox-light"] button.danger:hover:not(:disabled),
+html[data-theme="porkmox-light"] button.danger:focus-visible {
+  background:#be123c;
+  border-color:#9f1239;
+  color:#ffffff;
+}
+html[data-theme="porkmox-light"] .dashboard-meta .nav-toggle,
+html[data-theme="porkmox-light"] .dashboard-meta .theme-quick-toggle {
+  border-color:#d89eb4;
+  color:#6c1d3c;
+  background:#fff4f8;
+}
+html[data-theme="porkmox-light"] .dashboard-meta .nav-toggle:hover,
+html[data-theme="porkmox-light"] .dashboard-meta .nav-toggle:focus-visible,
+html[data-theme="porkmox-light"] .dashboard-meta .theme-quick-toggle:hover,
+html[data-theme="porkmox-light"] .dashboard-meta .theme-quick-toggle:focus-visible {
+  color:#ffffff;
+  background:#c22b5f;
+  border-color:#a5204e;
+}
+html[data-theme="porkmox-light"] .dashboard-meta .page-nav {
+  border-color:#d89eb4;
+  background:#ffffff;
+  box-shadow:0 16px 42px rgba(42,19,32,0.16);
+}
+html[data-theme="porkmox-light"] .dashboard-meta .page-nav a,
+html[data-theme="porkmox-light"] .dashboard-meta .page-nav .nav-logout {
+  color:#4a2638;
+}
+html[data-theme="porkmox-light"] .dashboard-meta .page-nav a:hover,
+html[data-theme="porkmox-light"] .dashboard-meta .page-nav a:focus-visible,
+html[data-theme="porkmox-light"] .dashboard-meta .page-nav .nav-logout:hover {
+  color:#2a1320;
+  background:#fcebf2;
+  border-color:#dfa6bc;
+}
+html[data-theme="porkmox-light"] .dashboard-meta .page-nav a.active {
+  color:#ffffff;
+  background:linear-gradient(90deg,#c22b5f,#a2204d);
+  border-color:#941a44;
+  box-shadow:0 4px 12px rgba(194,43,95,0.25);
+}
+html[data-theme="porkmox-light"] .dashboard-meta .nav-separator {
+  border-top-color:#e8c4d2;
+}
+html[data-theme="porkmox-light"] .pill.good { color:#0f6c3f; background:#dcfce7; }
+html[data-theme="porkmox-light"] .pill.warn { color:#924d00; background:#fef3c7; }
+html[data-theme="porkmox-light"] .pill.security-warn { color:#9a3412; background:#ffedd5; border-color:#fdba74; }
+html[data-theme="porkmox-light"] .pill.bad { color:#9f1239; background:#ffe4e6; }
+html[data-theme="porkmox-light"] .pill.neutral { color:#5b3d4e; background:#f3e5ec; }
+html[data-theme="porkmox-light"] .job-running-indicator { color:#0f6c3f; border-color:#16a34a66; background:#ecfdf5; }
+html[data-theme="porkmox-light"] .updater-update-indicator { color:#924d00; border-color:#d9770666; background:#fffbeb; }
+html[data-theme="porkmox-light"] .job-progress {
+  border-color:#e3b6c7;
+  background:#fdf2f6;
+}
+html[data-theme="porkmox-light"] .job-progress-track {
+  background:#f0d2de;
+}
+html[data-theme="porkmox-light"] .job-progress-fill {
+  background:linear-gradient(90deg,#c22b5f,#e05383 55%,#15804d);
+}
+html[data-theme="porkmox-light"] .log {
+  background:#1a0f16;
+  color:#f5dde7;
+  border:1px solid #d9a4b8;
+}
+html[data-theme="porkmox-light"] .interactive-controls {
+  border-top-color:#e8c4d2;
+}
+html[data-theme="porkmox-light"] .interactive-terminal-dialog {
+  border-color:#d89eb4;
+  background:#ffffff;
+  color:var(--text);
+}
+html[data-theme="porkmox-light"] .interactive-terminal {
+  border-color:#d89eb4;
+  background:var(--surface-terminal);
+}
+html[data-theme="porkmox-light"] .management-form input,
+html[data-theme="porkmox-light"] .management-form select,
+html[data-theme="porkmox-light"] .config-field input,
+html[data-theme="porkmox-light"] .config-field select,
+html[data-theme="porkmox-light"] .modal label input,
+html[data-theme="porkmox-light"] .modal label select,
+html[data-theme="porkmox-light"] .scheduler-modal input,
+html[data-theme="porkmox-light"] .scheduler-modal select,
+html[data-theme="porkmox-light"] .internal-ssh-target-picker select,
+html[data-theme="porkmox-light"] .delay-control input[type=number] {
+  background:#ffffff;
+  color:#2a1320;
+  border-color:#d8a3b8;
+  color-scheme:light;
+}
+html[data-theme="porkmox-light"] .help-trigger {
+  border-color:#d89eb4;
+  color:#9c224d;
+  background:#fff0f5;
+}
+html[data-theme="porkmox-light"] .help-popover {
+  background:#ffffff;
+  border-color:#d89eb4;
+  color:#2a1320;
+  box-shadow:0 12px 32px rgba(42,19,32,0.14);
+}
+html[data-theme="porkmox-light"] .filter-preview {
+  border-color:#e3b6c7;
+  background:#fdf2f6;
+}
+html[data-theme="porkmox-light"] .day-toggles input:checked + span {
+  color:#ffffff;
+  border-color:#9e1c4a;
+  background:#c22b5f;
+}
+html[data-theme="porkmox-light"] .version-dialog-footer a,
+html[data-theme="porkmox-light"] .api-grid a {
+  color:#a82050;
+}
+html[data-theme="porkmox-light"] .global-selection-summary {
+  border-color:#e3b6c7;
+  background:#fdf2f6;
+  color:#2a1320;
+}
+html[data-theme="porkmox-light"] .target-selection-trigger.default {
+  border-color:#d89eb4;
+  background:#fff4f8;
+  color:#2a1320;
+}
+html[data-theme="porkmox-light"] .target-selection-menu {
+  border-color:#d89eb4;
+  background:#ffffff;
+  color:#2a1320;
+}
+html[data-theme="porkmox-light"] .job-toggle { background:transparent; border:0; color:#2a1320; }
+html[data-theme="porkmox-light"] .job-toggle:hover { background:transparent; }
+html[data-theme="porkmox-light"] .version-footer { background:transparent; border:0; color:#684457; }
+html[data-theme="porkmox-light"] .version-footer:hover { background:transparent; color:#2a1320; }
 </style></head>''', 1)
 
 # Present the existing persistent selection model with explicit labels. The
@@ -5453,14 +5804,57 @@ class StatusHandler(BaseHTTPRequestHandler):
         finished = [row for row in rows if row.get("state") not in {"running", "pending", "starting"}]
         selected = running + finished[:max(0, VISIBLE_JOB_LIMIT - len(running))]
         selected.sort(key=sort_key, reverse=True)
+        read_progress = getattr(self, "read_job_progress", None)
         for row in selected:
             if row.get("interactive"):
                 row["attached"] = self.server.interactive_broker.attached(row["unit"])
+            progress = read_progress(row["unit"]) if callable(read_progress) else None
+            if progress is not None:
+                row["progress"] = progress
         if reconcile:
             schedule_reconciliation = getattr(self, "schedule_remote_reconciliation", None)
             if schedule_reconciliation is not None:
                 schedule_reconciliation()
         return selected
+
+    def read_job_progress(self, unit):
+        """Read optional sidecar progress metadata for a local job unit."""
+        if not JOB_RE.fullmatch(unit):
+            return None
+        jobs_dir = getattr(self.server, "jobs_dir", None)
+        if not jobs_dir:
+            return None
+        progress_path = jobs_dir / f"{unit}.progress"
+        try:
+            raw = progress_path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        values = {}
+        for line in raw.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                values[key.strip()] = value.strip()
+        if not values:
+            return None
+        try:
+            completed = max(0, int(values.get("completed", "0")))
+        except ValueError:
+            completed = 0
+        try:
+            total = max(0, int(values.get("total", "0")))
+        except ValueError:
+            total = 0
+        try:
+            percent = max(0, min(100, int(values.get("percent", "0"))))
+        except ValueError:
+            percent = 0
+        label = values.get("label", "")[:200]
+        return {
+            "completed": completed,
+            "total": total,
+            "percent": percent,
+            "label": label,
+        }
 
     @staticmethod
     def _api_v1_public_value(value, kind=None, maximum=2048):
@@ -6623,7 +7017,7 @@ class StatusHandler(BaseHTTPRequestHandler):
             values = None
         if values is not None and values.get("unit") == unit:
             exit_code = values.get("exit_code", "")
-            return {
+            record = {
                 "unit": unit,
                 "target": values.get("target", ""),
                 "state": values.get("state", ""),
@@ -6637,6 +7031,11 @@ class StatusHandler(BaseHTTPRequestHandler):
                 "interactive": values.get("interactive", "false").lower() == "true",
                 "socket_available": False,
             }
+            read_progress = getattr(self, "read_job_progress", None)
+            progress = read_progress(unit) if callable(read_progress) else None
+            if progress is not None:
+                record["progress"] = progress
+            return record
         try:
             result = self.run_command([str(self.server.job_runner), "show", unit], timeout=10)
         except (OSError, subprocess.TimeoutExpired):
@@ -6724,6 +7123,90 @@ class StatusHandler(BaseHTTPRequestHandler):
             "cleared": cleared,
             "stopped": stopped,
             "remaining": remaining,
+            "message": message,
+        })
+
+    def handle_status_clear_errors(self, payload=None):
+        """Clear recorded error states in status.json for one target or all error targets."""
+        target_id = None
+        if isinstance(payload, dict) and payload.get("target_id") is not None:
+            raw_target = payload.get("target_id")
+            if not isinstance(raw_target, str) or not raw_target.strip() or len(raw_target) > 128:
+                self.send_json(error_payload("INVALID_TARGET_ID", "Invalid target ID."), HTTPStatus.BAD_REQUEST)
+                return
+            target_id = raw_target.strip()
+        status_path = self.server.status_file
+        if not status_path.is_file():
+            self.send_json({"cleared": 0, "target_id": target_id, "message": "No status file found."})
+            return
+        lock_path = Path(f"{status_path}.lock")
+        cleared = 0
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("a+", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                with status_path.open(encoding="utf-8") as source:
+                    data = json.load(source)
+                if not isinstance(data, dict) or not isinstance(data.get("targets"), list):
+                    raise ValueError("Invalid status structure")
+                for target in data["targets"]:
+                    if not isinstance(target, dict):
+                        continue
+                    if target_id is not None and str(target.get("id") or "") != target_id:
+                        continue
+                    has_err = (
+                        target.get("check_status") == "error"
+                        or bool(target.get("error"))
+                        or bool(target.get("error_code"))
+                        or bool(target.get("error_message"))
+                    )
+                    if not has_err:
+                        continue
+                    target["error"] = None
+                    target.pop("error_code", None)
+                    target.pop("error_message", None)
+                    if target.get("check_status") == "error":
+                        target["check_status"] = "not_checked"
+                    cleared += 1
+                remaining_errors = sum(
+                    1
+                    for target in data["targets"]
+                    if isinstance(target, dict)
+                    and (
+                        target.get("check_status") == "error"
+                        or bool(target.get("error"))
+                        or bool(target.get("error_code"))
+                        or bool(target.get("error_message"))
+                    )
+                )
+                if cleared > 0:
+                    fd, tmp_name = tempfile.mkstemp(prefix=".status-clear-", dir=str(status_path.parent))
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            json.dump(data, handle, indent=2)
+                            handle.write("\n")
+                        os.chmod(tmp_name, 0o644)
+                        os.replace(tmp_name, status_path)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+        except (OSError, ValueError, json.JSONDecodeError):
+            self.send_json(error_payload("CLEAR_ERRORS_FAILED", "Target errors could not be cleared."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if cleared:
+            if target_id:
+                message = f"Cleared error for {target_id}."
+            else:
+                message = f"Cleared errors on {cleared} target{'s' if cleared != 1 else ''}."
+        else:
+            message = "No target errors to clear."
+        self.send_json({
+            "cleared": cleared,
+            "remaining_errors": remaining_errors,
+            "target_id": target_id,
             "message": message,
         })
 
@@ -8001,6 +8484,9 @@ class StatusHandler(BaseHTTPRequestHandler):
             return
         if len(parts) == 4 and parts[:2] == ["api", "windows-history"] and parts[3] == "refresh":
             self.action_windows_history(parts[2])
+            return
+        if parts == ["api", "status", "clear-errors"]:
+            self.handle_status_clear_errors(payload)
             return
         if parts == ["api", "jobs", "clear"]:
             self.handle_jobs_clear(payload)

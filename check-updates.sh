@@ -34,17 +34,28 @@ else
   # shellcheck disable=SC2317,SC2329
   RUN_SSH_COMMAND() { local host="$1" port="$2" user="$3"; shift 3; timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh -q -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$user@$host" "$@"; }
   REFRESH_APT_PACKAGE_LISTS() {
-    local refresh_output refresh_rc
-    refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
-      env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1)
-    refresh_rc=$?
-    if [[ "$refresh_rc" -ne 0 ]]; then
+    local refresh_output refresh_rc attempt=1
+    while :; do
+      refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
+        env DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1)
+      refresh_rc=$?
+      if [[ "$refresh_rc" -eq 0 ]]; then
+        [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
+        return 0
+      fi
+      case "$refresh_output" in
+        *"Could not get lock"*|*"Unable to acquire"*|*"is held by process"*|*"Temporary failure resolving"*|*"Could not resolve"*)
+          if [[ "$attempt" -lt 3 ]]; then
+            attempt=$((attempt + 1))
+            sleep 5
+            continue
+          fi
+          ;;
+      esac
       SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null
       [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
       return "$refresh_rc"
-    fi
-    [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
-    return 0
+    done
   }
   READ_APT_UPDATE_COUNTS() {
     local script="${APT_COUNT_SHELL_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.sh}"
@@ -117,7 +128,7 @@ except Exception:
       # non-root SSH users fail-closed unless their existing non-interactive
       # sudo policy explicitly permits apt-get update.
       # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-      refresh_command='if [ "$(id -u)" -eq 0 ]; then DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1; elif command -v sudo >/dev/null 2>&1; then sudo -n apt-get update -y >/dev/null 2>&1; else exit 126; fi'
+      refresh_command='_uu_a=1; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"Could not get lock"*|*"Unable to acquire"*|*"is held by process"*|*"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_a" -lt 3 ]; then _uu_a=$((_uu_a + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
     fi
     if [[ ! -f "$shell_script" ]]; then
       python_encoded=$(base64 -w0 "$python_script") || return 1
@@ -160,6 +171,12 @@ except Exception:
   }
   RUN_PROXMOX_COMMAND() { if [[ "${DEBUG:-false}" == true ]]; then "$@"; else "$@" >/dev/null 2>&1; fi; }
   RUN_PROXMOX_CAPTURE() { local rc; PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?; [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"; return "$rc"; }
+fi
+if ! declare -F UU_JOB_PROGRESS_WRITE >/dev/null 2>&1; then
+  UU_JOB_PROGRESS_WRITE() { :; }
+  UU_JOB_PROGRESS_INIT() { :; }
+  UU_JOB_PROGRESS_LABEL() { :; }
+  UU_JOB_PROGRESS_STEP() { :; }
 fi
 
 # Preserve compatibility with older installations that do not yet have the
@@ -911,6 +928,69 @@ for target in payload.get("targets", []):
 PY
 }
 
+UU_ESTIMATE_CHECK_PROGRESS_TOTAL() {
+  python3 - "${HOSTS:-}" "${WITH_HOST:-true}" "${WITH_LXC:-true}" "${WITH_VM:-true}" "${EXCLUDED:-}" "${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" "${EXTERNAL_TARGETS_FILE:-$LOCAL_FILES/targets.conf}" 2>/dev/null <<'PY' || printf '1\n'
+import json
+import os
+import subprocess
+import sys
+
+hosts_raw, with_host, with_lxc, with_vm, excluded_raw, status_file, targets_file = sys.argv[1:8]
+excluded = {tok.strip() for tok in excluded_raw.replace(",", " ").split() if tok.strip()}
+host_count = len([h for h in hosts_raw.split() if h.strip()]) or 1
+total = host_count if with_host == "true" else 0
+
+guest_counted = False
+if with_lxc == "true" or with_vm == "true":
+    try:
+        proc = subprocess.run(
+            ["pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            items = json.loads(proc.stdout)
+            if isinstance(items, list):
+                guest_counted = True
+                for item in items:
+                    if not isinstance(item, dict) or item.get("template") in (1, True, "1"):
+                        continue
+                    kind = str(item.get("type") or "").lower()
+                    vmid = str(item.get("vmid") or "")
+                    if vmid in excluded:
+                        continue
+                    if kind == "lxc" and with_lxc == "true":
+                        total += 1
+                    elif kind == "qemu" and with_vm == "true":
+                        total += 1
+    except Exception:
+        pass
+
+ext_count = 0
+if targets_file and os.path.isfile(targets_file):
+    try:
+        with open(targets_file, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("[") and s.endswith("]") and len(s) > 2:
+                    ext_count += 1
+    except OSError:
+        pass
+total += ext_count
+
+if not guest_counted and status_file and os.path.isfile(status_file):
+    try:
+        with open(status_file, encoding="utf-8") as f:
+            data = json.load(f)
+        targets = data.get("targets") if isinstance(data, dict) else None
+        if isinstance(targets, list) and targets:
+            total = max(total, len(targets))
+    except Exception:
+        pass
+
+print(max(1, total))
+PY
+}
+
 HOST_CHECK_START () {
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
   local host_selected=true host_id host_node host_only_scope=false host_count=0 host_eligible_ids=""
@@ -950,7 +1030,11 @@ HOST_CHECK_START () {
     if HOST_IS_LOCAL "$host_node"; then
       REMOTE_TRACE "host=$host_id step=host_local_or_remote mode=local"
       [[ "$host_selected" == true ]] || export UU_INTERNAL_SKIP_HOST_TARGET=true
-      [[ "$host_selected" == true ]] && CHECK_HOST_ITSELF
+      if [[ "$host_selected" == true ]]; then
+        UU_JOB_PROGRESS_LABEL "Checking host $host_node…"
+        CHECK_HOST_ITSELF
+        UU_JOB_PROGRESS_STEP 1 "Checked host $host_node"
+      fi
       if [[ "$host_only_scope" != true && "$WITH_LXC" == true ]]; then CONTAINER_CHECK_START; fi
       if [[ "$host_only_scope" != true && "$WITH_VM" == true ]]; then VM_CHECK_START; fi
       unset UU_INTERNAL_SKIP_HOST_TARGET
@@ -965,6 +1049,7 @@ HOST_CHECK_START () {
       [[ "$host_selected" == true ]] || export UU_INTERNAL_SKIP_HOST_TARGET=true
       [[ "$host_only_scope" == true ]] && export UU_INTERNAL_SKIP_GUEST_TARGETS=true
       REMOTE_TRACE "host=$host_id step=check_host_call"
+      UU_JOB_PROGRESS_LABEL "Checking node $host_node…"
       if ! CHECK_HOST "$HOST"; then
         CHECK_FAILURE=1
       fi
@@ -1255,6 +1340,18 @@ PY
       if [[ "$remote_status" -ne 0 && "${DEBUG:-false}" == true ]]; then
         REMOTE_STATUS_FAILURE_SUMMARY "$remote_status_file" "$HOST_NODE"
       fi
+      if [[ -n "${UU_JOB_PROGRESS_FILE:-}" ]]; then
+        local remote_target_count=1
+        remote_target_count=$(python3 -c 'import json,sys
+try:
+ d=json.load(open(sys.argv[1],encoding="utf-8"))
+ t=d.get("targets",[]) if isinstance(d,dict) else []
+ print(max(1,len(t)))
+except Exception:
+ print(1)
+' "$remote_status_file" 2>/dev/null || printf '1')
+        UU_JOB_PROGRESS_STEP "$remote_target_count" "Checked node $HOST_NODE"
+      fi
     fi
     rm -f -- "$remote_status_file"
   elif [[ "$remote_status" -eq 0 ]]; then
@@ -1443,10 +1540,12 @@ CONTAINER_CHECK_START () {
         resolved_guest_name=$(cluster_target_guest_name "$CONTAINER" 2>/dev/null || true)
         [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
       fi
+      UU_JOB_PROGRESS_LABEL "Checking LXC $CONTAINER ($STATUS_MODEL_GUEST_NAME)…"
       if ! STATUS=$(timeout 10 pct status "$CONTAINER" 2>/dev/null); then
         echo -e "${RD}Could not read state for LXC $CONTAINER; recording an unavailable check${CL}"
         STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" error PROXMOX_STATUS_UNAVAILABLE \
           "Could not read state for LXC $CONTAINER" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"
         continue
       fi
       if [[ "$STATUS" == "status: stopped" && "${INITIAL_INVENTORY:-false}" == true ]]; then
@@ -1455,6 +1554,7 @@ CONTAINER_CHECK_START () {
         if [[ "$STOPPED" != true ]]; then
           STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked STOPPED_READ_ONLY \
             "LXC $CONTAINER is stopped; configured check does not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+          UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"
           continue
         fi
         # Start the container
@@ -1499,6 +1599,7 @@ CONTAINER_CHECK_START () {
         STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" error CHECK_STATE \
           "Unsupported LXC state for $CONTAINER: $STATUS" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       fi
+      UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"
     fi
   done
   rm -rf $LOCAL_FILES/temp/temp
@@ -1829,6 +1930,7 @@ VM_CHECK_START () {
       continue
     fi
     # Check if a read-only guest transport is available.
+    UU_JOB_PROGRESS_LABEL "Checking VM $VM ($STATUS_MODEL_GUEST_NAME)…"
     if QGA_CONFIG_ENABLED "$VM" ||
       [[ -f $LOCAL_FILES/VMs/"$VM" ]] || [[ "$vm_has_internal_ssh" == true ]]; then
       PRE_OS=$(qm config "$VM" | grep 'ostype:' | sed 's/ostype:\s*//')
@@ -1840,6 +1942,7 @@ VM_CHECK_START () {
       if ! STATUS=$(timeout 10 qm status "$VM" 2>/dev/null); then
         STATUS_MODEL_RECORD "$VM" vm none false "" "" "null" "null" error PROXMOX_STATUS_UNAVAILABLE \
           "Could not read state for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+        UU_JOB_PROGRESS_STEP 1 "Checked VM $VM"
         continue
       fi
       if [[ "$STATUS" == "status: stopped" ]]; then
@@ -1867,6 +1970,7 @@ VM_CHECK_START () {
         fi
       fi
     fi
+    UU_JOB_PROGRESS_STEP 1 "Checked VM $VM"
   done
 }
 
@@ -2406,8 +2510,19 @@ print(data.get("id") or "")
       fi
       QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- bash -c "$apt_count_command"
       if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 || "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
+        local apt_err_detail="" apt_err_msg="Could not determine APT update counts for VM $VM"
+        if [[ -n "${QEMU_EXEC_STDERR:-}" ]]; then
+          apt_err_detail=$(printf '%s\n' "$QEMU_EXEC_STDERR" | awk 'NF {line=$0} /^E:/ {err=$0} END {print (err != "" ? err : line)}' | tr '\r\n' ' ' | cut -c1-240)
+        elif [[ -n "${QEMU_EXEC_OUTPUT:-}" ]]; then
+          apt_err_detail=$(printf '%s\n' "$QEMU_EXEC_OUTPUT" | awk 'NF {line=$0} END {print line}' | tr '\r\n' ' ' | cut -c1-240)
+        fi
+        if [[ -n "$apt_err_detail" ]]; then
+          apt_err_msg+=" (exit ${QEMU_EXEC_EXITCODE:-$QEMU_EXEC_TRANSPORT_RC}: $apt_err_detail)"
+        elif [[ -n "${QEMU_EXEC_EXITCODE:-}" && "$QEMU_EXEC_EXITCODE" != 0 ]]; then
+          apt_err_msg+=" (exit $QEMU_EXEC_EXITCODE)"
+        fi
         STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apt "null" "null" error APT_COUNT_UNAVAILABLE \
-          "Could not determine APT update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+          "$apt_err_msg" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
         return 1
       fi
       if ! PARSE_APT_UPDATE_COUNTS "$QEMU_EXEC_STDOUT"; then
@@ -2952,8 +3067,17 @@ ARGUMENTS "$@"
 if [[ "$RDU" != true && "$RICM" != true && "$TAG_OUTPUT" != false && "${UU_SINGLE_TARGET_CHECK:-false}" != true ]]; then if declare -f print_tag_log >/dev/null 2>&1; then print_tag_log; fi; fi
 
 RUN_AUTOMATIC_CHECK_DISPATCH () {
+  if [[ -n "${UU_JOB_PROGRESS_FILE:-}" && "${UU_REMOTE_DEFER_STATUS_FINISH:-false}" != true ]]; then
+    local estimated_total
+    estimated_total=$(UU_ESTIMATE_CHECK_PROGRESS_TOTAL)
+    UU_JOB_PROGRESS_INIT "$estimated_total" "Starting check…"
+  fi
   if [[ "$MODE" =~ Cluster ]]; then HOST_CHECK_START; else
-    if [[ "$WITH_HOST" == true ]] && { [[ "${UU_CHECK_SCOPE:-}" == host || "$USE_INTERNAL_TARGET_SELECTION" != true ]] || TARGET_SELECTION_ALLOWS check "host:$(hostname -s 2>/dev/null || hostname)" "host:$(hostname -s 2>/dev/null || hostname)"; }; then CHECK_HOST_ITSELF; fi
+    if [[ "$WITH_HOST" == true ]] && { [[ "${UU_CHECK_SCOPE:-}" == host || "$USE_INTERNAL_TARGET_SELECTION" != true ]] || TARGET_SELECTION_ALLOWS check "host:$(hostname -s 2>/dev/null || hostname)" "host:$(hostname -s 2>/dev/null || hostname)"; }; then
+      UU_JOB_PROGRESS_LABEL "Checking host ${STATUS_MODEL_NODE:-$HOSTNAME}…"
+      CHECK_HOST_ITSELF
+      UU_JOB_PROGRESS_STEP 1 "Checked host ${STATUS_MODEL_NODE:-$HOSTNAME}"
+    fi
     if [[ "$WITH_LXC" == true ]]; then CONTAINER_CHECK_START; fi
     if [[ "$WITH_VM" == true ]]; then VM_CHECK_START; fi
   fi
@@ -2989,8 +3113,11 @@ if [[ "$STATUS_MODEL_ENABLED" == true && "${UU_REMOTE_DEFER_STATUS_FINISH:-false
     mark_check_hard_failure
   fi
   status_finish_reason=none
-  if [[ -s "$status_finish_error_file" ]]; then
-    status_finish_reason=$(tr '\n' ' ' < "$status_finish_error_file" | cut -c1-500)
+  if [[ "$status_finish_rc" -ne 0 && -s "$status_finish_error_file" ]]; then
+    status_finish_reason=$(grep -v '^+ ' "$status_finish_error_file" | tr '\n' ' ' | cut -c1-500)
+    if [[ -z "${status_finish_reason// /}" ]]; then
+      status_finish_reason=$(tr '\n' ' ' < "$status_finish_error_file" | cut -c1-500)
+    fi
   fi
   status_finish_exists=false
   [[ -s "${STATUS_MODEL_FILE:-}" ]] && status_finish_exists=true
