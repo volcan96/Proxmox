@@ -264,9 +264,244 @@ def test_web_ui_work_needed_and_remote_fallback_helpers() -> None:
         assert found_legacy == parent_unit, f"expected timestamp-matched parent {parent_unit}, got {found_legacy}"
 
 
+def test_scope_annotation_marks_excluded_targets_skipped_and_preview_status() -> None:
+    """Excluded targets (such as 103 in Settings) must be annotated as skipped in
+    /api/status (never offline/error/attention) and marked status='skipped' in target_preview.
+    """
+    mod = load_web_module()
+    sample_payload = {
+        "schema_version": 1,
+        "generated_at": "2026-12-11T22:36:15Z",
+        "targets": [
+            {
+                "id": "host:beelink",
+                "type": "host",
+                "name": "beelink",
+                "transport": "local",
+                "reachable": True,
+                "check_status": "ok",
+                "health_state": "known",
+                "updater": "apt",
+                "security_split_supported": True,
+                "normal_updates": 0,
+                "security_updates": 0,
+                "updates": {"available": 0},
+                "reboot_required": False,
+                "last_check": "2026-12-11T22:35:00Z",
+            },
+            {
+                "id": "101",
+                "type": "lxc",
+                "node": "beelink",
+                "name": "pihole",
+                "status": "running",
+                "transport": "pct",
+                "reachable": True,
+                "check_status": "updates_available",
+                "health_state": "known",
+                "updater": "apt",
+                "security_split_supported": True,
+                "normal_updates": 3,
+                "security_updates": 2,
+                "updates": {"available": 5},
+                "reboot_required": False,
+                "last_check": "2026-12-11T22:35:00Z",
+            },
+            {
+                "id": "103",
+                "type": "vm",
+                "node": "beelink",
+                "name": "excluded-vm",
+                "status": "running",
+                "transport": "qga",
+                "reachable": False,
+                "check_status": "offline",
+                "health_state": "attention",
+                "updater": "apt",
+                "security_split_supported": True,
+                "normal_updates": 10,
+                "security_updates": 5,
+                "updates": {"available": 15},
+                "reboot_required": True,
+                "last_check": "2026-12-11T20:00:00Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="uu-scope-annotate-") as tmp:
+        tag_filter = pathlib.Path(tmp) / "tag-filter.sh"
+        tag_filter.write_text(
+            """#!/bin/bash
+apply_only_exclude_tags() {
+  :
+}
+""",
+            encoding="utf-8",
+        )
+        tag_filter.chmod(0o755)
+
+        # 1. Proxmox-tag / config EXCLUDE mode (103 excluded from both check and update)
+        cfg = {
+            "USE_INTERNAL_TARGET_SELECTION": False,
+            "ONLY_UPDATE_CHECK": "",
+            "EXCLUDE_UPDATE_CHECK": "103",
+            "ONLY": "",
+            "EXCLUDE": "103",
+            "CHECK_WITH_HOST": True,
+            "CHECK_WITH_LXC": True,
+            "CHECK_WITH_VM": True,
+            "WITH_HOST": True,
+            "WITH_LXC": True,
+            "WITH_VM": True,
+        }
+        annotated = mod.annotate_target_scope(sample_payload, cfg, tag_filter, [])
+        by_id = {t["id"]: t for t in annotated["targets"]}
+        assert by_id["103"]["excluded_from_check"] is True
+        assert by_id["103"]["excluded_from_update"] is True
+        assert by_id["103"]["skipped"] is True
+        assert by_id["103"]["check_status"] == "skipped"
+        assert by_id["103"]["health_state"] == "unknown"
+        assert isinstance(by_id["103"].get("skip_reason"), dict)
+        assert by_id["101"]["skipped"] is False
+        assert by_id["host:beelink"]["skipped"] is False
+
+        # target_preview marks 103 in excluded with status='skipped'
+        preview = mod.target_preview(sample_payload, cfg, tag_filter, [])
+        assert preview["effective_count"] == 2
+        assert len(preview["excluded"]) == 1
+        assert preview["excluded"][0]["id"] == "103"
+        assert preview["excluded"][0]["status"] == "skipped"
+
+        # 2. Internal target-selection mode (103 excluded for both check & update)
+        internal_cfg = {**cfg, "USE_INTERNAL_TARGET_SELECTION": True, "EXCLUDE_UPDATE_CHECK": "", "EXCLUDE": ""}
+        internal_sel = {"check": {"103": "exclude"}, "update": {"103": "exclude"}}
+        annotated_internal = mod.annotate_target_scope(
+            sample_payload, internal_cfg, tag_filter, [], internal_selection=internal_sel
+        )
+        by_id_int = {t["id"]: t for t in annotated_internal["targets"]}
+        assert by_id_int["103"]["skipped"] is True
+        assert by_id_int["103"]["check_status"] == "skipped"
+        assert by_id_int["103"]["health_state"] == "unknown"
+        assert by_id_int["101"]["skipped"] is False
+
+
+def test_dashboard_kpi_systems_alignment_and_skipped_omission() -> None:
+    """Execute the real dashboard JS helpers from server.PAGE in Node.js to prove:
+    - Skipped targets (like 103) are omitted from KPIs, Work Needed, and Systems rollups.
+    - Top KPI counts match the exact sum across Systems (Proxmox nodes + active guests + external).
+    - statusTone displays 'Skipped' and Settings filter preview displays a 'Skipped' badge.
+    - Expanded node view includes the Proxmox host row first and orders attention guests first.
+    """
+    mod = load_web_module()
+    page = mod.PAGE
+
+    # Static structural assertions for expanded host+guest view & Settings Skipped status
+    for token in [
+        "const isSkippedTarget=",
+        "const visibleTargets=",
+        "Excluded targets (skipped)",
+        'filter-preview-status skipped',
+        "if(host)listEl.appendChild(targetRow(host))",
+        "sortTargetsByAttention(guests).forEach",
+        "node-attention-summary",
+        "target-attention-hint",
+        "row.classList.add('host-row')",
+    ]:
+        assert token in page, f"missing expected alignment/skipped UI token: {token}"
+
+    # Extract key runtime functions from server.PAGE and execute them in Node.js
+    import re
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", page, re.S)
+    all_scripts = "\n".join(scripts)
+
+    def extract(start_marker: str, end_marker: str) -> str:
+        s = all_scripts.index(start_marker)
+        e = all_scripts.index(end_marker, s)
+        return all_scripts[s:e]
+
+    helpers_js = "\n".join([
+        extract("const knownUpdates=", "const isWindowsTarget="),
+        extract("function targetNeedsAttention(", "function workTargetTypeTag("),
+        extract("const aggregateField=", "const renderWithSplitSummary="),
+        extract("const sortTargetsByAttention=", "targetRow=function("),
+    ])
+    node_test = f"""
+const labels={{ok:['Healthy','good'],updates_available:['Updates available','warn'],offline:['Offline','bad'],error:['Error','bad'],skipped:['Skipped','neutral'],stopped:['Stopped','neutral'],not_checked:['Not checked','neutral'],unknown:['Unknown','neutral']}};
+const statusLabel=s=>labels[s]||labels.unknown;
+const esc=v=>String(v??'').replace(/[&<>\"']/g,m=>({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}}[m]));
+const text=(v,f='Unknown')=>v===null||v===undefined||v===''?f:String(v);
+const detailError=t=>[t.error||'None',t.error?'bad':'good'];
+const nodeLabel=t=>String(t.id||'').replace(/^host:/,'');
+const friendlyTarget=t=>t.type==='host'?nodeLabel(t):((t.type==='lxc'||t.type==='vm')&&t.name?`${{t.id}} · ${{t.name}}`:String(t.name||t.id||''));
+const nodeNameOrder=new Intl.Collator(undefined,{{numeric:true,sensitivity:'base'}});
+const isProxmoxNode=t=>t&&t.type==='host'&&String(t.id||'').startsWith('host:');
+const targetSelection={{enabled:false,check:{{}},update:{{}}}};
+const selectionKey=t=>String(t.type||'').toLowerCase()==='host'?`host:${{String(t.id||'').replace(/^host:/,'')}}`:String(t.id||'');
+const statusIcon=kind=>`<svg data-icon="${{kind}}"></svg>`;
+let currentStatus={{targets:[]}};
+
+{helpers_js}
+
+currentStatus = {{
+  targets: [
+    {{id:'host:beelink',type:'host',name:'beelink',reachable:true,check_status:'ok',health_state:'known',updater:'apt',security_split_supported:true,normal_updates:0,security_updates:0,updates:{{available:0}},reboot_required:false,last_check:'2026-12-11T22:35:00Z'}},
+    {{id:'101',type:'lxc',node:'beelink',name:'pihole',reachable:true,check_status:'updates_available',health_state:'known',updater:'apt',security_split_supported:true,normal_updates:3,security_updates:2,updates:{{available:5}},reboot_required:false,last_check:'2026-12-11T22:35:00Z'}},
+    {{id:'102',type:'lxc',node:'beelink',name:'healthy-ct',reachable:true,check_status:'ok',health_state:'known',updater:'apt',security_split_supported:true,normal_updates:0,security_updates:0,updates:{{available:0}},reboot_required:false,last_check:'2026-12-11T22:35:00Z'}},
+    {{id:'103',type:'vm',node:'beelink',name:'excluded-vm',reachable:false,check_status:'skipped',health_state:'unknown',skipped:true,excluded_from_check:true,excluded_from_update:true,updater:'apt',security_split_supported:true,normal_updates:10,security_updates:5,updates:{{available:15}},reboot_required:true,last_check:'2026-12-11T20:00:00Z'}},
+    {{id:'host:beelink4',type:'host',name:'beelink4',reachable:true,check_status:'ok',health_state:'known',updater:'apt',security_split_supported:true,normal_updates:0,security_updates:0,updates:{{available:0}},reboot_required:true,last_check:'2026-12-11T22:35:00Z'}},
+    {{id:'nas',type:'external',name:'nas',reachable:true,check_status:'updates_available',health_state:'known',updater:'windows_update',security_split_supported:false,updates:{{available:4}},reboot_required:false,last_check:'2026-12-11T22:35:00Z'}}
+  ]
+}};
+
+const visible = visibleTargets(currentStatus);
+if (visible.length !== 5) throw new Error('Expected 5 visible targets (103 omitted), got ' + visible.length);
+if (visible.some(t => t.id === '103')) throw new Error('Skipped target 103 leaked into visibleTargets');
+
+const kpiNormal = aggregateField('normal_updates');
+const kpiSecurity = aggregateFieldComplete('security_updates');
+const kpiOther = aggregateTotalOnly();
+const kpiAttention = visible.filter(targetNeedsAttention);
+
+if (kpiNormal !== 3) throw new Error('Expected KPI normal=3, got ' + kpiNormal);
+if (kpiSecurity !== 2) throw new Error('Expected KPI security=2, got ' + kpiSecurity);
+if (kpiOther !== 4) throw new Error('Expected KPI other=4, got ' + kpiOther);
+if (kpiAttention.map(t => t.id).sort().join(',') !== '101,host:beelink4,nas') {{
+  throw new Error('Unexpected attention targets: ' + kpiAttention.map(t => t.id).join(','));
+}}
+
+// Node card rollup for beelink must equal host + active guests (ignoring 103)
+const beelinkTargets = visible.filter(t => t.id === 'host:beelink' || t.node === 'beelink');
+if (updateSummary(beelinkTargets) !== '3 normal · 2 security') {{
+  throw new Error('Unexpected beelink summary: ' + updateSummary(beelinkTargets));
+}}
+
+// Attention ordering puts 101 ahead of healthy 102
+const beelinkGuests = visible.filter(t => t.node === 'beelink');
+const ordered = sortTargetsByAttention(beelinkGuests);
+if (ordered[0].id !== '101' || ordered[1].id !== '102') {{
+  throw new Error('Expected attention guest 101 first, got ' + ordered.map(t => t.id).join(','));
+}}
+
+// Skipped target renders Skipped pill with skipped icon and never needs attention
+const target103 = currentStatus.targets.find(t => t.id === '103');
+if (targetNeedsAttention(target103) !== false) throw new Error('103 must not need attention');
+const pill103 = statusTone(target103);
+if (!pill103.includes('data-icon="skipped"') || !pill103.includes('Skipped</span>')) {{
+  throw new Error('103 statusTone must show Skipped: ' + pill103);
+}}
+console.log('NODE_JS_ALIGNMENT_TEST_OK');
+"""
+    res = subprocess.run(["node", "-e", node_test], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node alignment test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    assert "NODE_JS_ALIGNMENT_TEST_OK" in res.stdout
+
+
 if __name__ == "__main__":
     test_job_runner_remote_log_local_and_parent_fallback()
     test_job_runner_rate_limit_property_enabled_even_in_debug()
     test_update_sh_error_stderr_and_headless_phased_updates()
     test_web_ui_work_needed_and_remote_fallback_helpers()
+    test_scope_annotation_marks_excluded_targets_skipped_and_preview_status()
+    test_dashboard_kpi_systems_alignment_and_skipped_omission()
     print("work-needed dashboard & remote log regression tests: PASS")
+
