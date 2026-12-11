@@ -34,19 +34,40 @@ else
   # shellcheck disable=SC2317,SC2329
   RUN_SSH_COMMAND() { local host="$1" port="$2" user="$3"; shift 3; timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh -q -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$user@$host" "$@"; }
   REFRESH_APT_PACKAGE_LISTS() {
-    local refresh_output refresh_rc attempt=1
+    local refresh_output refresh_rc lock_attempt=1 dns_attempt=1 clock_retried=0 _apt_had_xtrace=false
+    local -a extra_opts=()
     while :; do
+      _apt_had_xtrace=false
+      if [[ $- == *x* ]]; then
+        _apt_had_xtrace=true
+        set +x
+      fi
+      refresh_rc=0
       refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
-        env DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1)
-      refresh_rc=$?
+        env DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 "${extra_opts[@]}" 2>&1) || refresh_rc=$?
+      [[ "$_apt_had_xtrace" == true ]] && set -x
       if [[ "$refresh_rc" -eq 0 ]]; then
         [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
         return 0
       fi
       case "$refresh_output" in
-        *"Could not get lock"*|*"Unable to acquire"*|*"is held by process"*|*"Temporary failure resolving"*|*"Could not resolve"*)
-          if [[ "$attempt" -lt 3 ]]; then
-            attempt=$((attempt + 1))
+        *"is not valid yet"*)
+          if [[ "$clock_retried" -eq 0 ]]; then
+            clock_retried=1
+            extra_opts=(-o Acquire::Max-FutureTime=900)
+            continue
+          fi
+          ;;
+        *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*)
+          if [[ "$lock_attempt" -lt 12 ]]; then
+            lock_attempt=$((lock_attempt + 1))
+            sleep 5
+            continue
+          fi
+          ;;
+        *"Temporary failure resolving"*|*"Could not resolve"*)
+          if [[ "$dns_attempt" -lt 3 ]]; then
+            dns_attempt=$((dns_attempt + 1))
             sleep 5
             continue
           fi
@@ -128,7 +149,7 @@ except Exception:
       # non-root SSH users fail-closed unless their existing non-interactive
       # sudo policy explicitly permits apt-get update.
       # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-      refresh_command='_uu_a=1; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"Could not get lock"*|*"Unable to acquire"*|*"is held by process"*|*"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_a" -lt 3 ]; then _uu_a=$((_uu_a + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
+      refresh_command='_uu_la=1; _uu_da=1; _uu_clk=0; _uu_extra=""; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"is not valid yet"*) if [ "$_uu_clk" -eq 0 ]; then _uu_clk=1; _uu_extra="-o Acquire::Max-FutureTime=900"; continue; fi ;; *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*) if [ "$_uu_la" -lt 12 ]; then _uu_la=$((_uu_la + 1)); sleep 5; continue; fi ;; *"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_da" -lt 3 ]; then _uu_da=$((_uu_da + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
     fi
     if [[ ! -f "$shell_script" ]]; then
       python_encoded=$(base64 -w0 "$python_script") || return 1
@@ -2145,6 +2166,11 @@ CHECK_VM () {
     CHECK_VM_QEMU
     return
   fi
+  local _ssh_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _ssh_had_xtrace=true
+    set +x
+  fi
   if [[ "$ostype" =~ ^win ]]; then
     # Windows OpenSSH normally exposes PowerShell/cmd rather than a POSIX
     # shell; use a read-only PowerShell exit probe instead of assuming `true`.
@@ -2153,6 +2179,7 @@ CHECK_VM () {
   else
     ssh_error=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "true" 2>&1) || ssh_probe_rc=$?
   fi
+  [[ "$_ssh_had_xtrace" == true ]] && set -x
   if [[ "$ssh_probe_rc" -ne 0 ]]; then
     ssh_error=$(printf '%s' "$ssh_error" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-300)
     # SSH_TRANSPORT remains the classification for the first failed leg;

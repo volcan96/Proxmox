@@ -11,6 +11,7 @@ REMOTE_REF_DIR="$JOB_STATE_DIR/remote"
 JOB_PREFIX="ultimate-updater-update-"
 CHECK_PREFIX="ultimate-updater-check-"
 REBOOT_PREFIX="ultimate-updater-reboot-"
+REPAIR_PREFIX="ultimate-updater-repair-"
 CHECK_WARNING_RC="${UU_CHECK_WARNING_RC:-10}"
 UPDATE_WARNING_RC="${UU_UPDATE_WARNING_RC:-10}"
 UPDATE_UNSUPPORTED_RC="${UU_UPDATE_UNSUPPORTED_RC:-21}"
@@ -91,7 +92,7 @@ remote_owner_identity_valid() {
 }
 
 usage() {
-  printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL | attach UNIT | cancel UNIT | clear [--include-running] | list [--cached|--target TARGET] | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
+  printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL | start-repair TARGET KIND ACTION HOST USER PORT IDENTITY LOCAL | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL | run-repair UNIT TARGET KIND ACTION HOST USER PORT IDENTITY LOCAL | attach UNIT | cancel UNIT | clear [--include-running] | list [--cached|--target TARGET] | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
 }
 
 valid_target() {
@@ -221,7 +222,7 @@ cancel_marker() {
 
 prepare_interactive_runtime() {
   local unit="$1" directory
-  [[ "$unit" =~ ^ultimate-updater-(update|check|reboot)-[A-Za-z0-9_.-]+$ ]] || return 2
+  [[ "$unit" =~ ^ultimate-updater-(update|check|reboot|repair)-[A-Za-z0-9_.-]+$ ]] || return 2
   mkdir -p "$INTERACTIVE_RUNTIME_DIR" || return 1
   chmod 0700 "$INTERACTIVE_RUNTIME_DIR" || return 1
   directory=$(interactive_job_dir "$unit")
@@ -233,7 +234,7 @@ prepare_interactive_runtime() {
 
 cleanup_interactive_runtime() {
   local unit="$1" directory
-  [[ "$unit" =~ ^ultimate-updater-(update|check|reboot)-[A-Za-z0-9_.-]+$ ]] || return 2
+  [[ "$unit" =~ ^ultimate-updater-(update|check|reboot|repair)-[A-Za-z0-9_.-]+$ ]] || return 2
   directory=$(interactive_job_dir "$unit")
   [[ -d "$directory" ]] || return 0
   rm -f -- "$directory/control.sock" 2>/dev/null || true
@@ -414,7 +415,7 @@ ensure_state_dir() {
 }
 
 valid_unit() {
-  [[ "$1" =~ ^ultimate-updater-(update|check|reboot)-[A-Za-z0-9_.-]+$ ]]
+  [[ "$1" =~ ^ultimate-updater-(update|check|reboot|repair)-[A-Za-z0-9_.-]+$ ]]
 }
 
 valid_remote_value() {
@@ -2067,6 +2068,277 @@ run_reboot_job() {
   return "$exit_code"
 }
 
+valid_repair_action() {
+  case "$1" in
+    full-repair|dpkg-configure|apt-fix-broken|clear-apt-locks|apt-refresh-clock|apt-clean) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+repair_action_label() {
+  case "$1" in
+    full-repair) printf 'Full APT/dpkg repair' ;;
+    dpkg-configure) printf 'Finish interrupted dpkg' ;;
+    apt-fix-broken) printf 'Fix broken dependencies' ;;
+    clear-apt-locks) printf 'Clear stale APT/dpkg locks' ;;
+    apt-refresh-clock) printf 'Refresh APT lists (clock-skew safe)' ;;
+    apt-clean) printf 'Clean APT cache & autoremove' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+repair_script_for_action() {
+  local action="$1"
+  case "$action" in
+    dpkg-configure)
+      cat <<'REPAIR_EOF'
+set -e
+export DEBIAN_FRONTEND=noninteractive
+echo "=== Repair: dpkg --configure -a ==="
+dpkg --configure -a --force-confdef --force-confold
+echo "=== Verifying dpkg audit ==="
+audit=$(dpkg --audit 2>&1 || true)
+if [ -n "$audit" ]; then
+  printf '%s\n' "$audit"
+else
+  echo "dpkg audit is clean."
+fi
+REPAIR_EOF
+      ;;
+    apt-fix-broken)
+      cat <<'REPAIR_EOF'
+set -e
+export DEBIAN_FRONTEND=noninteractive
+echo "=== Repair: apt-get -f install ==="
+apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -f install -y
+echo "=== Verifying dpkg audit ==="
+audit=$(dpkg --audit 2>&1 || true)
+if [ -n "$audit" ]; then
+  printf '%s\n' "$audit"
+else
+  echo "dpkg audit is clean."
+fi
+REPAIR_EOF
+      ;;
+    clear-apt-locks)
+      cat <<'REPAIR_EOF'
+set -e
+export DEBIAN_FRONTEND=noninteractive
+echo "=== Repair: Safe stale APT/dpkg lock check ==="
+locks="/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock"
+active_found=0
+for lf in $locks; do
+  [ -e "$lf" ] || continue
+  if command -v fuser >/dev/null 2>&1 && fuser "$lf" >/dev/null 2>&1; then
+    echo "ACTIVE LOCK: $lf is held by a running process ($(fuser "$lf" 2>/dev/null)). Refusing to remove." >&2
+    active_found=1
+  elif command -v lsof >/dev/null 2>&1 && lsof "$lf" >/dev/null 2>&1; then
+    echo "ACTIVE LOCK: $lf is held by a running process. Refusing to remove." >&2
+    active_found=1
+  elif command -v flock >/dev/null 2>&1 && ! flock -n "$lf" true 2>/dev/null; then
+    echo "ACTIVE LOCK: $lf is currently locked by another process. Refusing to remove." >&2
+    active_found=1
+  fi
+done
+if [ "$active_found" -ne 0 ]; then
+  echo "Aborted: one or more APT/dpkg locks are held by an active package manager process. Wait for it to finish before retrying." >&2
+  exit 75
+fi
+removed=0
+for lf in $locks; do
+  if [ -e "$lf" ]; then
+    echo "Removing stale unheld lock: $lf"
+    rm -f -- "$lf"
+    removed=$((removed + 1))
+  fi
+done
+if [ "$removed" -eq 0 ]; then
+  echo "No stale lock files found."
+fi
+echo "=== Running dpkg --configure -a ==="
+dpkg --configure -a --force-confdef --force-confold
+REPAIR_EOF
+      ;;
+    apt-refresh-clock)
+      cat <<'REPAIR_EOF'
+set -e
+export DEBIAN_FRONTEND=noninteractive
+echo "=== Repair: Refresh APT package lists (clock-skew & lock tolerant) ==="
+apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Max-FutureTime=900
+REPAIR_EOF
+      ;;
+    apt-clean)
+      cat <<'REPAIR_EOF'
+set -e
+export DEBIAN_FRONTEND=noninteractive
+echo "=== Repair: Clean APT cache & remove orphaned packages ==="
+apt-get clean
+apt-get -o DPkg::Lock::Timeout=60 --purge autoremove -y
+apt-get autoclean -y
+REPAIR_EOF
+      ;;
+    full-repair)
+      cat <<'REPAIR_EOF'
+set -e
+export DEBIAN_FRONTEND=noninteractive
+echo "=== Step 1/4: Safe stale APT/dpkg lock check ==="
+locks="/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock"
+active_found=0
+for lf in $locks; do
+  [ -e "$lf" ] || continue
+  if command -v fuser >/dev/null 2>&1 && fuser "$lf" >/dev/null 2>&1; then
+    echo "ACTIVE LOCK: $lf is held by a running process ($(fuser "$lf" 2>/dev/null)). Refusing to remove." >&2
+    active_found=1
+  elif command -v lsof >/dev/null 2>&1 && lsof "$lf" >/dev/null 2>&1; then
+    echo "ACTIVE LOCK: $lf is held by a running process. Refusing to remove." >&2
+    active_found=1
+  elif command -v flock >/dev/null 2>&1 && ! flock -n "$lf" true 2>/dev/null; then
+    echo "ACTIVE LOCK: $lf is currently locked by another process. Refusing to remove." >&2
+    active_found=1
+  fi
+done
+if [ "$active_found" -ne 0 ]; then
+  echo "Aborted: an active APT/dpkg process holds a lock. Wait for it to finish before running repair." >&2
+  exit 75
+fi
+for lf in $locks; do
+  if [ -e "$lf" ]; then
+    echo "Removing stale unheld lock: $lf"
+    rm -f -- "$lf"
+  fi
+done
+echo "=== Step 2/4: dpkg --configure -a ==="
+dpkg --configure -a --force-confdef --force-confold
+echo "=== Step 3/4: apt-get -f install ==="
+apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -f install -y
+echo "=== Step 4/4: apt-get update (clock-skew tolerant) ==="
+apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Max-FutureTime=900
+echo "=== Repair complete ==="
+REPAIR_EOF
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+start_repair_job() {
+  local target="$1" kind="$2" action="$3" host="$4" user="$5" port="$6" identity="$7" local_target="$8"
+  local unit timestamp conflict
+  local -a systemd_env=("--setenv=UU_JOB_STATE_DIR=$JOB_STATE_DIR" "--setenv=UU_JOB_TYPE=repair")
+  valid_target "$target" || { printf 'Unsupported repair target: %s\n' "$target" >&2; return 2; }
+  [[ "$kind" == host || "$kind" == lxc || "$kind" == vm || "$kind" == vm-ssh || "$kind" == external ]] || { printf 'Unsupported repair target type.\n' >&2; return 2; }
+  valid_repair_action "$action" || { printf 'Unsupported repair action: %s\n' "$action" >&2; return 2; }
+  if [[ ( "$kind" == lxc || "$kind" == vm || "$kind" == vm-ssh ) && ! "$target" =~ ^[0-9]+$ ]]; then
+    printf 'Guest repair targets must be numeric.\n' >&2
+    return 2
+  fi
+  [[ "$local_target" == true || "$local_target" == false ]] || return 2
+  [[ "$local_target" == true || ( -n "$host" && "$host" != *[!A-Za-z0-9_.:-]* && "$user" =~ ^[A-Za-z0-9._-]+$ && "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ) ]] || return 2
+  command -v systemd-run >/dev/null 2>&1 || { printf 'systemd-run is required to start repair jobs.\n' >&2; return 5; }
+  [[ "$EUID" -eq 0 ]] || { printf 'Starting repair jobs requires root.\n' >&2; return 2; }
+  ensure_state_dir || return 1
+  acquire_start_lock || { printf 'Could not acquire the job start lock.\n' >&2; return 1; }
+  if conflict=$(running_job_conflict "$target"); then
+    printf 'A job is already running for target %s.\n' "$target" >&2
+    return 3
+  fi
+  timestamp=$(date -u '+%Y%m%d-%H%M%S-%N')
+  unit="${REPAIR_PREFIX}$(safe_unit_target "$target")-$timestamp-$BASHPID"
+  UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" running "$(now)" '' '' || return 1
+  if ! systemd-run --no-block --unit="$unit" --description="Ultimate Updater repair ($action) for $target" \
+      "${systemd_env[@]}" --property=Type=oneshot --property=StandardOutput=journal \
+      --property=StandardError=journal "$RUNNER_PATH" run-repair "$unit" "$target" "$kind" "$action" "$host" "$user" "$port" "$identity" "$local_target"; then
+    UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" failed "$(state_value "$(state_file "$unit")" started_at)" "$(now)" 1 "systemd-run failed" || true
+    return 1
+  fi
+  printf 'Repair job started\nTarget: %s\nAction: %s\nJob: %s\nStatus: ultimate-updater status\nLogs: journalctl -u %s\n' \
+    "$target" "$action" "$unit" "$unit"
+}
+
+run_repair_job() {
+  local unit="$1" target="$2" kind="$3" action="$4" host="$5" user="$6" port="$7" identity="$8" local_target="$9"
+  local file started exit_code repair_script label remote_shell script_b64 qga_cmd
+  local -a command
+  valid_unit "$unit" || return 2
+  valid_target "$target" || return 2
+  [[ "$kind" == host || "$kind" == lxc || "$kind" == vm || "$kind" == vm-ssh || "$kind" == external ]] || return 2
+  valid_repair_action "$action" || return 2
+  [[ "$local_target" == true || "$local_target" == false ]] || return 2
+  if [[ ( "$kind" == lxc || "$kind" == vm || "$kind" == vm-ssh ) && ! "$target" =~ ^[0-9]+$ ]]; then
+    return 2
+  fi
+  file=$(state_file "$unit")
+  started=$(state_value "$file" started_at)
+  label=$(repair_action_label "$action")
+  exec 9>"$JOB_STATE_DIR/$target.lock" || { UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" failed "$started" "$(now)" 1 "could not open target lock"; return 1; }
+  if ! flock -n 9; then
+    UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" failed "$started" "$(now)" 75 "target already locked"
+    return 75
+  fi
+  repair_script=$(repair_script_for_action "$action") || return 2
+  write_job_progress "$unit" 20 100 "Running $label on $target…"
+  printf 'Target: %s (%s)\nAction: %s (%s)\n\n' "$target" "$kind" "$label" "$action"
+  if [[ "$kind" == host ]]; then
+    if [[ "$local_target" == true ]]; then
+      bash -s <<< "$repair_script"
+      exit_code=$?
+    else
+      command=(ssh -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+      [[ -n "$identity" ]] && command+=( -o IdentitiesOnly=yes -i "$identity" )
+      command+=( -p "$port" "$user@$host" "bash -s" )
+      "${command[@]}" <<< "$repair_script"
+      exit_code=$?
+    fi
+  elif [[ "$kind" == lxc ]]; then
+    remote_shell="if ! pct status $target 2>/dev/null | grep -q 'status: running'; then echo 'LXC container $target is not running; start it before running package repair.' >&2; exit 1; fi; pct exec $target -- bash -s"
+    if [[ "$local_target" == true ]]; then
+      bash -c "$remote_shell" <<< "$repair_script"
+      exit_code=$?
+    else
+      command=(ssh -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+      [[ -n "$identity" ]] && command+=( -o IdentitiesOnly=yes -i "$identity" )
+      command+=( -p "$port" "$user@$host" "$remote_shell" )
+      "${command[@]}" <<< "$repair_script"
+      exit_code=$?
+    fi
+  elif [[ "$kind" == vm ]]; then
+    script_b64=$(printf '%s' "$repair_script" | base64 -w0 2>/dev/null || printf '%s' "$repair_script" | base64 | tr -d '\n')
+    qga_cmd="if ! qm status $target 2>/dev/null | grep -q 'status: running'; then echo 'VM $target is not running; start it before running package repair.' >&2; exit 1; fi; out=\$(qm guest exec $target --timeout 300 -- bash -c 'printf %s $script_b64 | base64 -d | bash' 2>&1) || { printf '%s\n' \"\$out\" >&2; exit 1; }; python3 -c 'import json,sys; d=json.loads(sys.argv[1]); out=d.get(\"out-data\",\"\"); err=d.get(\"err-data\",\"\"); out and sys.stdout.write(out); err and sys.stderr.write(err); sys.exit(int(d.get(\"exitcode\", 1)))' \"\$out\""
+    if [[ "$local_target" == true ]]; then
+      bash -c "$qga_cmd"
+      exit_code=$?
+    else
+      command=(ssh -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+      [[ -n "$identity" ]] && command+=( -o IdentitiesOnly=yes -i "$identity" )
+      command+=( -p "$port" "$user@$host" "$qga_cmd" )
+      "${command[@]}"
+      exit_code=$?
+    fi
+  else
+    # vm-ssh or external over SSH
+    if [[ "$user" == root ]]; then
+      remote_shell="bash -s"
+    else
+      remote_shell="sudo -n bash -s"
+    fi
+    command=(ssh -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+    [[ -n "$identity" ]] && command+=( -o IdentitiesOnly=yes -i "$identity" )
+    command+=( -p "$port" "$user@$host" "$remote_shell" )
+    "${command[@]}" <<< "$repair_script"
+    exit_code=$?
+  fi
+  if cancel_requested "$unit"; then
+    UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." || return 1
+    return 130
+  fi
+  if [[ "$exit_code" -eq 0 ]]; then
+    complete_job_progress "$unit" "$label completed"
+    UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" completed "$started" "$(now)" 0 "$label completed" || return 1
+  else
+    UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" failed "$started" "$(now)" "$exit_code" "$label failed" || return 1
+  fi
+  return "$exit_code"
+}
+
 run_check_job() {
   local unit="$1" target="$2" cli="$3" mode="$4" file started exit_code lock_file interactive
   valid_unit "$unit" || return 2
@@ -2517,6 +2789,14 @@ case "${1:-}" in
   run-reboot)
     [[ $# -eq 9 ]] || { usage >&2; exit 2; }
     run_reboot_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"
+    ;;
+  start-repair)
+    [[ $# -eq 9 ]] || { usage >&2; exit 2; }
+    start_repair_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"
+    ;;
+  run-repair)
+    [[ $# -eq 10 ]] || { usage >&2; exit 2; }
+    run_repair_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}"
     ;;
   attach)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }

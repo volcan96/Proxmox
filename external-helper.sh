@@ -90,7 +90,7 @@ apt_refresh() {
     printf 'external-helper: apt refresh requires root\n' >&2
     return 70
   }
-  DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1
+  DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 >/dev/null 2>&1
 }
 
 dnf_status() {
@@ -103,21 +103,23 @@ dnf_status() {
 
 update_apt() {
   if [ "${UU_EFFECTIVE_HEADLESS:-false}" = true ]; then
-    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update
+    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -o DPkg::Lock::Timeout=60
     DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get \
+      -o DPkg::Lock::Timeout=60 \
       -o Dpkg::Options::=--force-confdef \
       -o Dpkg::Options::=--force-confold \
       dist-upgrade -y
-    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get --purge autoremove -y
-    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get autoclean -y
+    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -o DPkg::Lock::Timeout=60 --purge autoremove -y
+    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -o DPkg::Lock::Timeout=60 autoclean -y
   else
-    /usr/bin/apt-get update
+    /usr/bin/apt-get update -o DPkg::Lock::Timeout=60
     /usr/bin/apt-get \
+      -o DPkg::Lock::Timeout=60 \
       -o Dpkg::Options::=--force-confdef \
       -o Dpkg::Options::=--force-confold \
       dist-upgrade -y
-    /usr/bin/apt-get --purge autoremove -y
-    /usr/bin/apt-get autoclean -y
+    /usr/bin/apt-get -o DPkg::Lock::Timeout=60 --purge autoremove -y
+    /usr/bin/apt-get -o DPkg::Lock::Timeout=60 autoclean -y
   fi
 }
 

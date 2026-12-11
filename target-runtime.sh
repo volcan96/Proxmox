@@ -57,7 +57,7 @@ RUN_SSH_COMMAND() {
   local host="$1" port="$2" user="$3"
   shift 3
   local identity_file="${RUN_SSH_IDENTITY_FILE:-}"
-  local -a ssh_options=(-q -o BatchMode=yes -o ConnectTimeout=5)
+  local -a ssh_options=(-q -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
   if [[ -n "$identity_file" ]]; then
     ssh_options+=(-o IdentitiesOnly=yes -i "$identity_file")
   fi
@@ -65,20 +65,41 @@ RUN_SSH_COMMAND() {
 }
 
 REFRESH_APT_PACKAGE_LISTS() {
-  local refresh_output refresh_rc attempt=1
+  local refresh_output refresh_rc lock_attempt=1 dns_attempt=1 clock_retried=0 _apt_had_xtrace=false
+  local -a extra_opts=()
   while :; do
+    _apt_had_xtrace=false
+    if [[ $- == *x* ]]; then
+      _apt_had_xtrace=true
+      set +x
+    fi
+    refresh_rc=0
     refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
-      env DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1)
-    refresh_rc=$?
+      env DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 "${extra_opts[@]}" 2>&1) || refresh_rc=$?
+    [[ "$_apt_had_xtrace" == true ]] && set -x
     if [[ "$refresh_rc" -eq 0 ]]; then
       [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
         printf '%s\n' "$refresh_output"
       return 0
     fi
     case "$refresh_output" in
-      *"Could not get lock"*|*"Unable to acquire"*|*"is held by process"*|*"Temporary failure resolving"*|*"Could not resolve"*)
-        if [[ "$attempt" -lt 3 ]]; then
-          attempt=$((attempt + 1))
+      *"is not valid yet"*)
+        if [[ "$clock_retried" -eq 0 ]]; then
+          clock_retried=1
+          extra_opts=(-o Acquire::Max-FutureTime=900)
+          continue
+        fi
+        ;;
+      *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*)
+        if [[ "$lock_attempt" -lt 12 ]]; then
+          lock_attempt=$((lock_attempt + 1))
+          sleep 5
+          continue
+        fi
+        ;;
+      *"Temporary failure resolving"*|*"Could not resolve"*)
+        if [[ "$dns_attempt" -lt 3 ]]; then
+          dns_attempt=$((dns_attempt + 1))
           sleep 5
           continue
         fi
@@ -188,10 +209,12 @@ APT_COUNT_REMOTE_COMMAND() {
     # APT metadata refresh needs write access to /var/lib/apt/lists.  Keep
     # non-root SSH users fail-closed unless their existing non-interactive
     # sudo policy explicitly permits apt-get update.  Wait on APT/dpkg locks
-    # and retry transient post-boot lock or DNS errors, surfacing concise
-    # stderr diagnostics on final failure without polluting stdout.
+    # (including /var/lib/apt/lists/lock, which DPkg::Lock::Timeout does not
+    # cover), tolerate bounded post-boot clock skew via Max-FutureTime, and
+    # retry transient post-boot DNS errors, surfacing concise stderr
+    # diagnostics on final failure without polluting stdout.
     # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-    refresh_command='_uu_a=1; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"Could not get lock"*|*"Unable to acquire"*|*"is held by process"*|*"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_a" -lt 3 ]; then _uu_a=$((_uu_a + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
+    refresh_command='_uu_la=1; _uu_da=1; _uu_clk=0; _uu_extra=""; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"is not valid yet"*) if [ "$_uu_clk" -eq 0 ]; then _uu_clk=1; _uu_extra="-o Acquire::Max-FutureTime=900"; continue; fi ;; *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*) if [ "$_uu_la" -lt 12 ]; then _uu_la=$((_uu_la + 1)); sleep 5; continue; fi ;; *"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_da" -lt 3 ]; then _uu_da=$((_uu_da + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
   fi
   if [[ ! -f "$shell_script" ]]; then
     python_encoded=$(base64 -w0 "$python_script") || return 1

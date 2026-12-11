@@ -635,9 +635,12 @@ MARK_PACKAGE_DATA_MUTATION_COMPLETE() {
 
 # shellcheck disable=SC2329
 CLEAR_PACKAGE_MUTATION_RESERVATIONS() {
-  local entry target_id target_type target_node
+  local entry target_id target_type target_node key
+  declare -p PACKAGE_MUTATION_OPERATIONS >/dev/null 2>&1 || return 0
   for entry in "${PACKAGE_MUTATION_TARGETS[@]}"; do
     IFS='|' read -r target_id target_type target_node <<< "$entry"
+    key="$target_id|$target_type|$target_node"
+    [[ -n "${PACKAGE_MUTATION_OPERATIONS[$key]+set}" ]] || continue
     MARK_PACKAGE_DATA_MUTATION_COMPLETE "$target_id" "$target_type" "$target_node" || true
   done
 }
@@ -795,15 +798,23 @@ DPKG_REPAIR_RUN_QGA() {
 }
 
 DPKG_REPAIR_PREPARE() {
-  local key="$1" label="$2" runner="$3" audit_output audit_rc
+  local key="$1" label="$2" runner="$3" audit_output audit_rc _dpkg_had_xtrace=false
   shift 3
   DPKG_REPAIR_ERROR=""
   [[ "${APT_AUTO_REPAIR_DPKG:-false}" == true ]] || return 0
   [[ -n "${DPKG_REPAIR_CHECKED[$key]+set}" ]] && return 0
   DPKG_REPAIR_CHECKED["$key"]=true
 
+  # Suppress bash xtrace while capturing stderr from the audit runner so
+  # DEBUG=true trace lines (++ ...) are never mistaken for dpkg --audit output.
+  _dpkg_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _dpkg_had_xtrace=true
+    set +x
+  fi
   audit_rc=0
   audit_output=$("$runner" audit "$@" 2>&1) || audit_rc=$?
+  [[ "$_dpkg_had_xtrace" == true ]] && set -x
   if [[ "$audit_rc" -ne 0 ]]; then
     # An unavailable read-only probe is not proof of a broken dpkg state.
     # Leave the normal APT error handling in charge and never repair blindly.
@@ -824,8 +835,14 @@ DPKG_REPAIR_PREPARE() {
     return 1
   fi
 
+  _dpkg_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _dpkg_had_xtrace=true
+    set +x
+  fi
   audit_rc=0
   audit_output=$("$runner" audit "$@" 2>&1) || audit_rc=$?
+  [[ "$_dpkg_had_xtrace" == true ]] && set -x
   if [[ "$audit_rc" -ne 0 || -n "${audit_output//[[:space:]]/}" ]]; then
     DPKG_REPAIR_ERROR="DPKG_REPAIR_FAILED"
     printf '%s: %s (dpkg audit still reports an interrupted state)\n' \
@@ -2623,6 +2640,9 @@ UPDATE_HOST () {
   elif [[ "${UU_NONINTERACTIVE:-false}" == true ]]; then
     remote_update_env+='UU_NONINTERACTIVE=true '
   fi
+  if [[ "${UU_DEFER_UPDATE_MAIL:-false}" == true ]]; then
+    remote_update_env+='UU_DEFER_UPDATE_MAIL=true '
+  fi
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
     remote_workspace="/tmp/ultimate-updater-update-node-$$-$RANDOM-$RANDOM"
     remote_job_unit="ultimate-updater-update-node-${HOST_NODE:-remote}-$$-$RANDOM"
@@ -3076,9 +3096,9 @@ UPDATE_CONTAINER () {
     if pct exec "$CONTAINER" -- bash -c "grep -rnw /etc/apt -e unifi >/dev/null 2>&1"; then
       UNIFI="true"
       # --allow-releaseinfo-change needed because Unifi regularly changes repository metadata between versions
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update --allow-releaseinfo-change" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 --allow-releaseinfo-change" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     else
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     fi
     if [[ $ERROR_CODE != "" ]]; then return; fi
 
@@ -3609,7 +3629,7 @@ UPDATE_VM () {
           fi
         fi
         echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
-        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
         local vm_apt_upgrade
@@ -3740,7 +3760,16 @@ UPDATE_VM_QEMU () {
         return
       fi
       echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
-      RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
+      RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y" || {
+        if [[ "$QEMU_EXEC_OUTPUT" == *"is not valid yet"* ]]; then
+          RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Max-FutureTime=900"
+        elif [[ "$QEMU_EXEC_OUTPUT" == *"Could not get lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to acquire"* || "$QEMU_EXEC_OUTPUT" == *"is held by process"* ]]; then
+          sleep 10
+          RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60"
+        else
+          false
+        fi
+      } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
       local vm_apt_upgrade
@@ -4203,7 +4232,7 @@ EXIT () {
     exit
   # Update Finish
   elif [[ "$EXIT_CODE" == "$warning_rc" ]]; then
-    if [[ "${SELF_UPDATE_RUN:-false}" != true &&
+    if [[ "$RICM" != true && "${SELF_UPDATE_RUN:-false}" != true &&
       "${UU_DEFER_UPDATE_MAIL:-false}" != true ]] &&
       declare -f STATUS_MODEL_SEND_APPRISE_UPDATE_NOTIFICATION >/dev/null 2>&1; then
       STATUS_MODEL_SEND_APPRISE_UPDATE_NOTIFICATION "$LOCAL_FILES/status.json" \
@@ -4216,7 +4245,7 @@ EXIT () {
       echo -e "${OR:-}⏭ Update skipped; no package mutation was required.${CL:-}\n"
     fi
   elif [[ "$EXIT_CODE" == 0 ]]; then
-    if [[ "${SELF_UPDATE_RUN:-false}" != true &&
+    if [[ "$RICM" != true && "${SELF_UPDATE_RUN:-false}" != true &&
       "${UU_DEFER_UPDATE_MAIL:-false}" != true ]] &&
       declare -f STATUS_MODEL_SEND_APPRISE_UPDATE_NOTIFICATION >/dev/null 2>&1; then
       STATUS_MODEL_SEND_APPRISE_UPDATE_NOTIFICATION "$LOCAL_FILES/status.json" \
@@ -4237,7 +4266,7 @@ EXIT () {
               STATUS_MODEL_SEND_TEXT_MAIL "Ultimate Updater summary - $HOSTNAME" "$EMAIL_SENDER" "$EMAIL_USER" 2>/dev/null || true
           else
             UPDATE_MAIL_BODY |
-              sed -r -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
+              LC_ALL=C sed -r -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
               -e "s/\[[0-9]{1,3}(;[0-9]{1,3})*m//g" |
               mail -a 'Content-Type: text/plain; charset=UTF-8' -a 'Content-Transfer-Encoding: 8bit' -r "$EMAIL_SENDER" -s "Ultimate Updater summary - $HOSTNAME" "$EMAIL_USER" 2>/dev/null || true
           fi
@@ -4256,7 +4285,7 @@ EXIT () {
                 STATUS_MODEL_SEND_TEXT_MAIL "Ultimate Updater" "$EMAIL_SENDER" "$EMAIL_USER" 2>/dev/null || true
             else
               UPDATE_MAIL_BODY |
-                sed -r -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
+                LC_ALL=C sed -r -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
               -e "s/\[[0-9]{1,3}(;[0-9]{1,3})*m//g" |
                 mail -a 'Content-Type: text/plain; charset=UTF-8' -a 'Content-Transfer-Encoding: 8bit' -r "$EMAIL_SENDER" -s "Ultimate Updater" "$EMAIL_USER" 2>/dev/null || true
             fi
@@ -4266,7 +4295,7 @@ EXIT () {
     fi
   else
   # Update Error
-    if [[ "${SELF_UPDATE_RUN:-false}" != true &&
+    if [[ "$RICM" != true && "${SELF_UPDATE_RUN:-false}" != true &&
       "${UU_DEFER_UPDATE_MAIL:-false}" != true ]] &&
       declare -f STATUS_MODEL_SEND_APPRISE_UPDATE_NOTIFICATION >/dev/null 2>&1; then
       STATUS_MODEL_SEND_APPRISE_UPDATE_NOTIFICATION "$LOCAL_FILES/status.json" \
@@ -4279,15 +4308,15 @@ EXIT () {
       if [[ "${NON_UPDATE_COMMAND:-false}" != true && "${SELF_UPDATE_RUN:-false}" != true && "${UU_DEFER_UPDATE_MAIL:-false}" != true ]]; then
         if declare -f STATUS_MODEL_SEND_HTML_MAIL >/dev/null 2>&1; then
           UPDATE_MAIL_BODY |
-            STATUS_MODEL_SEND_HTML_MAIL "Ultimate Updater summary - $HOSTNAME" "$EMAIL_SENDER" "$EMAIL_USER" 2>/dev/null
+            STATUS_MODEL_SEND_HTML_MAIL "Ultimate Updater summary - $HOSTNAME" "$EMAIL_SENDER" "$EMAIL_USER" 2>/dev/null || true
         elif declare -f STATUS_MODEL_SEND_TEXT_MAIL >/dev/null 2>&1; then
           UPDATE_MAIL_BODY |
-            STATUS_MODEL_SEND_TEXT_MAIL "Ultimate Updater summary - $HOSTNAME" "$EMAIL_SENDER" "$EMAIL_USER" 2>/dev/null
+            STATUS_MODEL_SEND_TEXT_MAIL "Ultimate Updater summary - $HOSTNAME" "$EMAIL_SENDER" "$EMAIL_USER" 2>/dev/null || true
         else
           UPDATE_MAIL_BODY |
-            sed -r -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
+            LC_ALL=C sed -r -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
               -e "s/\[[0-9]{1,3}(;[0-9]{1,3})*m//g" |
-            mail -a 'Content-Type: text/plain; charset=UTF-8' -a 'Content-Transfer-Encoding: 8bit' -r "$EMAIL_SENDER" -s "Ultimate Updater summary - $HOSTNAME" "$EMAIL_USER" 2>/dev/null
+            mail -a 'Content-Type: text/plain; charset=UTF-8' -a 'Content-Transfer-Encoding: 8bit' -r "$EMAIL_SENDER" -s "Ultimate Updater summary - $HOSTNAME" "$EMAIL_USER" 2>/dev/null || true
         fi
       fi
     fi

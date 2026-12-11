@@ -35,7 +35,7 @@ else
   RUN_SSH_COMMAND() {
     local host="$1" port="$2" user="$3"
     shift 3
-    ssh -q -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$user@$host" "$@"
+    ssh -q -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -p "$port" "$user@$host" "$@"
   }
   CLASSIFY_SSH_EXIT() {
     case "$1" in
@@ -382,7 +382,9 @@ REMOTE_UPDATE
   remote_script=${remote_script//__UU_EFFECTIVE_HEADLESS__/$headless_q}
   remote_script=${remote_script//__UU_API_ACTION__/$api_action_q}
   remote_script=${remote_script//__UU_API_REBOOT_ALLOWED__/$api_reboot_allowed_q}
-  RUN_SSH_IDENTITY_FILE="$EXTERNAL_IDENTITY_FILE" RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$remote_script"
+  local update_timeout="${UU_EXTERNAL_UPDATE_TIMEOUT:-${UU_SSH_COMMAND_TIMEOUT:-3600}}"
+  RUN_SSH_IDENTITY_FILE="$EXTERNAL_IDENTITY_FILE" UU_SSH_COMMAND_TIMEOUT="$update_timeout" \
+    RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$remote_script"
 }
 
 update_target() {

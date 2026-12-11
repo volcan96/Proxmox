@@ -193,8 +193,16 @@ WEB_UI_TRUSTED_AUTH_ASSERTION_FILE_ENV = "WEB_UI_TRUSTED_AUTH_ASSERTION_FILE"
 WEB_UI_TRUSTED_AUTH_DEFAULT_IDENTITY_HEADER = "Remote-User"
 WEB_UI_TRUSTED_AUTH_ASSERTION_HEADER = "X-UU-Gateway-Assertion"
 TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-JOB_RE = re.compile(r"^ultimate-updater-(?:update|check|reboot)-[A-Za-z0-9_.-]+$")
+JOB_RE = re.compile(r"^ultimate-updater-(?:update|check|reboot|repair)-[A-Za-z0-9_.-]+$")
 API_JOB_RE = JOB_RE
+REPAIR_ACTIONS = {
+    "full-repair": "Full APT/dpkg repair",
+    "dpkg-configure": "Finish interrupted dpkg (dpkg --configure -a)",
+    "apt-fix-broken": "Fix broken dependencies (apt-get -f install)",
+    "clear-apt-locks": "Clear stale APT/dpkg locks (safe check)",
+    "apt-refresh-clock": "Refresh APT lists (clock-skew safe)",
+    "apt-clean": "Clean APT cache & autoremove",
+}
 HOST_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 REALM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
@@ -1210,6 +1218,7 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
   <div id="external-settings-modal" class="modal-backdrop" role="dialog" aria-modal="true"><form id="external-settings-form" class="modal"><div style="display:flex;align-items:center;gap:10px"><h3>External settings</h3><button type="button" class="modal-close" id="external-settings-close">Close</button></div><p class="hint">These settings are stored on this external system.</p><input type="hidden" name="target"><label>Only check filter<input name="ONLY_UPDATE_CHECK"></label><label>Exclude check filter<input name="EXCLUDE_UPDATE_CHECK"></label><label>Only update filter<input name="ONLY"></label><label>Exclude update filter<input name="EXCLUDE"></label><div class="form-actions"><button type="submit" class="primary">Save external settings</button></div><div id="external-settings-message" class="management-message" role="status"></div></form></div>
   <div id="internal-ssh-modal" class="modal-backdrop" role="dialog" aria-modal="true"><form id="internal-ssh-form" class="modal"><div style="display:flex;align-items:center;gap:10px"><h3 id="internal-ssh-title">Internal SSH settings</h3><button type="button" class="modal-close" id="internal-ssh-close">Close</button></div><p class="hint">Use custom SSH settings for this system. Without an override, Ultimate Updater uses the existing connection settings.</p><input type="hidden" name="kind"><input type="hidden" name="id"><label id="internal-ssh-target-picker">Select target<select name="target_choice"></select></label><div id="internal-ssh-target-summary" class="internal-ssh-target-summary" hidden><strong>Target</strong><span></span></div><label>Host / Address<input name="host" required></label><label>User<input name="user" value="root" required></label><label>Port<input name="port" type="number" min="1" max="65535" value="22" required></label><label>Identity file (optional)<input name="identity_file" placeholder="/root/.ssh/key"></label><label class="ssh-enabled-field"><input name="enabled" type="checkbox" checked><span>Use custom SSH settings</span></label><div class="form-actions"><button type="submit" class="primary" id="internal-ssh-save">Save SSH settings</button><button type="button" id="internal-ssh-remove">Remove override</button></div><div id="internal-ssh-form-message" class="management-message" role="status"></div></form></div>
   <div id="updater-version-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="updater-version-title"><section class="modal version-dialog"><div class="version-dialog-header"><div class="version-dialog-brand"><img src="/assets/ultimate-updater-icon.png" alt="" aria-hidden="true"><h3 id="updater-version-title">PorkMox Updater version</h3></div><button type="button" class="modal-close" id="updater-version-close">Close</button></div><div id="updater-version-content"><p class="hint">Loading version information…</p></div><div class="form-actions"><button type="button" id="updater-version-check">Check again</button><button type="button" class="primary" id="updater-version-update">Update now</button></div><div id="updater-version-message" class="management-message" role="status"></div><footer class="version-dialog-footer"><a href="https://github.com/volcan96/Proxmox" target="_blank" rel="noopener noreferrer">GitHub · volcan96/Proxmox</a></footer></section></div>
+  <div id="repair-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="repair-modal-title"><form id="repair-form" class="modal repair-dialog"><div class="repair-dialog-header"><div><h3 id="repair-modal-title">Repair &amp; CLI fixes</h3><p id="repair-modal-target" class="hint"></p></div><button type="button" class="modal-close" id="repair-modal-close">Close</button></div><div id="repair-modal-error" class="repair-error-callout" hidden></div><div id="repair-options-list" class="repair-options-list" role="radiogroup" aria-label="Select a repair action"></div><div class="form-actions"><button type="submit" class="primary" id="repair-run-btn">Run repair</button><button type="button" id="repair-cancel-btn">Cancel</button></div><div id="repair-modal-message" class="management-message" role="status"></div></form></div>
   <script>
     const labels={ok:['Healthy','good'],updates_available:['Updates available','warn'],offline:['Offline','bad'],unsupported:['Unsupported','neutral'],not_checked:['Not checked','neutral'],error:['Error','bad']};
     const text=(v,f='Unknown')=>v===null||v===undefined||v===''?f:String(v); const esc=v=>text(v,'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1319,9 +1328,20 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function closeDetails(){const n=document.getElementById('details');openDetailId=null;n.hidden=true;n.replaceChildren()}
     function rebootTargetSupported(t){return ['host','lxc','vm'].includes(t.type)&&t.reboot_required===true}
     function rebootTargetBlocked(t){return running(t.id)||running(t.node||'')||t.reachable!==true||t.check_status==='offline'}
+    const REPAIR_OPTIONS=[{id:'full-repair',label:'Full APT / dpkg repair',desc:'Safely clears stale unheld locks, finishes interrupted dpkg, fixes broken dependencies, and refreshes APT lists.',cmd:'safe lock check → dpkg --configure -a → apt-get -f install -y → apt-get update'},{id:'dpkg-configure',label:'Finish interrupted dpkg',desc:'Completes packages left half-configured after an interrupted update or reboot.',cmd:'dpkg --configure -a --force-confdef --force-confold'},{id:'apt-fix-broken',label:'Fix broken dependencies',desc:'Resolves unmet package dependencies and repairs half-installed packages.',cmd:'apt-get -o DPkg::Lock::Timeout=60 -f install -y'},{id:'clear-apt-locks',label:'Clear stale APT / dpkg locks',desc:'Checks lock files with fuser/lsof/flock; aborts if held by an active process, removes stale locks only, then runs dpkg --configure -a.',cmd:'safe check & remove unheld /var/lib/{dpkg,apt}/*lock → dpkg --configure -a'},{id:'apt-refresh-clock',label:'Refresh APT lists (clock-skew safe)',desc:'Updates package indexes with lock wait and 15-minute clock-skew tolerance.',cmd:'apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Max-FutureTime=900'},{id:'apt-clean',label:'Clean APT cache & autoremove',desc:'Clears cached .deb archives to free disk space and removes orphaned packages.',cmd:'apt-get clean && apt-get --purge autoremove -y && apt-get autoclean -y'}];
+    function repairTargetSupported(t){return Boolean(t&&['host','lxc','vm','external'].includes(t.type)&&!isWindowsTarget(t))}
+    function repairTargetBlocked(t){return !t||running(t.id)||t.check_status==='offline'}
+    let activeRepairTarget=null;
+    function closeRepairModal(){const modal=document.getElementById('repair-modal');if(modal)modal.classList.remove('open');activeRepairTarget=null}
+    function openRepairModal(t){if(!repairTargetSupported(t))return;const modal=document.getElementById('repair-modal'),targetLabel=document.getElementById('repair-modal-target'),errorBox=document.getElementById('repair-modal-error'),list=document.getElementById('repair-options-list'),msg=document.getElementById('repair-modal-message'),runBtn=document.getElementById('repair-run-btn');if(!modal||!list)return;activeRepairTarget=t;if(targetLabel)targetLabel.textContent=`${friendlyType(t)} · ${friendlyTarget(t)}${t.node&&t.type!=='host'?` (on ${t.node})`:''}`;const [errText]=detailError(t),hasErr=t.check_status==='error'||Boolean(t.error);if(errorBox){if(hasErr&&errText&&errText!=='No recorded error'){errorBox.hidden=false;errorBox.innerHTML=`<strong>Current recorded error</strong><span>${esc(errText)}</span>`}else{errorBox.hidden=true;errorBox.replaceChildren()}}const defaultAction=/lock|frontend/i.test(errText||'')?'clear-apt-locks':/not valid yet|clock/i.test(errText||'')?'apt-refresh-clock':/dpkg|configure|audit/i.test(errText||'')?'dpkg-configure':'full-repair';list.replaceChildren();REPAIR_OPTIONS.forEach(opt=>{const label=document.createElement('label');label.className='repair-option';label.innerHTML=`<input type="radio" name="repair_action" value="${esc(opt.id)}"${opt.id===defaultAction?' checked':''}><span class="repair-option-body"><strong>${esc(opt.label)}</strong><span class="repair-option-desc">${esc(opt.desc)}</span><code class="repair-option-cmd">${esc(opt.cmd)}</code></span>`;list.appendChild(label)});if(msg){msg.className='management-message';msg.textContent=repairTargetBlocked(t)?(t.check_status==='offline'?'This target is currently offline.':'A job is already running for this target.'):''}if(runBtn)runBtn.disabled=repairTargetBlocked(t);modal.classList.add('open')}
+    async function runTargetRepair(t,actionId,triggerBtn=null){if(!repairTargetSupported(t)||repairTargetBlocked(t))return false;const opt=REPAIR_OPTIONS.find(item=>item.id===actionId);if(!opt)return false;const label=t.type==='host'?`node ${friendlyTarget(t)}`:friendlyTarget(t);if(!confirm(`Run "${opt.label}" on ${label}?\n\nCommand: ${opt.cmd}\n\nLive output will appear in the Jobs section.`))return false;if(triggerBtn)triggerBtn.disabled=true;try{const result=await api(`/api/targets/${encodeURIComponent(t.id)}/repair`,{method:'POST',body:JSON.stringify({action:actionId})});notice(result.message||`${opt.label} started.`);closeRepairModal();jobsUserCollapsed=false;jobsExpanded=true;await loadJobs();await loadStatus();document.getElementById('jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'});return true}catch(error){const modal=document.getElementById('repair-modal'),msg=document.getElementById('repair-modal-message');if(modal?.classList.contains('open')&&msg){msg.className='management-message error';msg.textContent=error.message||'Repair job could not be started.'}notice(error.message||'Repair job could not be started.',true);return false}finally{if(triggerBtn&&triggerBtn.isConnected)triggerBtn.disabled=false}}
+    document.getElementById('repair-modal-close')?.addEventListener('click',closeRepairModal);
+    document.getElementById('repair-cancel-btn')?.addEventListener('click',closeRepairModal);
+    document.getElementById('repair-modal')?.addEventListener('click',event=>{if(event.target.id==='repair-modal')closeRepairModal()});
+    document.getElementById('repair-form')?.addEventListener('submit',async event=>{event.preventDefault();if(!activeRepairTarget)return;const selected=event.currentTarget.querySelector('input[name="repair_action"]:checked')?.value||'full-repair';await runTargetRepair(activeRepairTarget,selected,document.getElementById('repair-run-btn'))});
     async function rebootTarget(t){if(!rebootTargetSupported(t)||rebootTargetBlocked(t))return;const label=t.type==='host'?`node ${friendlyTarget(t)}`:`${t.type==='lxc'?'CT':'VM'} ${t.id} · ${friendlyTarget(t)}`;if(t.type==='host'){if(!confirm(`Reboot ${label}?\n\nRunning guests on this node may be affected.`))return;if(!confirm('Confirm node reboot\n\nThis will reboot the entire Proxmox node.'))return}else if(!confirm(`Reboot ${label} now?\n\nThe system will be restarted.`))return;const button=document.querySelector('[data-reboot-target]');if(button)button.disabled=true;try{const result=await api(`/api/targets/${encodeURIComponent(t.id)}/reboot`,{method:'POST',body:'{}'});notice(result.message||'Reboot initiated.');await loadJobs();await loadStatus()}catch(error){notice(error.message||'Reboot could not be started.',true)}finally{if(button&&document.body.contains(button))button.disabled=false}}
     async function refreshWindowsHistory(t){if(!isWindowsTarget(t)||!t.id)return;const metadata=t.windows_update;if(metadata&&Array.isArray(metadata.history)&&metadata.queried_at){const age=Date.now()-Date.parse(metadata.queried_at);if(Number.isFinite(age)&&age<300000)return}try{await api(`/api/windows-history/${encodeURIComponent(t.id)}/refresh`,{method:'POST',body:'{}'});notice('Windows Update history refresh started.');setTimeout(()=>loadStatus(),1500)}catch(error){if(error?.code!=='JOB_ALREADY_RUNNING')notice(error.message||'Windows Update history is currently unavailable.',true)}}
-    function renderDetails(t){const n=document.getElementById('details');if(openDetailId===t.id){closeDetails();return}const [errorText,errorTone]=detailError(t),hasError=t.check_status==='error'||Boolean(t.error),clearErrorAction=hasError?`<div class="error-detail-action"><button type="button" class="danger clear-errors-btn" data-clear-target-error="${esc(t.id)}">Clear error</button></div>`:'',rebootAction=rebootTargetSupported(t)?`<button type="button" class="danger" data-reboot-target="${esc(t.id)}" ${rebootTargetBlocked(t)?'disabled':''}>Reboot now</button>`:'',rebootDetail=['host','lxc','vm'].includes(t.type)?`<div><span>Reboot required</span><strong class="${t.reboot_required===true?'reboot-required':''}">${t.reboot_required===null?'Unknown':t.reboot_required?'Yes':'No'}</strong>${rebootAction?`<div class="reboot-detail-action">${rebootAction}</div>`:''}</div>`:'',backup=t.type==='external'&&t.backup_status?text(t.backup_status.status,'Unknown'):'Not applicable';openDetailId=t.id;n.hidden=false;n.innerHTML=`<div class="details-heading"><h3>${esc(friendlyTarget(t))}</h3><button type="button" class="details-close">Close details</button></div><div class="detail-sections"><section><h4>System</h4><div class="detail-grid"><div><span>Type</span><strong>${esc(friendlyType(t))}</strong></div><div><span>Node</span><strong>${esc(t.node||'Not assigned')}</strong></div><div><span>Transport</span><strong>${esc(t.transport)}</strong></div><div><span>Operating system</span><strong>${esc(osDetailName(t))}</strong></div></div></section><section><h4>Updates</h4><div class="detail-grid"><div><span>Updater</span><strong>${esc(t.updater)}</strong></div>${updateFields(t)}${rebootDetail}</div></section>${windowsUpdateSection(t)}<section><h4>Status</h4><div class="detail-grid"><div><span>Check status</span><strong>${statusTone(t)}</strong></div><div><span>Last check</span><strong>${esc(date(t.last_check))}</strong></div><div><span>Last update</span><strong>${esc(t.last_update&&t.last_update.status)}</strong></div><div><span>Backup safety</span><strong>${esc(backup)}</strong></div><div><span>Error</span><strong class="error-text ${errorTone}">${esc(errorText)}</strong>${clearErrorAction}</div></div></section></div>`;n.querySelector('.details-close').onclick=closeDetails;if(rebootAction)n.querySelector('[data-reboot-target]').onclick=()=>rebootTarget(t);if(clearErrorAction)n.querySelector('[data-clear-target-error]').onclick=event=>clearTargetErrors(t.id,event.currentTarget);n.scrollIntoView({behavior:'smooth',block:'nearest'});refreshWindowsHistory(t)}
+    function renderDetails(t){const n=document.getElementById('details');if(openDetailId===t.id){closeDetails();return}const [errorText,errorTone]=detailError(t),hasError=t.check_status==='error'||Boolean(t.error),clearErrorAction=hasError?`<div class="error-detail-action"><button type="button" class="danger clear-errors-btn" data-clear-target-error="${esc(t.id)}">Clear error</button></div>`:'',rebootAction=rebootTargetSupported(t)?`<button type="button" class="danger" data-reboot-target="${esc(t.id)}" ${rebootTargetBlocked(t)?'disabled':''}>Reboot now</button>`:'',rebootDetail=['host','lxc','vm'].includes(t.type)?`<div><span>Reboot required</span><strong class="${t.reboot_required===true?'reboot-required':''}">${t.reboot_required===null?'Unknown':t.reboot_required?'Yes':'No'}</strong>${rebootAction?`<div class="reboot-detail-action">${rebootAction}</div>`:''}</div>`:'',backup=t.type==='external'&&t.backup_status?text(t.backup_status.status,'Unknown'):'Not applicable',repairSection=repairTargetSupported(t)?`<section class="repair-detail-section"><h4>System repair &amp; CLI fixes</h4><p class="hint">Run safe APT/dpkg repair commands directly on ${esc(friendlyTarget(t))} to recover from broken packages, interrupted installs, stale locks, or clock skew.</p><div class="repair-quick-grid">${REPAIR_OPTIONS.map(opt=>`<button type="button" class="repair-quick-btn${opt.id==='full-repair'?' primary':''}" data-repair-action="${esc(opt.id)}" title="${esc(opt.cmd)}" ${repairTargetBlocked(t)?'disabled':''}>${esc(opt.label)}</button>`).join('')}</div></section>`:'';openDetailId=t.id;n.hidden=false;n.innerHTML=`<div class="details-heading"><h3>${esc(friendlyTarget(t))}</h3><button type="button" class="details-close">Close details</button></div><div class="detail-sections"><section><h4>System</h4><div class="detail-grid"><div><span>Type</span><strong>${esc(friendlyType(t))}</strong></div><div><span>Node</span><strong>${esc(t.node||'Not assigned')}</strong></div><div><span>Transport</span><strong>${esc(t.transport)}</strong></div><div><span>Operating system</span><strong>${esc(osDetailName(t))}</strong></div></div></section><section><h4>Updates</h4><div class="detail-grid"><div><span>Updater</span><strong>${esc(t.updater)}</strong></div>${updateFields(t)}${rebootDetail}</div></section>${windowsUpdateSection(t)}<section><h4>Status</h4><div class="detail-grid"><div><span>Check status</span><strong>${statusTone(t)}</strong></div><div><span>Last check</span><strong>${esc(date(t.last_check))}</strong></div><div><span>Last update</span><strong>${esc(t.last_update&&t.last_update.status)}</strong></div><div><span>Backup safety</span><strong>${esc(backup)}</strong></div><div><span>Error</span><strong class="error-text ${errorTone}">${esc(errorText)}</strong>${clearErrorAction}</div></div></section>${repairSection}</div>`;n.querySelector('.details-close').onclick=closeDetails;if(rebootAction)n.querySelector('[data-reboot-target]').onclick=()=>rebootTarget(t);if(clearErrorAction)n.querySelector('[data-clear-target-error]').onclick=event=>clearTargetErrors(t.id,event.currentTarget);n.querySelectorAll('[data-repair-action]').forEach(btn=>btn.addEventListener('click',event=>runTargetRepair(t,btn.dataset.repairAction,event.currentTarget)));n.scrollIntoView({behavior:'smooth',block:'nearest'});refreshWindowsHistory(t)}
     function guestIdentity(t){return esc(friendlyTarget(t))}
     function toggleGroup(key){if(openNodes.has(key))openNodes.clear();else{openNodes.clear();openNodes.add(key)}render(currentStatus)}
     async function nodeAction(node,update=false,target=null){const key=`${update?'update':'check'}:${node}`,button=document.querySelector(`[data-node-action="${CSS.escape(key)}"]`);if(button?.disabled)return;const gate=update&&target?updateGate(target):{enabled:true,warning:null};if(update&&!gate.enabled)return;if(update&&!confirm(`${gate.warning?`${gate.warning}\n\n`:''}Update ${node.replace(/^host:/,'')}?\n\nOnly this Proxmox node will be updated. LXCs and VMs are not updated.`))return;document.querySelectorAll(`[data-node="${CSS.escape(node)}"]`).forEach(item=>{item.disabled=true});try{const d=await api(`/api/${update?'update-node':'check-node'}/${encodeURIComponent(node)}`,{method:'POST',body:'{}'});notice(d.message||'Action accepted.');jobsUserCollapsed=false;jobsExpanded=true;await loadStatus();await loadJobs();document.getElementById('jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(error){notice(error.message,true)}finally{document.querySelectorAll(`[data-node="${CSS.escape(node)}"]`).forEach(item=>{item.disabled=false})}}
@@ -1341,7 +1361,7 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function renderJobsStable(){const n=document.getElementById('jobs');if(!jobs.length){n.hidden=true;openJobLogId=null;return}if(openJobLogId&&!jobs.some(j=>j.unit===openJobLogId))openJobLogId=null;n.hidden=false;const runningCount=jobs.filter(isActiveJob).length,finishedCount=jobs.length-runningCount;if(runningCount>0&&!jobsUserCollapsed)jobsExpanded=true;let list=n.querySelector('.job-list');if(!list||!n.querySelector('.job-toggle')){n.innerHTML='<div class="section-title"><button class="job-toggle"><span class="chevron" aria-hidden="true"></span><span>Jobs <span class="job-count"></span></span></button><div class="job-header-actions"><span class="job-summary">Server-side state · safe across browser/device changes</span><button type="button" id="jobs-clear-finished" class="job-clear-btn">Clear finished</button><button type="button" id="jobs-clear-all" class="danger job-clear-btn" hidden>Stop &amp; clear all</button></div></div><div class="job-list"></div>';n.querySelector('.job-toggle').addEventListener('click',()=>{jobsExpanded=!jobsExpanded;jobsUserCollapsed=!jobsExpanded;n.classList.toggle('collapsed',!jobsExpanded)});n.querySelector('#jobs-clear-finished').addEventListener('click',event=>clearJobQueue(false,event.currentTarget));n.querySelector('#jobs-clear-all').addEventListener('click',event=>clearJobQueue(true,event.currentTarget));list=n.querySelector('.job-list')}n.classList.toggle('collapsed',!jobsExpanded);n.querySelector('.job-count').textContent=`(${runningCount} running, ${finishedCount} finished)`;const clearFinishedBtn=n.querySelector('#jobs-clear-finished'),clearAllBtn=n.querySelector('#jobs-clear-all');if(clearFinishedBtn)clearFinishedBtn.disabled=finishedCount===0;if(clearAllBtn){clearAllBtn.hidden=runningCount===0;clearAllBtn.disabled=jobs.length===0}const existing=new Map([...list.querySelectorAll('.job')].map(item=>[item.dataset.unit,item]));const seen=new Set();for(const j of jobs){let item=existing.get(j.unit);if(!item){item=document.createElement('div');item.className='job';item.dataset.unit=j.unit;item.innerHTML=`<code></code><span></span><span class="pill"></span><button data-job="${esc(j.unit)}">Show log</button><div class="log" id="log-${esc(j.unit)}" hidden></div>`;const button=item.querySelector('button[data-job]');button.addEventListener('click',async()=>{const unit=button.dataset.job,node=document.getElementById(`log-${unit}`);if(openJobLogId===unit){openJobLogId=null;finalLogLoaded.delete(unit);node.hidden=true;item.querySelector('.log-actions')?.remove();button.textContent='Show log';return}if(openJobLogId&&openJobLogId!==unit){const previous=[...document.querySelectorAll('.job')].find(candidate=>candidate.dataset.unit===openJobLogId);previous?.querySelector('.log-actions')?.remove();const previousLog=previous?.querySelector('.log');if(previousLog)previousLog.hidden=true;const previousButton=previous?.querySelector('button[data-job]');if(previousButton)previousButton.textContent='Show log'}openJobLogId=unit;finalLogLoaded.delete(unit);logAutoFollow=true;logScrollTop=0;node.hidden=false;button.textContent='Hide log';createLogActions(node,unit);const latest=createLogLatest(node,unit);latest.hidden=true;await loadJobLog(unit,node);attachLogScroll(node)});list.appendChild(item)}seen.add(j.unit);item.querySelector('code').textContent=j.unit;item.querySelector('code').title=j.unit;item.querySelector('span').textContent=j.owner_node?`${friendlyJobTarget(j.target)} · ${j.owner_node}`:friendlyJobTarget(j.target);const state=item.querySelector('.pill');state.textContent=j.state==='completed_with_warnings'?'Please check':j.state;state.className=`pill ${j.state==='completed'?'good':j.state==='failed'||j.state==='interrupted'?'bad':'warn'}`;const button=item.querySelector('button[data-job]'),node=item.querySelector('.log'),open=j.unit===openJobLogId;button.textContent=open?'Hide log':'Show log';node.hidden=!open}for(const [unit,item] of existing){if(!seen.has(unit))item.remove()}if(openJobLogId){const job=jobs.find(j=>j.unit===openJobLogId),node=document.getElementById(`log-${openJobLogId}`);if(job&&node){node.hidden=false;loadJobLog(openJobLogId,node).then(()=>{if(openJobLogId===node.id.slice(4))attachLogScroll(node)})}}}
     renderJobs=renderJobsStable;window.renderJobs=renderJobsStable;
     function normalizeJobsHeading(){const toggle=document.querySelector('#jobs .job-toggle'),label=toggle?.querySelector('span:not(.chevron)');if(!label)return;const count=label.querySelector('.job-count');label.textContent='Jobs ';if(count)label.appendChild(count)}
-    function decorateJobRows(){normalizeJobsHeading();const list=document.querySelector('#jobs .job-list');if(!list)return;for(const item of list.querySelectorAll('.job')){const job=jobs.find(candidate=>candidate.unit===item.dataset.unit);if(!job)continue;const active=isActiveJob(job);item.dataset.running=String(active);const target=item.querySelector('span');if(target){const label=job.source==='initial-inventory'?'INITIAL INVENTORY':String(job.type||'update').toUpperCase();target.textContent=`${label} · ${job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target)}`}let progressWrap=item.querySelector('.job-progress');if(active){const progress=jobProgressSummary(job)||{percent:0,total:0,completed:0,label:job.type==='check'?'Running check…':'Running update…',indeterminate:true};if(!progressWrap){progressWrap=document.createElement('div');progressWrap.className='job-progress';progressWrap.innerHTML='<div class="job-progress-head"><span class="job-progress-label"></span><strong class="job-progress-pct"></strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="job-progress-fill"></div></div>';const logNode=item.querySelector('.log');if(logNode)item.insertBefore(progressWrap,logNode);else item.appendChild(progressWrap)}const pLabel=progressWrap.querySelector('.job-progress-label'),pPct=progressWrap.querySelector('.job-progress-pct'),pTrack=progressWrap.querySelector('.job-progress-track'),pFill=progressWrap.querySelector('.job-progress-fill');pLabel.textContent=progress.label||(job.type==='check'?'Running check…':'Running update…');if(progress.indeterminate){pPct.textContent='In progress…';pTrack.removeAttribute('aria-valuenow');pFill.classList.add('indeterminate');pFill.style.width='35%'}else{const countText=(progress.total>1&&progress.total!==100)?` · ${progress.completed}/${progress.total}`:'';pPct.textContent=`${progress.percent}%${countText}`;pTrack.setAttribute('aria-valuenow',String(progress.percent));pFill.classList.remove('indeterminate');pFill.style.width=`${Math.max(4,progress.percent)}%`}}else if(progressWrap){progressWrap.remove()}let meta=item.querySelector('.job-meta');if(!meta){meta=document.createElement('small');meta.className='job-meta';item.appendChild(meta)}const started=job.started_at?date(job.started_at):'Unknown';let duration='';if(job.started_at){const end=job.finished_at?Date.parse(job.finished_at):Date.now(),start=Date.parse(job.started_at);if(Number.isFinite(start)&&Number.isFinite(end))duration=` · ${Math.max(0,Math.round((end-start)/1000))}s`};meta.textContent=`Started ${started}${duration} · Exit ${job.exit_code===null||job.exit_code===undefined?'—':job.exit_code}`}}
+    function decorateJobRows(){normalizeJobsHeading();const list=document.querySelector('#jobs .job-list');if(!list)return;for(const item of list.querySelectorAll('.job')){const job=jobs.find(candidate=>candidate.unit===item.dataset.unit);if(!job)continue;const active=isActiveJob(job);item.dataset.running=String(active);const target=item.querySelector('span');if(target){const label=job.source==='initial-inventory'?'INITIAL INVENTORY':String(job.type||'update').toUpperCase();target.textContent=`${label} · ${job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target)}`}let progressWrap=item.querySelector('.job-progress');if(active){const defaultProgressLabel=job.type==='check'?'Running check…':job.type==='repair'?'Running repair…':job.type==='reboot'?'Rebooting target…':'Running update…';const progress=jobProgressSummary(job)||{percent:0,total:0,completed:0,label:defaultProgressLabel,indeterminate:true};if(!progressWrap){progressWrap=document.createElement('div');progressWrap.className='job-progress';progressWrap.innerHTML='<div class="job-progress-head"><span class="job-progress-label"></span><strong class="job-progress-pct"></strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="job-progress-fill"></div></div>';const logNode=item.querySelector('.log');if(logNode)item.insertBefore(progressWrap,logNode);else item.appendChild(progressWrap)}const pLabel=progressWrap.querySelector('.job-progress-label'),pPct=progressWrap.querySelector('.job-progress-pct'),pTrack=progressWrap.querySelector('.job-progress-track'),pFill=progressWrap.querySelector('.job-progress-fill');pLabel.textContent=progress.label||defaultProgressLabel;if(progress.indeterminate){pPct.textContent='In progress…';pTrack.removeAttribute('aria-valuenow');pFill.classList.add('indeterminate');pFill.style.width='35%'}else{const countText=(progress.total>1&&progress.total!==100)?` · ${progress.completed}/${progress.total}`:'';pPct.textContent=`${progress.percent}%${countText}`;pTrack.setAttribute('aria-valuenow',String(progress.percent));pFill.classList.remove('indeterminate');pFill.style.width=`${Math.max(4,progress.percent)}%`}}else if(progressWrap){progressWrap.remove()}let meta=item.querySelector('.job-meta');if(!meta){meta=document.createElement('small');meta.className='job-meta';item.appendChild(meta)}const started=job.started_at?date(job.started_at):'Unknown';let duration='';if(job.started_at){const end=job.finished_at?Date.parse(job.finished_at):Date.now(),start=Date.parse(job.started_at);if(Number.isFinite(start)&&Number.isFinite(end))duration=` · ${Math.max(0,Math.round((end-start)/1000))}s`};meta.textContent=`Started ${started}${duration} · Exit ${job.exit_code===null||job.exit_code===undefined?'—':job.exit_code}`}}
     const interactiveAttached=new Set(),interactiveAttachments=new Map(),interactiveQueues=new Map(),finalOutputLoaded=new Set(),finalOutputLoading=new Set();let interactiveTerminal=null,userClosedTerminal=false,reconnectTimer=null,terminalGeneration=0;
     const INPUT_BATCH_DELAY=15,INPUT_CHUNK_BYTES=2048,RESIZE_DEBOUNCE=150,TERMINAL_FONT_MIN=8,TERMINAL_FONT_MAX=16,TERMINAL_FONT_KEY='ultimate-updater-terminal-font-size';
     const interactiveKeyData={Escape:'\x1b',Tab:'\t',ArrowLeft:'\x1b[D',ArrowUp:'\x1b[A',ArrowDown:'\x1b[B',ArrowRight:'\x1b[C',Enter:'\r'};
@@ -2773,42 +2793,63 @@ html[data-theme="porkmox"] .job-progress-fill {
   background:linear-gradient(90deg,#ff6f9c,#ff9bb5 55%,#5ad89c);
 }
 
-/* PorkMox Light Theme: warm blush-porcelain canvas, crisp white elevated cards,
-   deep plum ink (WCAG AA+), and dark-plum badge frame for header artwork */
+/* Repair modal & detail-panel quick-fix actions (shared across themes) */
+.repair-dialog { width:min(640px,100%); max-height:calc(100vh - 36px); overflow-y:auto; }
+.repair-dialog-header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:10px; }
+.repair-dialog-header h3 { margin:0; }
+.repair-dialog-header .hint { margin:4px 0 0; font-size:.78rem; }
+.repair-error-callout { margin:10px 0 12px; padding:10px 12px; border:1px solid #f43f5e66; border-radius:10px; background:#f43f5e14; font-size:.76rem; line-height:1.4; }
+.repair-error-callout strong { display:block; color:var(--bad); margin-bottom:4px; font-size:.72rem; text-transform:uppercase; letter-spacing:.04em; }
+.repair-error-callout span { display:block; color:var(--text); white-space:pre-wrap; overflow-wrap:anywhere; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.72rem; }
+.repair-options-list { display:grid; gap:8px; margin:12px 0 4px; }
+.modal label.repair-option { display:flex; align-items:flex-start; gap:10px; margin:0; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:rgba(255,255,255,0.03); cursor:pointer; transition:border-color .15s ease,background-color .15s ease; }
+.modal label.repair-option:hover { border-color:var(--accent); background:rgba(255,255,255,0.06); }
+.modal label.repair-option:has(input:checked) { border-color:var(--accent); background:rgba(255,143,171,0.1); }
+.modal label.repair-option input[type="radio"] { display:inline-block; width:16px; height:16px; min-height:0; margin:3px 0 0; padding:0; border:0; background:transparent; box-shadow:none; flex:0 0 auto; accent-color:var(--accent); }
+.repair-option-body { display:flex; flex-direction:column; gap:3px; min-width:0; flex:1; }
+.repair-option-body strong { color:var(--text); font-size:.82rem; font-weight:650; }
+.repair-option-desc { color:var(--muted); font-size:.74rem; line-height:1.35; }
+.repair-option-cmd { display:inline-block; margin-top:3px; padding:3px 7px; border-radius:6px; background:rgba(0,0,0,0.28); color:var(--text); font:500 .7rem/1.35 ui-monospace,SFMono-Regular,Menlo,monospace; overflow-wrap:anywhere; }
+.repair-detail-section { grid-column:1 / -1; }
+.repair-detail-section .hint { margin:6px 0 10px; font-size:.75rem; }
+.repair-quick-grid { display:flex; flex-wrap:wrap; gap:8px; }
+.repair-quick-btn { padding:7px 11px; font-size:.74rem; font-weight:600; }
+.node-fix, .target-fix { font-weight:600; }
+
+/* PorkMox Light Theme: crisp neutral slate-and-white canvas, high-contrast ink (WCAG AA/AAA),
+   restrained PorkMox rose accent strictly on primary controls & active states */
 html[data-theme="porkmox-light"] {
   color-scheme:light;
-  --bg:#fdf4f7;
+  --bg:#f1f5f9;
   --panel:#ffffff;
-  --strong:#f9e6ee;
-  --text:#2a1320;
-  --muted:#684457;
-  --line:#e3b6c7;
-  --accent:#c22b5f;
-  --good:#137a47;
-  --warn:#9e5c00;
-  --security:#b45309;
-  --bad:#be123c;
-  --surface-subtle:#faf0f4;
+  --strong:#f8fafc;
+  --text:#0f172a;
+  --muted:#475569;
+  --line:#cbd5e1;
+  --accent:#be185d;
+  --good:#047857;
+  --warn:#b45309;
+  --security:#c2410c;
+  --bad:#b91c1c;
+  --surface-subtle:#f8fafc;
   --surface-input:#ffffff;
-  --surface-terminal:#1a0f16;
+  --surface-terminal:#0f172a;
   --theme-panel:#ffffff;
-  --theme-panel-alt:#fdf7fa;
+  --theme-panel-alt:#f8fafc;
   --theme-nav:#ffffff;
-  --theme-nav-active:#c22b5f;
-  --theme-shadow:0 12px 32px rgba(42,19,32,0.08);
+  --theme-nav-active:#be185d;
+  --theme-shadow:0 1px 3px rgba(15,23,42,0.06),0 8px 24px rgba(15,23,42,0.04);
 }
 html[data-theme="porkmox-light"] body {
   color:var(--text);
-  background:
-    radial-gradient(circle at 8% 0,#ffd6e5 0,transparent 30rem),
-    radial-gradient(circle at 96% 12%,#ffe9d6 0,transparent 32rem),
-    linear-gradient(155deg,#fdf4f7 0%,#fbf0f4 55%,#f7e7ee 100%);
+  background:linear-gradient(180deg,#f8fafc 0%,#f1f5f9 100%);
 }
 html[data-theme="porkmox-light"] #auth-loading,
 html[data-theme="porkmox-light"] #login-screen {
-  background:
-    radial-gradient(circle at 18% 12%,#ffd6e5 0,transparent 30rem),
-    linear-gradient(155deg,#fdf4f7,#f7e5ed);
+  background:#f1f5f9;
+}
+html[data-theme="porkmox-light"] .modal-backdrop {
+  background:rgba(15,23,42,0.48);
 }
 html[data-theme="porkmox-light"] #login-screen .modal,
 html[data-theme="porkmox-light"] #auth-loading .modal,
@@ -2816,49 +2857,155 @@ html[data-theme="porkmox-light"] .modal,
 html[data-theme="porkmox-light"] .version-dialog,
 html[data-theme="porkmox-light"] .details {
   background:#ffffff;
-  border-color:#dfa6bc;
-  box-shadow:0 20px 56px rgba(42,19,32,0.14);
-  color:var(--text);
+  border-color:#cbd5e1;
+  box-shadow:0 20px 50px rgba(15,23,42,0.16);
+  color:#0f172a;
 }
 html[data-theme="porkmox-light"] .dashboard-header-top,
 html[data-theme="porkmox-light"] .overview-actions-card,
 html[data-theme="porkmox-light"] .systems-panel,
 html[data-theme="porkmox-light"] .jobs,
 html[data-theme="porkmox-light"] .management-panel,
+html[data-theme="porkmox-light"] .scheduler-placeholder,
 html[data-theme="porkmox-light"] .settings-config-area,
 html[data-theme="porkmox-light"] .theme-panel,
 html[data-theme="porkmox-light"] .notice {
-  border-color:#e3b6c7;
-  background:#fffffff5;
-  box-shadow:0 12px 34px rgba(42,19,32,0.07);
+  border-color:#e2e8f0;
+  background:#ffffff;
+  box-shadow:0 1px 3px rgba(15,23,42,0.05),0 6px 20px rgba(15,23,42,0.04);
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .dashboard-header-top {
+  border-top:3px solid #be185d;
+}
+html[data-theme="porkmox-light"] .notice {
+  background:#fffbeb;
+  border-color:#fcd34d;
+  color:#92400e;
+}
+html[data-theme="porkmox-light"] .notice.error {
+  background:#fef2f2;
+  border-color:#fca5a5;
+  color:#991b1b;
 }
 html[data-theme="porkmox-light"] .dashboard-brand .brand-header-art,
 html[data-theme="porkmox-light"] .login-branding {
-  background:linear-gradient(135deg,#2d1626,#1d0e19);
+  background:#1e293b;
   padding:8px 16px;
-  border-radius:14px;
-  border:1px solid #d84b7a55;
-  box-shadow:0 6px 18px rgba(42,19,32,0.16);
+  border-radius:12px;
+  border:1px solid #334155;
+  box-shadow:0 4px 12px rgba(15,23,42,0.14);
   filter:none;
 }
 html[data-theme="porkmox-light"] .dashboard-brand .subtitle {
-  color:#8f244b;
+  color:#475569;
   font-weight:500;
 }
-html[data-theme="porkmox-light"] .dashboard-meta { color:#684457; }
-html[data-theme="porkmox-light"] .overview-actions-card h2 { color:#2a1320; }
+html[data-theme="porkmox-light"] .dashboard-meta,
+html[data-theme="porkmox-light"] .subtitle,
+html[data-theme="porkmox-light"] .hint,
+html[data-theme="porkmox-light"] .meta,
+html[data-theme="porkmox-light"] .view-note,
+html[data-theme="porkmox-light"] .node-scope-help,
+html[data-theme="porkmox-light"] .job-summary,
+html[data-theme="porkmox-light"] .job-count,
+html[data-theme="porkmox-light"] .job-meta,
+html[data-theme="porkmox-light"] .job small,
+html[data-theme="porkmox-light"] .group-actions-label,
+html[data-theme="porkmox-light"] .node-global-actions::before,
+html[data-theme="porkmox-light"] .node-selection-controls::before,
+html[data-theme="porkmox-light"] .global-selection-controls .target-selection-label,
+html[data-theme="porkmox-light"] .selection-legend,
+html[data-theme="porkmox-light"] .target-selection-header .selection-legend,
+html[data-theme="porkmox-light"] .guest-table-header .header-global-actions small,
+html[data-theme="porkmox-light"] .managed-target small,
+html[data-theme="porkmox-light"] .settings-group p,
+html[data-theme="porkmox-light"] .config-field,
+html[data-theme="porkmox-light"] .config-field .field-unit,
+html[data-theme="porkmox-light"] .matrix-head,
+html[data-theme="porkmox-light"] .matrix-extra-row,
+html[data-theme="porkmox-light"] .modal label,
+html[data-theme="porkmox-light"] .management-form label,
+html[data-theme="porkmox-light"] .login-account-hint,
+html[data-theme="porkmox-light"] .login-version,
+html[data-theme="porkmox-light"] footer {
+  color:#475569;
+}
+html[data-theme="porkmox-light"] h1,
+html[data-theme="porkmox-light"] h2,
+html[data-theme="porkmox-light"] h3,
+html[data-theme="porkmox-light"] .overview-actions-card h2,
+html[data-theme="porkmox-light"] .systems-panel > .section-title h2,
+html[data-theme="porkmox-light"] .jobs h2,
+html[data-theme="porkmox-light"] .global-actions-copy strong,
+html[data-theme="porkmox-light"] .node-group .group-title strong,
+html[data-theme="porkmox-light"] .external-group .group-title strong,
+html[data-theme="porkmox-light"] .target-row .target-name,
+html[data-theme="porkmox-light"] .target-row .target-field strong,
+html[data-theme="porkmox-light"] .detail-grid strong,
+html[data-theme="porkmox-light"] .settings-group h3,
+html[data-theme="porkmox-light"] .matrix-label,
+html[data-theme="porkmox-light"] .job code,
+html[data-theme="porkmox-light"] .managed-target strong {
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .detail-sections h4,
+html[data-theme="porkmox-light"] .filter-scope h4 {
+  color:#9d174d;
+}
+html[data-theme="porkmox-light"] .detail-sections section,
+html[data-theme="porkmox-light"] .managed-target,
+html[data-theme="porkmox-light"] .windows-history th,
+html[data-theme="porkmox-light"] .windows-history td {
+  border-color:#e2e8f0;
+}
+html[data-theme="porkmox-light"] .detail-grid span,
+html[data-theme="porkmox-light"] .target-info span,
+html[data-theme="porkmox-light"] .target-row .target-id,
+html[data-theme="porkmox-light"] .target-row .target-label,
+html[data-theme="porkmox-light"] .node-group .group-title small,
+html[data-theme="porkmox-light"] .external-group .group-title small,
+html[data-theme="porkmox-light"] .node-group .group-info,
+html[data-theme="porkmox-light"] .node-group .group-updates,
+html[data-theme="porkmox-light"] .group-summary {
+  color:#475569;
+}
 html[data-theme="porkmox-light"] .dashboard-kpis {
-  border-color:#e3b6c7;
-  background:#faf0f4;
+  border-color:#e2e8f0;
+  background:#f8fafc;
   box-shadow:none;
 }
 html[data-theme="porkmox-light"] .dashboard-kpis .metric {
-  border-color:#e8c4d2;
+  border-color:#e2e8f0;
   background:#ffffff;
+  box-shadow:0 1px 2px rgba(15,23,42,0.03);
 }
+html[data-theme="porkmox-light"] .dashboard-kpis .metric strong {
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .dashboard-kpis .metric span {
+  color:#475569;
+}
+html[data-theme="porkmox-light"] .dashboard-kpis .metric:nth-child(2) strong { color:#047857; }
+html[data-theme="porkmox-light"] .dashboard-kpis .metric:nth-child(3) strong { color:#b45309; }
+html[data-theme="porkmox-light"] .dashboard-kpis .metric:nth-child(4) strong { color:#c2410c; }
+html[data-theme="porkmox-light"] .dashboard-kpis .metric:nth-child(6) strong { color:#b91c1c; }
 html[data-theme="porkmox-light"] .dashboard-kpis .metric:nth-child(1) .metric-top,
 html[data-theme="porkmox-light"] .dashboard-kpis .metric:nth-child(6) .metric-top {
-  color:#c22b5f;
+  color:#be185d;
+}
+html[data-theme="porkmox-light"] .global-actions {
+  border-top-color:#e2e8f0;
+}
+html[data-theme="porkmox-light"] .action-guide > div {
+  border-color:#e2e8f0;
+  background:#f8fafc;
+}
+html[data-theme="porkmox-light"] .action-guide strong {
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .action-guide span {
+  color:#475569;
 }
 html[data-theme="porkmox-light"] .node-group,
 html[data-theme="porkmox-light"] .external-group,
@@ -2868,153 +3015,219 @@ html[data-theme="porkmox-light"] .scheduler-summary > div,
 html[data-theme="porkmox-light"] .schedule-targets,
 html[data-theme="porkmox-light"] #settings-page #config-form .settings-group,
 html[data-theme="porkmox-light"] #settings-page .internal-ssh-view .settings-group {
-  border-color:#e3b6c7;
-  background:#fffafc;
+  border-color:#cbd5e1;
+  background:#ffffff;
+}
+html[data-theme="porkmox-light"] .node-group .group-header,
+html[data-theme="porkmox-light"] .external-group .group-header {
+  background:#f8fafc;
+  border-bottom:1px solid #e2e8f0;
+}
+html[data-theme="porkmox-light"] .node-group .group-header:hover,
+html[data-theme="porkmox-light"] .external-group .group-header:hover {
+  background:#f1f5f9;
+}
+html[data-theme="porkmox-light"] .node-group .group-actions,
+html[data-theme="porkmox-light"] .node-global-actions {
+  border-top-color:#e2e8f0;
 }
 html[data-theme="porkmox-light"] .guest-panel-title,
 html[data-theme="porkmox-light"] .guest-table-header,
 html[data-theme="porkmox-light"] .schedule-target-table th {
-  background:#f8e6ee;
-  border-color:#e3b6c7;
-  color:#2a1320;
+  background:#f1f5f9;
+  border-color:#e2e8f0;
+  color:#334155;
 }
-html[data-theme="porkmox-light"] .group-header:hover,
+html[data-theme="porkmox-light"] .target-selection-header {
+  background:#f8fafc;
+  border-color:#e2e8f0;
+  color:#475569;
+}
+html[data-theme="porkmox-light"] .target-selection-header strong {
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .target-row {
+  border-top-color:#e2e8f0;
+  background:#ffffff;
+}
 html[data-theme="porkmox-light"] .target-row:hover {
-  background:#fcecf3;
+  background:#f8fafc;
 }
-html[data-theme="porkmox-light"] .target-row { border-top-color:#f0d2de; }
-html[data-theme="porkmox-light"] .target-card { background:#ffffff; border-color:#e3b6c7; }
+html[data-theme="porkmox-light"] .target-card {
+  background:#ffffff;
+  border-color:#cbd5e1;
+}
 html[data-theme="porkmox-light"] .target-card:hover,
 html[data-theme="porkmox-light"] .target-card:focus-within {
-  border-color:#c22b5f;
-  background:#fff6f9;
+  border-color:#be185d;
+  background:#f8fafc;
+}
+html[data-theme="porkmox-light"] .node-group .group-toggle,
+html[data-theme="porkmox-light"] .external-group .group-toggle {
+  color:#475569;
+  background:#ffffff;
+  border-color:#cbd5e1;
+}
+html[data-theme="porkmox-light"] .node-group .group-toggle:hover,
+html[data-theme="porkmox-light"] .external-group .group-toggle:hover {
+  background:#f1f5f9;
+  color:#0f172a;
+  box-shadow:none;
 }
 html[data-theme="porkmox-light"] button,
 html[data-theme="porkmox-light"] .button,
-html[data-theme="porkmox-light"] .job-download {
-  border-color:#d9a4b8;
-  background:#fff4f8;
-  color:#2a1320;
+html[data-theme="porkmox-light"] .job-download,
+html[data-theme="porkmox-light"] .row-actions button,
+html[data-theme="porkmox-light"] .node-group .group-actions button,
+html[data-theme="porkmox-light"] .details-close {
+  border-color:#cbd5e1;
+  background:#ffffff;
+  color:#0f172a;
 }
 html[data-theme="porkmox-light"] button:hover:not(:disabled),
 html[data-theme="porkmox-light"] button:focus-visible,
 html[data-theme="porkmox-light"] .button:hover,
 html[data-theme="porkmox-light"] .job-download:hover,
-html[data-theme="porkmox-light"] .job-download:focus-visible {
-  border-color:#c22b5f;
-  background:#fce1ec;
-  color:#2a1320;
-  outline-color:#c22b5f55;
+html[data-theme="porkmox-light"] .job-download:focus-visible,
+html[data-theme="porkmox-light"] .row-actions button:hover:not(:disabled),
+html[data-theme="porkmox-light"] .node-group .group-actions button:hover:not(:disabled) {
+  border-color:#94a3b8;
+  background:#f1f5f9;
+  color:#0f172a;
+  outline-color:#be185d55;
 }
 html[data-theme="porkmox-light"] button.primary,
 html[data-theme="porkmox-light"] .button.primary,
 html[data-theme="porkmox-light"] .global-action.update-all,
+html[data-theme="porkmox-light"] .row-actions button.primary,
 html[data-theme="porkmox-light"] .node-group .group-actions .node-update {
-  background:linear-gradient(135deg,#cf356b,#ad2152);
-  border-color:#9e1c4a;
+  background:#be185d;
+  border-color:#9d174d;
   color:#ffffff;
   font-weight:650;
 }
 html[data-theme="porkmox-light"] button.primary:hover:not(:disabled),
 html[data-theme="porkmox-light"] .global-action.update-all:hover:not(:disabled),
+html[data-theme="porkmox-light"] .row-actions button.primary:hover:not(:disabled),
 html[data-theme="porkmox-light"] .node-group .group-actions .node-update:hover:not(:disabled) {
-  background:linear-gradient(135deg,#dd4077,#bd275b);
-  border-color:#8a173f;
+  background:#9d174d;
+  border-color:#831843;
   color:#ffffff;
 }
 html[data-theme="porkmox-light"] .global-action.check-all {
-  background:linear-gradient(135deg,#197a52,#136140);
-  border-color:#0f5034;
+  background:#047857;
+  border-color:#065f46;
   color:#ffffff;
   font-weight:650;
 }
 html[data-theme="porkmox-light"] .global-action.check-all:hover:not(:disabled) {
-  background:linear-gradient(135deg,#1e8d5f,#17714b);
-  border-color:#0c422b;
+  background:#065f46;
+  border-color:#064e3b;
   color:#ffffff;
 }
-html[data-theme="porkmox-light"] button.danger {
-  border-color:#e11d4899;
-  background:#fff1f4;
-  color:#9f1239;
+html[data-theme="porkmox-light"] button.danger,
+html[data-theme="porkmox-light"] .reboot-detail-action .danger {
+  border-color:#fca5a5;
+  background:#fef2f2;
+  color:#991b1b;
 }
 html[data-theme="porkmox-light"] button.danger:hover:not(:disabled),
-html[data-theme="porkmox-light"] button.danger:focus-visible {
-  background:#be123c;
-  border-color:#9f1239;
+html[data-theme="porkmox-light"] button.danger:focus-visible,
+html[data-theme="porkmox-light"] .reboot-detail-action .danger:hover:not(:disabled),
+html[data-theme="porkmox-light"] .reboot-detail-action .danger:focus-visible {
+  background:#b91c1c;
+  border-color:#991b1b;
   color:#ffffff;
+}
+html[data-theme="porkmox-light"] .node-fix,
+html[data-theme="porkmox-light"] .target-fix {
+  border-color:#cbd5e1;
+  background:#f8fafc;
+  color:#334155;
+}
+html[data-theme="porkmox-light"] .node-fix:hover:not(:disabled),
+html[data-theme="porkmox-light"] .target-fix:hover:not(:disabled) {
+  border-color:#be185d;
+  background:#fdf2f8;
+  color:#9d174d;
 }
 html[data-theme="porkmox-light"] .dashboard-meta .nav-toggle,
 html[data-theme="porkmox-light"] .dashboard-meta .theme-quick-toggle {
-  border-color:#d89eb4;
-  color:#6c1d3c;
-  background:#fff4f8;
+  border-color:#cbd5e1;
+  color:#0f172a;
+  background:#ffffff;
 }
 html[data-theme="porkmox-light"] .dashboard-meta .nav-toggle:hover,
 html[data-theme="porkmox-light"] .dashboard-meta .nav-toggle:focus-visible,
 html[data-theme="porkmox-light"] .dashboard-meta .theme-quick-toggle:hover,
 html[data-theme="porkmox-light"] .dashboard-meta .theme-quick-toggle:focus-visible {
   color:#ffffff;
-  background:#c22b5f;
-  border-color:#a5204e;
+  background:#be185d;
+  border-color:#9d174d;
 }
 html[data-theme="porkmox-light"] .dashboard-meta .page-nav {
-  border-color:#d89eb4;
+  border-color:#cbd5e1;
   background:#ffffff;
-  box-shadow:0 16px 42px rgba(42,19,32,0.16);
+  box-shadow:0 16px 40px rgba(15,23,42,0.14);
 }
 html[data-theme="porkmox-light"] .dashboard-meta .page-nav a,
 html[data-theme="porkmox-light"] .dashboard-meta .page-nav .nav-logout {
-  color:#4a2638;
+  color:#334155;
 }
 html[data-theme="porkmox-light"] .dashboard-meta .page-nav a:hover,
 html[data-theme="porkmox-light"] .dashboard-meta .page-nav a:focus-visible,
 html[data-theme="porkmox-light"] .dashboard-meta .page-nav .nav-logout:hover {
-  color:#2a1320;
-  background:#fcebf2;
-  border-color:#dfa6bc;
+  color:#0f172a;
+  background:#f1f5f9;
+  border-color:#cbd5e1;
 }
 html[data-theme="porkmox-light"] .dashboard-meta .page-nav a.active {
   color:#ffffff;
-  background:linear-gradient(90deg,#c22b5f,#a2204d);
-  border-color:#941a44;
-  box-shadow:0 4px 12px rgba(194,43,95,0.25);
+  background:#be185d;
+  border-color:#9d174d;
+  box-shadow:0 2px 8px rgba(190,24,93,0.22);
 }
 html[data-theme="porkmox-light"] .dashboard-meta .nav-separator {
-  border-top-color:#e8c4d2;
+  border-top-color:#e2e8f0;
 }
-html[data-theme="porkmox-light"] .pill.good { color:#0f6c3f; background:#dcfce7; }
-html[data-theme="porkmox-light"] .pill.warn { color:#924d00; background:#fef3c7; }
-html[data-theme="porkmox-light"] .pill.security-warn { color:#9a3412; background:#ffedd5; border-color:#fdba74; }
-html[data-theme="porkmox-light"] .pill.bad { color:#9f1239; background:#ffe4e6; }
-html[data-theme="porkmox-light"] .pill.neutral { color:#5b3d4e; background:#f3e5ec; }
-html[data-theme="porkmox-light"] .job-running-indicator { color:#0f6c3f; border-color:#16a34a66; background:#ecfdf5; }
-html[data-theme="porkmox-light"] .updater-update-indicator { color:#924d00; border-color:#d9770666; background:#fffbeb; }
+html[data-theme="porkmox-light"] .pill.good { color:#065f46; background:#d1fae5; border:1px solid #a7f3d0; }
+html[data-theme="porkmox-light"] .pill.warn { color:#92400e; background:#fef3c7; border:1px solid #fde68a; }
+html[data-theme="porkmox-light"] .pill.security-warn { color:#9a3412; background:#ffedd5; border:1px solid #fdba74; }
+html[data-theme="porkmox-light"] .pill.bad { color:#991b1b; background:#fee2e2; border:1px solid #fecaca; }
+html[data-theme="porkmox-light"] .pill.neutral { color:#334155; background:#e2e8f0; border:1px solid #cbd5e1; }
+html[data-theme="porkmox-light"] .reboot-required-badge { color:#92400e; background:#fef3c7; border-color:#f59e0b; }
+html[data-theme="porkmox-light"] .reboot-required { color:#b45309; }
+html[data-theme="porkmox-light"] .job-running-indicator { color:#065f46; border-color:#6ee7b7; background:#ecfdf5; }
+html[data-theme="porkmox-light"] .updater-update-indicator { color:#92400e; border-color:#fcd34d; background:#fffbeb; }
 html[data-theme="porkmox-light"] .job-progress {
-  border-color:#e3b6c7;
-  background:#fdf2f6;
+  border-color:#e2e8f0;
+  background:#f8fafc;
 }
 html[data-theme="porkmox-light"] .job-progress-track {
-  background:#f0d2de;
+  background:#e2e8f0;
 }
 html[data-theme="porkmox-light"] .job-progress-fill {
-  background:linear-gradient(90deg,#c22b5f,#e05383 55%,#15804d);
+  background:linear-gradient(90deg,#be185d,#047857);
 }
 html[data-theme="porkmox-light"] .log {
-  background:#1a0f16;
-  color:#f5dde7;
-  border:1px solid #d9a4b8;
+  background:#0f172a;
+  color:#e2e8f0;
+  border:1px solid #334155;
 }
 html[data-theme="porkmox-light"] .interactive-controls {
-  border-top-color:#e8c4d2;
+  border-top-color:#e2e8f0;
+}
+html[data-theme="porkmox-light"] .interactive-terminal-panel {
+  background:rgba(15,23,42,0.58);
 }
 html[data-theme="porkmox-light"] .interactive-terminal-dialog {
-  border-color:#d89eb4;
+  border-color:#cbd5e1;
   background:#ffffff;
-  color:var(--text);
+  color:#0f172a;
+  box-shadow:0 24px 64px rgba(15,23,42,0.22);
 }
 html[data-theme="porkmox-light"] .interactive-terminal {
-  border-color:#d89eb4;
+  border-color:#334155;
   background:var(--surface-terminal);
 }
 html[data-theme="porkmox-light"] .management-form input,
@@ -3026,55 +3239,141 @@ html[data-theme="porkmox-light"] .modal label select,
 html[data-theme="porkmox-light"] .scheduler-modal input,
 html[data-theme="porkmox-light"] .scheduler-modal select,
 html[data-theme="porkmox-light"] .internal-ssh-target-picker select,
-html[data-theme="porkmox-light"] .delay-control input[type=number] {
+html[data-theme="porkmox-light"] .delay-control input[type=number],
+html[data-theme="porkmox-light"] .theme-picker select {
   background:#ffffff;
-  color:#2a1320;
-  border-color:#d8a3b8;
+  color:#0f172a;
+  border-color:#cbd5e1;
   color-scheme:light;
 }
+html[data-theme="porkmox-light"] .check-update-matrix,
+html[data-theme="porkmox-light"] .filter-scope,
+html[data-theme="porkmox-light"] .internal-ssh-target-summary,
+html[data-theme="porkmox-light"] .empty {
+  border-color:#cbd5e1;
+  background:#f8fafc;
+  color:#475569;
+}
+html[data-theme="porkmox-light"] .matrix-label,
+html[data-theme="porkmox-light"] .matrix-cell {
+  border-bottom-color:#e2e8f0;
+}
 html[data-theme="porkmox-light"] .help-trigger {
-  border-color:#d89eb4;
-  color:#9c224d;
-  background:#fff0f5;
+  border-color:#cbd5e1;
+  color:#475569;
+  background:#f8fafc;
+}
+html[data-theme="porkmox-light"] .help-trigger:hover,
+html[data-theme="porkmox-light"] .help-control.open .help-trigger {
+  color:#ffffff;
+  border-color:#be185d;
+  background:#be185d;
 }
 html[data-theme="porkmox-light"] .help-popover {
   background:#ffffff;
-  border-color:#d89eb4;
-  color:#2a1320;
-  box-shadow:0 12px 32px rgba(42,19,32,0.14);
+  border-color:#cbd5e1;
+  color:#0f172a;
+  box-shadow:0 12px 32px rgba(15,23,42,0.14);
 }
 html[data-theme="porkmox-light"] .filter-preview {
-  border-color:#e3b6c7;
-  background:#fdf2f6;
+  border-color:#cbd5e1;
+  background:#f8fafc;
+}
+html[data-theme="porkmox-light"] .filter-preview-toggle {
+  color:#0f172a;
 }
 html[data-theme="porkmox-light"] .day-toggles input:checked + span {
   color:#ffffff;
-  border-color:#9e1c4a;
-  background:#c22b5f;
+  border-color:#9d174d;
+  background:#be185d;
 }
 html[data-theme="porkmox-light"] .version-dialog-footer a,
 html[data-theme="porkmox-light"] .api-grid a {
-  color:#a82050;
+  color:#9d174d;
 }
 html[data-theme="porkmox-light"] .global-selection-summary {
-  border-color:#e3b6c7;
-  background:#fdf2f6;
-  color:#2a1320;
+  border-color:#e2e8f0;
+  background:#f8fafc;
+  color:#0f172a;
 }
-html[data-theme="porkmox-light"] .target-selection-trigger.default {
-  border-color:#d89eb4;
-  background:#fff4f8;
-  color:#2a1320;
+html[data-theme="porkmox-light"] .target-selection-trigger.default,
+html[data-theme="porkmox-light"] .global-selection-controls .target-selection-trigger.default {
+  border-color:#cbd5e1;
+  background:#ffffff;
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .target-selection-trigger.only,
+html[data-theme="porkmox-light"] .global-selection-controls .target-selection-trigger.only {
+  border-color:#6ee7b7;
+  background:#ecfdf5;
+  color:#065f46;
+}
+html[data-theme="porkmox-light"] .target-selection-trigger.exclude,
+html[data-theme="porkmox-light"] .global-selection-controls .target-selection-trigger.exclude {
+  border-color:#fca5a5;
+  background:#fef2f2;
+  color:#991b1b;
 }
 html[data-theme="porkmox-light"] .target-selection-menu {
-  border-color:#d89eb4;
+  border-color:#cbd5e1;
   background:#ffffff;
-  color:#2a1320;
+  color:#0f172a;
+  box-shadow:0 12px 30px rgba(15,23,42,0.14);
 }
-html[data-theme="porkmox-light"] .job-toggle { background:transparent; border:0; color:#2a1320; }
+html[data-theme="porkmox-light"] .target-selection-option {
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .target-selection-option:hover,
+html[data-theme="porkmox-light"] .target-selection-option:focus-visible,
+html[data-theme="porkmox-light"] .target-selection-option[aria-selected="true"] {
+  border-color:#94a3b8;
+  background:#f1f5f9;
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .target-selection-option.only {
+  color:#065f46;
+}
+html[data-theme="porkmox-light"] .target-selection-option.only[aria-selected="true"],
+html[data-theme="porkmox-light"] .target-selection-option.only:hover,
+html[data-theme="porkmox-light"] .target-selection-option.only:focus-visible {
+  border-color:#34d399;
+  background:#d1fae5;
+  color:#064e3b;
+}
+html[data-theme="porkmox-light"] .target-selection-option.exclude {
+  color:#991b1b;
+}
+html[data-theme="porkmox-light"] .target-selection-option.exclude[aria-selected="true"],
+html[data-theme="porkmox-light"] .target-selection-option.exclude:hover,
+html[data-theme="porkmox-light"] .target-selection-option.exclude:focus-visible {
+  border-color:#f87171;
+  background:#fee2e2;
+  color:#7f1d1d;
+}
+html[data-theme="porkmox-light"] .modal label.repair-option {
+  border-color:#cbd5e1;
+  background:#f8fafc;
+}
+html[data-theme="porkmox-light"] .modal label.repair-option:hover {
+  border-color:#94a3b8;
+  background:#f1f5f9;
+}
+html[data-theme="porkmox-light"] .modal label.repair-option:has(input:checked) {
+  border-color:#be185d;
+  background:#fdf2f8;
+}
+html[data-theme="porkmox-light"] .repair-option-cmd {
+  background:#e2e8f0;
+  color:#0f172a;
+}
+html[data-theme="porkmox-light"] .repair-error-callout {
+  background:#fef2f2;
+  border-color:#fca5a5;
+}
+html[data-theme="porkmox-light"] .job-toggle { background:transparent; border:0; color:#0f172a; }
 html[data-theme="porkmox-light"] .job-toggle:hover { background:transparent; }
-html[data-theme="porkmox-light"] .version-footer { background:transparent; border:0; color:#684457; }
-html[data-theme="porkmox-light"] .version-footer:hover { background:transparent; color:#2a1320; }
+html[data-theme="porkmox-light"] .version-footer { background:transparent; border:0; color:#475569; }
+html[data-theme="porkmox-light"] .version-footer:hover { background:transparent; color:#0f172a; }
 </style></head>''', 1)
 
 # Present the existing persistent selection model with explicit labels. The
@@ -3105,8 +3404,8 @@ PAGE = PAGE.replace(
     selectionHeader=()=>'';
     const guestTableHeader=()=>'<div class="guest-table-header" role="row"><span role="columnheader">Target</span><span role="columnheader">Status</span><span role="columnheader">Updates</span><span role="columnheader">OS</span><span role="columnheader">Last check</span><span class="header-global-actions" role="columnheader">Global actions<small><span>Check all</span><span>Update all</span></small></span><span role="columnheader">Actions</span></div>';
     const insertGuestTableHeader=container=>{const list=container?.querySelector('.guest-list');if(list&&!list.querySelector('.guest-table-header'))list.insertAdjacentHTML('afterbegin',guestTableHeader())};
-    targetRow=function(t){const row=legacyTargetRow(t),actions=row.querySelector('.row-actions');if(!actions)return row;const updateFields=[...row.children].filter(item=>['Normal','Security','Updates','Reboot'].includes(item.querySelector('.target-label')?.textContent));if(updateFields.length){const updates=document.createElement('div');updates.className='target-field target-updates';row.insertBefore(updates,updateFields[0]);updateFields.forEach(field=>{field.remove();updates.appendChild(field)})}const selection=selectionControls(t),selectionFields=[...selection.querySelectorAll('.target-selection-field')],selectionCells=selectionFields.map((field,index)=>{const cell=document.createElement('div');cell.className=`row-global-actions row-global-selection ${index===0?'row-global-selection-check':'row-global-selection-update'}`;cell.setAttribute('aria-label',index===0?'Check all selection':'Update all selection');cell.appendChild(field);return cell});const directActions=document.createElement('div');directActions.className='row-actions';directActions.append(...actions.querySelectorAll('button'));row.replaceChild(selectionCells[0],actions);row.append(selectionCells[1],directActions);row.addEventListener('click',event=>{if(event.target.closest('.target-selection-field'))event.stopPropagation()});return row};
-    nodeGroup=function(node,guests,host){const parts=legacyNodeGroup(node,guests,host),actions=parts.card.querySelector('.group-actions'),controls=actions?.querySelector('.global-selection-controls');if(parts.panel)insertGuestTableHeader(parts.panel);if(actions&&controls){const group=document.createElement('section');group.className='node-global-actions';group.setAttribute('aria-label','Global actions for this node');group.appendChild(controls);parts.card.insertBefore(group,actions)}return parts};
+    targetRow=function(t){const row=legacyTargetRow(t),actions=row.querySelector('.row-actions');if(!actions)return row;const updateFields=[...row.children].filter(item=>['Normal','Security','Updates','Reboot'].includes(item.querySelector('.target-label')?.textContent));if(updateFields.length){const updates=document.createElement('div');updates.className='target-field target-updates';row.insertBefore(updates,updateFields[0]);updateFields.forEach(field=>{field.remove();updates.appendChild(field)})}const selection=selectionControls(t),selectionFields=[...selection.querySelectorAll('.target-selection-field')],selectionCells=selectionFields.map((field,index)=>{const cell=document.createElement('div');cell.className=`row-global-actions row-global-selection ${index===0?'row-global-selection-check':'row-global-selection-update'}`;cell.setAttribute('aria-label',index===0?'Check all selection':'Update all selection');cell.appendChild(field);return cell});const directActions=document.createElement('div');directActions.className='row-actions';directActions.append(...actions.querySelectorAll('button'));if(repairTargetSupported(t)){const fixBtn=document.createElement('button');fixBtn.type='button';fixBtn.className='target-fix';fixBtn.textContent='Fix';fixBtn.title='Run APT/dpkg repair or stale-lock cleanup on this target';fixBtn.disabled=repairTargetBlocked(t);fixBtn.addEventListener('click',event=>{event.stopPropagation();openRepairModal(t)});directActions.appendChild(fixBtn)}row.replaceChild(selectionCells[0],actions);row.append(selectionCells[1],directActions);row.addEventListener('click',event=>{if(event.target.closest('.target-selection-field'))event.stopPropagation()});return row};
+    nodeGroup=function(node,guests,host){const parts=legacyNodeGroup(node,guests,host),actions=parts.card.querySelector('.group-actions'),controls=actions?.querySelector('.global-selection-controls');if(parts.panel)insertGuestTableHeader(parts.panel);if(actions&&controls){const group=document.createElement('section');group.className='node-global-actions';group.setAttribute('aria-label','Global actions for this node');group.appendChild(controls);parts.card.insertBefore(group,actions)}if(actions&&host&&repairTargetSupported(host)){const fixBtn=document.createElement('button');fixBtn.type='button';fixBtn.className='node-action node-fix';fixBtn.textContent='Fix';fixBtn.title='Run APT/dpkg repair or stale-lock cleanup on this node';fixBtn.disabled=repairTargetBlocked(host);fixBtn.addEventListener('click',event=>{event.stopPropagation();openRepairModal(host)});actions.appendChild(fixBtn)}return parts};
     externalGroup=function(targets){const group=legacyExternalGroup(targets);insertGuestTableHeader(group);return group};
     bootstrap();''',
     1,
@@ -3189,7 +3488,7 @@ def parse_state_line(line):
     return {"unit": unit, "target": target, "state": state,
             "started_at": started or None, "finished_at": finished or None,
             "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None,
-            "type": job_type if job_type in {"check", "update", "selfupdate"} else "update",
+            "type": job_type if job_type in {"check", "update", "selfupdate", "reboot", "repair"} else "update",
             "source": source, "owner_node": owner_node, "remote": owner_node is not None,
             "interactive": interactive, "socket_available": socket_available}
 
@@ -8586,6 +8885,9 @@ class StatusHandler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["api", "targets"] and parts[3] == "reboot":
             self.action_reboot(parts[2])
             return
+        if len(parts) == 4 and parts[:2] == ["api", "targets"] and parts[3] == "repair":
+            self.action_repair(parts[2], payload)
+            return
         if len(parts) == 3 and parts[:2] == ["api", "check"]:
             self.action_check(parts[2])
             return
@@ -8928,6 +9230,88 @@ class StatusHandler(BaseHTTPRequestHandler):
         if getattr(self, "_api_action_response", False):
             response.update({"api_version": 1, "schema_version": API_SCHEMA_VERSION})
         self.send_json(response, HTTPStatus.ACCEPTED)
+
+    def action_repair(self, target_id, payload):
+        action = payload.get("action") if isinstance(payload, dict) else None
+        if not isinstance(action, str) or action not in REPAIR_ACTIONS:
+            self.send_json(error_payload("INVALID_REPAIR_ACTION", "Unsupported repair action."), HTTPStatus.BAD_REQUEST)
+            return
+        target = self.reboot_target_record(target_id)
+        if not target:
+            self.send_json(error_payload("TARGET_NOT_FOUND", "That target is not available."), HTTPStatus.NOT_FOUND)
+            return
+        kind = str(target.get("type", ""))
+        if kind not in {"host", "lxc", "vm", "external"}:
+            self.send_json(error_payload("REPAIR_UNSUPPORTED", "This target does not support WebUI repair actions."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        os_hint = " ".join(str(target.get(key) or "") for key in ("os", "os_display", "os_detail_display", "updater"))
+        if re.search(r"windows", os_hint, re.IGNORECASE):
+            self.send_json(error_payload("REPAIR_UNSUPPORTED", "APT/dpkg repair actions are only supported on Debian/Ubuntu Linux systems."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if target.get("check_status") == "offline":
+            self.send_json(error_payload("TARGET_OFFLINE", "The target is currently offline."), HTTPStatus.CONFLICT)
+            return
+        try:
+            if kind == "external":
+                ext_entry = next((item for item in self.inventory_data() if item.get("id") == target_id), None)
+                if not ext_entry or not ext_entry.get("host"):
+                    raise ValueError("The external target's SSH configuration is unavailable.")
+                action_target = target_id
+                runner_kind = "external"
+                conn = ext_entry
+                local_target = False
+            else:
+                catalog, _ = self.internal_ssh_catalog()
+                local_node = socket.gethostname().split(".", 1)[0]
+                if kind == "vm":
+                    vm_ssh = next((item for item in catalog
+                                   if item.get("kind") == "vm" and str(item.get("id")) == target_id
+                                   and item.get("enabled", True) and item.get("host")), None)
+                else:
+                    vm_ssh = None
+                if vm_ssh:
+                    action_target = target_id
+                    runner_kind = "vm-ssh"
+                    conn = vm_ssh
+                    local_target = False
+                else:
+                    action_target = self.node_action_target(target_id) if kind == "host" else target_id
+                    runner_kind = kind
+                    owner_node = str(target.get("node") or "") if kind != "host" else str(target.get("name") or target_id).removeprefix("host:")
+                    node_config = next((item for item in catalog if item.get("kind") == "node" and item.get("id") == owner_node), None)
+                    if kind == "host" and owner_node and owner_node.casefold() == local_node.casefold():
+                        node_config = {"host": "", "user": "root", "port": 22, "identity_file": "", "local": True}
+                    elif owner_node and owner_node.casefold() == local_node.casefold() and not node_config:
+                        node_config = {"host": "", "user": "root", "port": 22, "identity_file": "", "local": True}
+                    if not node_config or not node_config.get("enabled", True):
+                        raise ValueError("The target's repair transport is unavailable.")
+                    conn = node_config
+                    local_target = bool(node_config.get("local"))
+            result = self.run_command([
+                str(self.server.job_runner), "start-repair", action_target, runner_kind, action,
+                str(conn.get("host", "")), str(conn.get("user", "root")),
+                str(conn.get("port", 22)), str(conn.get("identity_file", "")),
+                "true" if local_target else "false",
+            ], timeout=15)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self.send_json(error_payload("REPAIR_START_FAILED", str(error) or "The repair job could not be started."), HTTPStatus.BAD_GATEWAY)
+            return
+        output = f"{result.stdout}\n{result.stderr}"
+        job_match = re.search(r"^Job:\s*(\S+)", output, re.MULTILINE)
+        if result.returncode == 3:
+            self.send_json(error_payload("JOB_ALREADY_RUNNING", "A job is already running for this target."), HTTPStatus.CONFLICT)
+            return
+        if result.returncode or not job_match or not JOB_RE.fullmatch(job_match.group(1)):
+            self.send_json(error_payload("REPAIR_START_FAILED", "The repair job could not be started."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        self.send_json({
+            "target": target_id,
+            "action": action,
+            "job": job_match.group(1),
+            "type": "repair",
+            "state": "running",
+            "message": f"{REPAIR_ACTIONS[action]} started.",
+        }, HTTPStatus.ACCEPTED)
 
     def do_PUT(self):  # noqa: N802
         if not self.write_allowed():
