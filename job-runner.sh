@@ -91,7 +91,7 @@ remote_owner_identity_valid() {
 }
 
 usage() {
-  printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL | attach UNIT | cancel UNIT | list [--cached|--target TARGET] | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
+  printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL | attach UNIT | cancel UNIT | clear [--include-running] | list [--cached|--target TARGET] | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
 }
 
 valid_target() {
@@ -266,32 +266,106 @@ cancel_requested() {
 }
 
 request_cancel() {
-  local unit="$1" file state marker
+  local unit="$1" file state marker job_type job_source stop_rc=0
   valid_unit "$unit" || { printf 'Invalid job ID: %s\n' "$unit" >&2; return 2; }
   file=$(state_file "$unit")
   [[ -f "$file" ]] || { printf 'Job not found: %s\n' "$unit" >&2; return 4; }
   state=$(state_value "$file" state)
-  [[ "$state" == running ]] || { printf 'Job is no longer running: %s (%s)\n' "$unit" "$state" >&2; return 3; }
+  case "$state" in
+    running|pending|starting|unresolved) ;;
+    *) printf 'Job is no longer running: %s (%s)\n' "$unit" "$state" >&2; return 3 ;;
+  esac
   marker=$(cancel_marker "$unit")
   if [[ -e "$marker" ]]; then
     printf 'Cancellation already requested: %s\n' "$unit" >&2
     return 6
   fi
   : > "$marker" || { printf 'Could not record cancellation request: %s\n' "$unit" >&2; return 1; }
-  if ! systemctl stop "$unit"; then
-    rm -f -- "$marker" 2>/dev/null || true
-    printf 'Could not stop job unit: %s\n' "$unit" >&2
-    return 1
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop "$unit" || stop_rc=$?
+    if (( stop_rc != 0 )) && job_unit_active "$unit"; then
+      rm -f -- "$marker" 2>/dev/null || true
+      printf 'Could not stop job unit: %s\n' "$unit" >&2
+      return 1
+    fi
   fi
+  cleanup_interactive_runtime "$unit" || true
   # A systemd stop may terminate the runner before its post-command cancel
   # handling gets a chance to publish the state.  Once the exact unit has
   # stopped, make the cancellation result authoritative for every job type.
-  if [[ "$(state_value "$file" state 2>/dev/null || printf '')" == running ]]; then
+  state=$(state_value "$file" state 2>/dev/null || printf '')
+  if [[ "$state" == running || "$state" == pending || "$state" == starting || "$state" == unresolved ]]; then
+    job_type=$(state_value "$file" type 2>/dev/null || printf '')
+    [[ -n "$job_type" ]] || job_type="update"
+    job_source=$(state_value "$file" source 2>/dev/null || printf '')
     UU_JOB_INTERACTIVE="$(state_value "$file" interactive 2>/dev/null || printf 'false')" \
       write_state "$unit" "$(state_value "$file" target)" cancelled \
-      "$(state_value "$file" started_at)" "$(now)" 130 "Job cancelled by user." || return 1
+      "$(state_value "$file" started_at)" "$(now)" 130 "Job cancelled by user." \
+      "$job_type" "$job_source" || return 1
   fi
   printf 'Cancellation requested: %s\n' "$unit"
+  return 0
+}
+
+clear_job_queue() {
+  local include_running=false file unit state cleared=0 stopped=0 remaining=0
+  if [[ "${1:-}" == "--include-running" ]]; then
+    include_running=true
+  elif [[ -n "${1:-}" ]]; then
+    usage >&2
+    return 2
+  fi
+  if [[ ! -d "$JOB_STATE_DIR" ]]; then
+    printf 'cleared=0\nstopped=0\nremaining=0\n'
+    return 0
+  fi
+  acquire_start_lock || { printf 'Could not acquire the job queue lock.\n' >&2; return 1; }
+  shopt -s nullglob
+  for file in "$JOB_STATE_DIR"/*.state; do
+    unit=$(state_value "$file" unit 2>/dev/null || printf '')
+    state=$(state_value "$file" state 2>/dev/null || printf '')
+    if [[ -z "$unit" ]]; then
+      unit=${file##*/}; unit=${unit%.state}
+    fi
+    case "$state" in
+      running|pending|starting|unresolved)
+        if [[ "$include_running" == true ]]; then
+          if valid_unit "$unit"; then
+            request_cancel "$unit" >/dev/null 2>&1 || true
+            stopped=$((stopped + 1))
+          fi
+          cleanup_interactive_runtime "$unit" || true
+          rm -f -- "$file" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" 2>/dev/null || true
+          cleared=$((cleared + 1))
+        else
+          remaining=$((remaining + 1))
+        fi
+        ;;
+      *)
+        if valid_unit "$unit"; then
+          cleanup_interactive_runtime "$unit" || true
+        fi
+        rm -f -- "$file" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" 2>/dev/null || true
+        cleared=$((cleared + 1))
+        ;;
+    esac
+  done
+  if [[ -d "$REMOTE_REF_DIR" ]]; then
+    for file in "$REMOTE_REF_DIR"/*.ref; do
+      unit=$(state_value "$file" unit 2>/dev/null || printf '')
+      [[ -n "$unit" ]] || { unit=${file##*/}; unit=${unit%.ref}; }
+      if [[ "$include_running" == true || "$(state_value "$file" status_refresh 2>/dev/null || printf '')" == "done" ]]; then
+        rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+        cleared=$((cleared + 1))
+      fi
+    done
+  fi
+  # Remove any orphaned cancel markers without a corresponding state file.
+  for file in "$JOB_STATE_DIR"/*.cancel; do
+    unit=${file##*/}; unit=${unit%.cancel}
+    [[ -f "$JOB_STATE_DIR/$unit.state" ]] || rm -f -- "$file" 2>/dev/null || true
+  done
+  printf 'cleared=%d\nstopped=%d\nremaining=%d\n' "$cleared" "$stopped" "$remaining"
   return 0
 }
 
@@ -2399,6 +2473,16 @@ case "${1:-}" in
   cancel)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }
     request_cancel "$2"
+    ;;
+  clear)
+    if [[ $# -eq 1 ]]; then
+      clear_job_queue
+    elif [[ $# -eq 2 && "$2" == "--include-running" ]]; then
+      clear_job_queue --include-running
+    else
+      usage >&2
+      exit 2
+    fi
     ;;
   list)
     if [[ $# -eq 1 ]]; then

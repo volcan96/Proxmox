@@ -163,7 +163,7 @@ assert '.page-nav a.active' in page
 assert 'id="api-token-form"' in api
 assert 'id="api-token-secret"' in api
 assert 'id="api-token-list"' in api
-assert 'https://github.com/BassT23/Proxmox/blob/develop/docs/api-v1.md' in api
+assert 'https://github.com/volcan96/Proxmox/blob/master/docs/api-v1.md' in api
 for endpoint in ('/api/v1/status-summary', '/api/v1/status', '/api/v1/jobs',
                  '/api/v1/jobs/{id}', '/api/v1/jobs/{id}/log',
                  '/api/v1/updater-version', '/api/v1/capabilities'):

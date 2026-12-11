@@ -59,6 +59,7 @@ grep -Fqx 'USED_BRANCH="develop"' "$work_dir/update.conf"
 assert_clean_merge beta
 grep -Fqx 'USED_BRANCH="beta"    # could be "master/beta/develop"' "$work_dir/update.conf"
 
-grep -Fq 'https://raw.githubusercontent.com/BassT23/Proxmox/' "$ROOT_DIR/update.sh"
+grep -Fq 'UU_REPO_SLUG="${UU_REPO_SLUG:-volcan96/Proxmox}"' "$ROOT_DIR/update.sh"
+grep -Fq 'https://raw.githubusercontent.com/$UU_REPO_SLUG/' "$ROOT_DIR/update.sh"
 
 echo 'branch selection tests: PASS'

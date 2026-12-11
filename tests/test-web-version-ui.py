@@ -136,7 +136,7 @@ version_dialog = module.PAGE.split('id="updater-version-modal"', 1)[1].split('</
 assert 'src="/assets/ultimate-updater-icon.png" alt="" aria-hidden="true"' in version_dialog
 assert '/assets/ultimate-updater-header.png' not in version_dialog
 assert 'class="version-dialog-footer"' in module.PAGE
-assert 'href="https://github.com/BassT23/Proxmox" target="_blank" rel="noopener noreferrer"' in module.PAGE
+assert 'href="https://github.com/volcan96/Proxmox" target="_blank" rel="noopener noreferrer"' in module.PAGE
 assert '.version-dialog-brand img{display:block;width:42px;height:42px' in module.PAGE
 assert "loginVersionText" in source
 assert "version_refresh_running" in source

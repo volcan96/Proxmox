@@ -35,7 +35,7 @@ VERSION_CHECK () {
   local -a candidates
 
   local_version=$(awk -F'"' '/^VERSION=/ {print $2; exit}' "$LOCAL_FILES/update.sh")
-  echo -e "${BL}  Repo: ${OR}https://github.com/BassT23/Proxmox${CL}"
+  echo -e "${BL}  Repo: ${OR}https://github.com/${UU_REPO_SLUG:-volcan96/Proxmox}${CL}"
   echo -e "  Branch: ${OR}${BRANCH}${CL}"
   echo
   if ! READ_VERSION_CACHE; then

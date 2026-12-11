@@ -90,6 +90,7 @@ VERSION_CACHE_TTL=${VERSION_CACHE_TTL:-21600}
 
 FETCH_REMOTE_VERSION() {
   local branch=$1 component=$2 max_time=${3:-10} content version headers body http_code retry_after attempt
+  local repo_slug="${UU_REPO_SLUG:-volcan96/Proxmox}"
 
   headers=$(mktemp "${TMPDIR:-/tmp}/ultimate-updater-version.headers.XXXXXX") || return 1
   body=$(mktemp "${TMPDIR:-/tmp}/ultimate-updater-version.body.XXXXXX") || { rm -f -- "$headers"; return 1; }
@@ -98,7 +99,7 @@ FETCH_REMOTE_VERSION() {
     : > "$body"
     http_code=$(curl -4 -sS -fSL --retry 0 --connect-timeout 3 --max-time "$max_time" \
       -D "$headers" -o "$body" -w '%{http_code}' \
-      "https://raw.githubusercontent.com/BassT23/Proxmox/$branch/$component" 2>/dev/null) || true
+      "https://raw.githubusercontent.com/$repo_slug/$branch/$component" 2>/dev/null) || true
     if [[ -s "$body" ]]; then
       break
     fi

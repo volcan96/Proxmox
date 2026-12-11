@@ -1,0 +1,9 @@
+{
+  "name": "porkmox-updater",
+  "private": true,
+  "scripts": {
+    "dev": "UU_AUTH_BACKEND=internal python3 web-ui/server.py --bind 0.0.0.0 --port 3000 --asset-dir web-ui/assets --config-file update.conf --job-runner ./job-runner.sh --status-file /tmp/porkmox-preview-status.json --jobs-dir /tmp/porkmox-preview-jobs --auth-file /tmp/porkmox-preview-auth.json",
+    "build": "python3 -m py_compile web-ui/server.py",
+    "lint": "bash -n update.sh install.sh tag-filter.sh job-runner.sh check-updates.sh welcome-screen.sh && python3 -m py_compile web-ui/server.py"
+  }
+}

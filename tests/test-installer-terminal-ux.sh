@@ -22,9 +22,9 @@ run_tty() {
 assert_clear_before_header() {
   local output=$1
   grep -Fq '__UU_CLEAR__' "$output"
-  grep -Fq 'https://github.com/BassT23/Proxmox' "$output"
+  grep -Fq 'https://github.com/volcan96/Proxmox' "$output"
   [[ "$(grep -abo '__UU_CLEAR__' "$output" | head -n1 | cut -d: -f1)" -lt \
-     "$(grep -abo 'https://github.com/BassT23/Proxmox' "$output" | head -n1 | cut -d: -f1)" ]]
+     "$(grep -abo 'https://github.com/volcan96/Proxmox' "$output" | head -n1 | cut -d: -f1)" ]]
 }
 
 output="$WORK_DIR/direct.typescript"

@@ -687,7 +687,8 @@ INSTALLED_BUILD_IDENTITY=$(UU_FORMAT_BUILD_IDENTITY "$INSTALLED_VERSION" "$INSTA
 # USED_BRANCH describes the installed source only. A bare -up is always the
 # stable master target; beta/develop require an explicit selector.
 BRANCH=master
-SERVER_URL="https://raw.githubusercontent.com/BassT23/Proxmox/$INSTALLED_BRANCH"
+UU_REPO_SLUG="${UU_REPO_SLUG:-volcan96/Proxmox}"
+SERVER_URL="https://raw.githubusercontent.com/$UU_REPO_SLUG/$INSTALLED_BRANCH"
 DPKG_OPTIONS=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 DPKG_OPTIONS_STRING="${DPKG_OPTIONS[*]}"
 HEADLESS=false
@@ -940,7 +941,7 @@ CLEAR_UPDATE_HEADER() {
 HEADER_INFO () {
   CLEAR_UPDATE_HEADER
   echo -e "\n \
-    https://github.com/BassT23/Proxmox\n"
+    https://github.com/${UU_REPO_SLUG:-volcan96/Proxmox}\n"
   cat <<'EOF'
  The __  ______  _                 __
     / / / / / /_(_)___ ___  ____ _/ /____
@@ -1222,7 +1223,7 @@ USAGE () {
     echo -e "  uninstall            Uninstall The Ultimate Updater\n"
     echo -e "  host                 Host-Mode"
     echo -e "  cluster              Cluster-Mode\n"
-    echo -e "Report issues at: <https://github.com/BassT23/Proxmox/issues>\n"
+    echo -e "Report issues at: <https://github.com/$UU_REPO_SLUG/issues>\n"
   fi
 }
 
@@ -1232,7 +1233,7 @@ RUN_BRANCH_UPDATE () {
   CHECK_EXTERNAL_RELEASE_PIN || return $?
   cache_buster=$(date +%s)
 
-  if ! installer=$(DOWNLOAD_SHELL_FILE "https://raw.githubusercontent.com/BassT23/Proxmox/refs/heads/$target_branch/install.sh?uu_cache=$cache_buster"); then
+  if ! installer=$(DOWNLOAD_SHELL_FILE "https://raw.githubusercontent.com/$UU_REPO_SLUG/refs/heads/$target_branch/install.sh?uu_cache=$cache_buster"); then
     echo -e "${RD:-}Unable to download the $target_branch installer.${CL:-}"
     return 1
   fi
@@ -1366,11 +1367,11 @@ UPDATE () {
     fi
   fi
   if [[ "${UU_NONINTERACTIVE:-false}" == true || ! -t 0 ]]; then
-    RUN_DOWNLOADED_INSTALLER "https://raw.githubusercontent.com/BassT23/Proxmox/refs/heads/$BRANCH/install.sh?uu_cache=$cache_buster" \
+    RUN_DOWNLOADED_INSTALLER "https://raw.githubusercontent.com/$UU_REPO_SLUG/refs/heads/$BRANCH/install.sh?uu_cache=$cache_buster" \
       UU_TARGET_BRANCH="$BRANCH" UU_NONINTERACTIVE=true update
     return $?
   fi
-  RUN_DOWNLOADED_INSTALLER "https://raw.githubusercontent.com/BassT23/Proxmox/refs/heads/$BRANCH/install.sh?uu_cache=$cache_buster" \
+  RUN_DOWNLOADED_INSTALLER "https://raw.githubusercontent.com/$UU_REPO_SLUG/refs/heads/$BRANCH/install.sh?uu_cache=$cache_buster" \
     UU_TARGET_BRANCH="$BRANCH" UU_UPGRADE_INTERACTIVE=true UU_INTERACTIVE_INSTALLER=true UU_NONINTERACTIVE=true update
   return $?
 }
@@ -1407,7 +1408,7 @@ FETCH_REMOTE_COMMIT() {
   local branch="$1"
   [[ "$branch" =~ ^(master|beta|develop)$ ]] || return 1
   curl -4 -sS --connect-timeout 5 --max-time 15 \
-    "https://api.github.com/repos/BassT23/Proxmox/commits/$branch" 2>/dev/null |
+    "https://api.github.com/repos/$UU_REPO_SLUG/commits/$branch" 2>/dev/null |
     awk -F'"' '/"sha"[[:space:]]*:/ {print $4; exit}'
 }
 
@@ -1415,7 +1416,7 @@ FETCH_REMOTE_BETA() {
   local branch="$1"
   [[ "$branch" =~ ^(beta|develop)$ ]] || return 1
   curl -4 -sS --connect-timeout 5 --max-time 15 \
-    "https://raw.githubusercontent.com/BassT23/Proxmox/$branch/product-metadata.sh" 2>/dev/null |
+    "https://raw.githubusercontent.com/$UU_REPO_SLUG/$branch/product-metadata.sh" 2>/dev/null |
     awk -F'"' '/^BETA_VERSION=/ {print $2; exit}'
 }
 
@@ -3531,7 +3532,7 @@ UPDATE_VM () {
     if ! RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" exit >/dev/null 2>&1; then
       echo -e "${RD:-}  ❌ File for ssh connection found, but not correctly set?\n\
   ${BL:-}Please check SSH Key-Based Authentication${CL:-}\n\
-  Infos can be found here:<https://github.com/BassT23/Proxmox/blob/${INSTALLED_BRANCH:-master}/ssh.md>
+  Infos can be found here:<https://github.com/$UU_REPO_SLUG/blob/${INSTALLED_BRANCH:-master}/ssh.md>
   Try to use QEMU insead\n"
       START_WAITING=false
       UPDATE_VM_QEMU
@@ -3655,7 +3656,7 @@ UPDATE_VM () {
 #        ssh -p "$SSH_VM_PORT" "$USER@$IP" "powershell.exe -Command Install-WindowsUpdate -AcceptAll -IgnoreReboot"
       else
         echo -e "${RD:-}  ❌ The system is not supported.\n  Maybe with later version ;)\n${CL:-}"
-        echo -e "  If you want, make a request here: <https://github.com/BassT23/Proxmox/issues>\n"
+        echo -e "  If you want, make a request here: <https://github.com/$UU_REPO_SLUG/issues>\n"
         RECORD_UPDATE_RESULT "$VM" unsupported 21 || return 1
       fi
       return
@@ -3779,13 +3780,13 @@ UPDATE_VM_QEMU () {
       UPDATE_VM_QEMU_WINDOWS
     else
       echo -e "${RD:-}  The system is not supported.\n  Maybe with later version ;)\n${CL:-}"
-      echo -e "  If you want, make a request here: <https://github.com/BassT23/Proxmox/issues>\n"
+      echo -e "  If you want, make a request here: <https://github.com/$UU_REPO_SLUG/issues>\n"
       RECORD_UPDATE_RESULT "$VM" unsupported 21 || return 1
     fi
   else
     echo -e "${RD:-}  ❌ ${QGA_ERROR:-SSH or QEMU guest agent is not initialized on VM $VM}${CL:-}\n\
   ${OR:-}If you want to update VMs, you must set up it by yourself!${CL:-}\n\
-  For ssh (harder, but nicer output), check this: <https://github.com/BassT23/Proxmox/blob/${INSTALLED_BRANCH:-master}/ssh.md>\n\
+  For ssh (harder, but nicer output), check this: <https://github.com/$UU_REPO_SLUG/blob/${INSTALLED_BRANCH:-master}/ssh.md>\n\
   For QEMU (easy connection), check this: <https://pve.proxmox.com/wiki/Qemu-guest-agent>\n"
     ERROR_CODE=1
     ID=$VM

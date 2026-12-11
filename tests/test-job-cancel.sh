@@ -78,4 +78,58 @@ if SYSTEMCTL_LOG="$WORK_DIR/systemctl.log" UU_JOB_STATE_DIR="$JOBS" PATH="$WORK_
   exit 1
 fi
 
-echo 'job cancellation state and unit-safety tests: PASS'
+# Cancelling a running check job must preserve type=check and source metadata.
+check_unit=ultimate-updater-check-all-test
+cat > "$JOBS/$check_unit.state" <<EOF
+schema_version=1
+unit=$check_unit
+target=all
+state=running
+started_at=2020-01-01T00:01:00Z
+finished_at=
+exit_code=
+type=check
+message=
+source=web-ui
+interactive=false
+EOF
+SYSTEMCTL_LOG="$WORK_DIR/systemctl.log" UU_JOB_STATE_DIR="$JOBS" PATH="$WORK_DIR/bin:$PATH" \
+  "$ROOT_DIR/job-runner.sh" cancel "$check_unit" >/dev/null
+grep -Eq '^state=cancelled$' "$JOBS/$check_unit.state"
+grep -Eq '^type=check$' "$JOBS/$check_unit.state"
+grep -Eq '^source=web-ui$' "$JOBS/$check_unit.state"
+
+# Queue clear without --include-running removes finished jobs while preserving active ones.
+running_unit=ultimate-updater-check-still-active
+cat > "$JOBS/$running_unit.state" <<EOF
+schema_version=1
+unit=$running_unit
+target=all
+state=running
+started_at=2020-01-01T00:02:00Z
+finished_at=
+exit_code=
+type=check
+message=
+source=web-ui
+interactive=false
+EOF
+clear_out=$(SYSTEMCTL_LOG="$WORK_DIR/systemctl.log" UU_JOB_STATE_DIR="$JOBS" PATH="$WORK_DIR/bin:$PATH" \
+  "$ROOT_DIR/job-runner.sh" clear)
+grep -Fq 'cleared=3' <<<"$clear_out"
+grep -Fq 'stopped=0' <<<"$clear_out"
+grep -Fq 'remaining=1' <<<"$clear_out"
+[[ ! -e "$JOBS/$unit.state" ]]
+[[ ! -e "$JOBS/$check_unit.state" ]]
+[[ ! -e "$JOBS/ultimate-updater-update-finished.state" ]]
+[[ -e "$JOBS/$running_unit.state" ]]
+
+# Queue clear with --include-running stops the active job and empties the queue.
+clear_all_out=$(SYSTEMCTL_LOG="$WORK_DIR/systemctl.log" UU_JOB_STATE_DIR="$JOBS" PATH="$WORK_DIR/bin:$PATH" \
+  "$ROOT_DIR/job-runner.sh" clear --include-running)
+grep -Fq 'stopped=1' <<<"$clear_all_out"
+grep -Fq 'cleared=1' <<<"$clear_all_out"
+grep -Fq 'remaining=0' <<<"$clear_all_out"
+[[ ! -e "$JOBS/$running_unit.state" ]]
+
+echo 'job cancellation state, clear queue, and unit-safety tests: PASS'
