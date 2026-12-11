@@ -136,6 +136,12 @@ configured_headless_enabled() {
   [[ "${value,,}" == true || "${value,,}" == 1 || "${value,,}" == yes ]]
 }
 
+systemd_supports_log_rate_limit() {
+  local version
+  version=$(systemd --version 2>/dev/null | awk 'NR == 1 { print $2; exit }')
+  [[ "$version" =~ ^[0-9]+$ ]] && (( version >= 240 ))
+}
+
 systemd_supports_log_filter_patterns() {
   local version
   version=$(systemd --version 2>/dev/null | awk 'NR == 1 { print $2; exit }')
@@ -144,6 +150,14 @@ systemd_supports_log_filter_patterns() {
 
 prepare_systemd_log_filters() {
   SYSTEMD_LOG_FILTER_ARGS=()
+  # Prevent journald from dropping bursts of job output (especially when
+  # DEBUG=true or during large cluster runs) via its default per-unit rate limit.
+  if systemd_supports_log_rate_limit; then
+    SYSTEMD_LOG_FILTER_ARGS+=(
+      '--property=LogRateLimitIntervalSec=0'
+      '--property=LogRateLimitBurst=0'
+    )
+  fi
   configured_debug_enabled && return 0
   # LogFilterPatterns= was added in systemd 253.  Debian 12 ships systemd
   # 252, and passing this property to systemd-run makes the whole job fail
@@ -170,6 +184,10 @@ state_file() {
 
 progress_file() {
   printf '%s/%s.progress' "$JOB_STATE_DIR" "$1"
+}
+
+remote_log_file() {
+  printf '%s/%s.log' "$JOB_STATE_DIR" "$1"
 }
 
 write_job_progress() {
@@ -374,7 +392,7 @@ clear_job_queue() {
             stopped=$((stopped + 1))
           fi
           cleanup_interactive_runtime "$unit" || true
-          rm -f -- "$file" "$(progress_file "$unit")" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" 2>/dev/null || true
+          rm -f -- "$file" "$(progress_file "$unit")" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" "$(remote_log_file "$unit")" 2>/dev/null || true
           cleared=$((cleared + 1))
         else
           remaining=$((remaining + 1))
@@ -384,7 +402,7 @@ clear_job_queue() {
         if valid_unit "$unit"; then
           cleanup_interactive_runtime "$unit" || true
         fi
-        rm -f -- "$file" "$(progress_file "$unit")" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" 2>/dev/null || true
+        rm -f -- "$file" "$(progress_file "$unit")" "$(cancel_marker "$unit")" "$(remote_ref_file "$unit")" "$(remote_cache_file "$unit")" "$(remote_log_file "$unit")" 2>/dev/null || true
         cleared=$((cleared + 1))
         ;;
     esac
@@ -394,15 +412,19 @@ clear_job_queue() {
       unit=$(state_value "$file" unit 2>/dev/null || printf '')
       [[ -n "$unit" ]] || { unit=${file##*/}; unit=${unit%.ref}; }
       if [[ "$include_running" == true || "$(state_value "$file" status_refresh 2>/dev/null || printf '')" == "done" ]]; then
-        rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+        rm -f -- "$file" "$(remote_cache_file "$unit")" "$(remote_log_file "$unit")" 2>/dev/null || true
         cleared=$((cleared + 1))
       fi
     done
   fi
-  # Remove any orphaned cancel markers or progress files without a corresponding state file.
+  # Remove any orphaned cancel markers, progress files, or local job logs.
   for file in "$JOB_STATE_DIR"/*.cancel "$JOB_STATE_DIR"/*.progress; do
     unit=${file##*/}; unit=${unit%.cancel}; unit=${unit%.progress}
     [[ -f "$JOB_STATE_DIR/$unit.state" ]] || rm -f -- "$file" 2>/dev/null || true
+  done
+  for file in "$JOB_STATE_DIR"/*.log; do
+    unit=${file##*/}; unit=${unit%.log}
+    [[ -f "$JOB_STATE_DIR/$unit.state" || -f "$REMOTE_REF_DIR/$unit.ref" ]] || rm -f -- "$file" 2>/dev/null || true
   done
   printf 'cleared=%d\nstopped=%d\nremaining=%d\n' "$cleared" "$stopped" "$remaining"
   return 0
@@ -450,13 +472,16 @@ remote_reconciliation_context_valid() {
 }
 
 write_remote_ref() {
-  local unit="$1" target="$2" owner_node="$3" owner_host="$4" port="$5" workspace="${6:-}" file temp
+  local unit="$1" target="$2" owner_node="$3" owner_host="$4" port="$5" workspace="${6:-}" parent_unit="${7:-${UU_JOB_UNIT:-}}" file temp
   valid_unit "$unit" || return 2
   valid_target "$target" || return 2
   valid_remote_value "$owner_node" || return 2
   valid_remote_value "$owner_host" || return 2
   [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]] || return 2
   [[ -z "$workspace" || "$workspace" =~ ^/tmp/ultimate-updater-update-node-[0-9]+-[0-9]+-[0-9]+$ ]] || return 2
+  if [[ -n "$parent_unit" ]] && ! valid_unit "$parent_unit"; then
+    parent_unit=""
+  fi
   mkdir -p "$REMOTE_REF_DIR" || return 1
   chmod 0755 "$REMOTE_REF_DIR" || return 1
   file=$(remote_ref_file "$unit")
@@ -471,6 +496,7 @@ write_remote_ref() {
     printf 'registered_at=%s\n' "$(now)"
     printf 'status_refresh=pending\n'
     printf 'workspace=%s\n' "$workspace"
+    [[ -z "$parent_unit" ]] || printf 'parent_unit=%s\n' "$parent_unit"
   } > "$temp" || return 1
   chmod 0644 "$temp" || return 1
   mv -f -- "$temp" "$file"
@@ -1022,7 +1048,7 @@ cleanup_completed_jobs() {
       while IFS=$'\t' read -r _ file; do
         [[ -n "$file" && -f "$file" ]] || continue
         unit=${file##*/}; unit=${unit%.state}
-        rm -f -- "$file" "$(progress_file "$unit")" "$(remote_ref_file "$unit")" 2>/dev/null || true
+        rm -f -- "$file" "$(progress_file "$unit")" "$(remote_ref_file "$unit")" "$(remote_log_file "$unit")" 2>/dev/null || true
       done
   fi
   rm -f -- "$index_file" 2>/dev/null || true
@@ -1080,7 +1106,7 @@ cleanup_remote_ref() {
         ;;
       *) exit 0 ;;
     esac
-    rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+    rm -f -- "$file" "$(remote_cache_file "$unit")" "$(remote_log_file "$unit")" 2>/dev/null || true
   )
 }
 
@@ -1705,6 +1731,7 @@ run_global_job() {
       }
     fi
   fi
+  export UU_JOB_UNIT="$unit"
   export UU_JOB_PROGRESS_FILE="$(progress_file "$unit")"
   write_job_progress "$unit" 2 100 "Starting cluster update…"
   UU_DEFER_UPDATE_MAIL=true "$update_script"
@@ -1980,9 +2007,10 @@ start_reboot_job() {
   fi
   timestamp=$(date -u '+%Y%m%d-%H%M%S-%N')
   unit="${REBOOT_PREFIX}$(safe_unit_target "$target")-$timestamp-$BASHPID"
+  prepare_systemd_log_filters
   UU_JOB_TYPE=reboot write_state "$unit" "$target" running "$(now)" '' '' || return 1
   if ! systemd-run --no-block --unit="$unit" --description="Ultimate Updater reboot for $target" \
-      "${systemd_env[@]}" --property=Type=oneshot --property=StandardOutput=journal \
+      "${systemd_env[@]}" "${SYSTEMD_LOG_FILTER_ARGS[@]}" --property=Type=oneshot --property=StandardOutput=journal \
       --property=StandardError=journal "$RUNNER_PATH" run-reboot "$unit" "$target" "$kind" "$host" "$user" "$port" "$identity" "$local_target"; then
     UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$(state_value "$(state_file "$unit")" started_at)" "$(now)" 1 "systemd-run failed" || true
     return 1
@@ -2243,9 +2271,10 @@ start_repair_job() {
   fi
   timestamp=$(date -u '+%Y%m%d-%H%M%S-%N')
   unit="${REPAIR_PREFIX}$(safe_unit_target "$target")-$timestamp-$BASHPID"
+  prepare_systemd_log_filters
   UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" running "$(now)" '' '' || return 1
   if ! systemd-run --no-block --unit="$unit" --description="Ultimate Updater repair ($action) for $target" \
-      "${systemd_env[@]}" --property=Type=oneshot --property=StandardOutput=journal \
+      "${systemd_env[@]}" "${SYSTEMD_LOG_FILTER_ARGS[@]}" --property=Type=oneshot --property=StandardOutput=journal \
       --property=StandardError=journal "$RUNNER_PATH" run-repair "$unit" "$target" "$kind" "$action" "$host" "$user" "$port" "$identity" "$local_target"; then
     UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" failed "$(state_value "$(state_file "$unit")" started_at)" "$(now)" 1 "systemd-run failed" || true
     return 1
@@ -2688,19 +2717,67 @@ reconcile_remote_job() {
 }
 
 remote_log() {
-  local unit="$1" ref_line target owner_node owner_host port remote_command
-  ref_line=$(remote_ref_line "$unit") || { printf 'Remote job reference not found: %s\n' "$unit" >&2; return 1; }
-  IFS=$'\t' read -r unit target owner_node owner_host port <<< "$ref_line"
-  printf -v remote_command 'journalctl -u %q -n 200 --no-pager -o cat' "$unit"
-  remote_node_ssh "$owner_node" "$owner_host" "$port" "$remote_command"
+  local unit="$1" ref_file ref_line target owner_node owner_host port remote_command local_log parent_unit output rc=0
+  valid_unit "$unit" || { printf 'Invalid job ID: %s\n' "$unit" >&2; return 2; }
+  ref_file=$(remote_ref_file "$unit")
+  [[ -f "$ref_file" ]] || { printf 'Remote job reference not found: %s\n' "$unit" >&2; return 1; }
+  local_log=$(remote_log_file "$unit")
+  if [[ -s "$local_log" ]]; then
+    tail -n 200 -- "$local_log"
+    return 0
+  fi
+  if ref_line=$(remote_ref_line "$unit"); then
+    IFS=$'\t' read -r unit target owner_node owner_host port <<< "$ref_line"
+    printf -v remote_command 'journalctl -u %q -n 200 --no-pager -o cat' "$unit"
+    output=$(remote_node_ssh "$owner_node" "$owner_host" "$port" "$remote_command") || rc=$?
+    if [[ -n "$output" ]]; then
+      printf '%s\n' "$output"
+      return 0
+    fi
+  else
+    rc=1
+  fi
+  parent_unit=$(state_value "$ref_file" parent_unit 2>/dev/null || printf '')
+  if valid_unit "$parent_unit" && command -v journalctl >/dev/null 2>&1; then
+    output=$(journalctl -u "$parent_unit" -n 200 --no-pager -o cat 2>/dev/null || printf '')
+    if [[ -n "$output" ]]; then
+      printf '[Showing parent cluster job log: %s]\n\n%s\n' "$parent_unit" "$output"
+      return 0
+    fi
+  fi
+  return "$rc"
 }
 
 remote_log_full() {
-  local unit="$1" ref_line target owner_node owner_host port remote_command
-  ref_line=$(remote_ref_line "$unit") || { printf 'Remote job reference not found: %s\n' "$unit" >&2; return 1; }
-  IFS=$'\t' read -r unit target owner_node owner_host port <<< "$ref_line"
-  printf -v remote_command 'journalctl -u %q --no-pager -o cat' "$unit"
-  remote_node_ssh "$owner_node" "$owner_host" "$port" "$remote_command"
+  local unit="$1" ref_file ref_line target owner_node owner_host port remote_command local_log parent_unit output rc=0
+  valid_unit "$unit" || { printf 'Invalid job ID: %s\n' "$unit" >&2; return 2; }
+  ref_file=$(remote_ref_file "$unit")
+  [[ -f "$ref_file" ]] || { printf 'Remote job reference not found: %s\n' "$unit" >&2; return 1; }
+  local_log=$(remote_log_file "$unit")
+  if [[ -s "$local_log" ]]; then
+    cat -- "$local_log"
+    return 0
+  fi
+  if ref_line=$(remote_ref_line "$unit"); then
+    IFS=$'\t' read -r unit target owner_node owner_host port <<< "$ref_line"
+    printf -v remote_command 'journalctl -u %q --no-pager -o cat' "$unit"
+    output=$(remote_node_ssh "$owner_node" "$owner_host" "$port" "$remote_command") || rc=$?
+    if [[ -n "$output" ]]; then
+      printf '%s\n' "$output"
+      return 0
+    fi
+  else
+    rc=1
+  fi
+  parent_unit=$(state_value "$ref_file" parent_unit 2>/dev/null || printf '')
+  if valid_unit "$parent_unit" && command -v journalctl >/dev/null 2>&1; then
+    output=$(journalctl -u "$parent_unit" --no-pager -o cat 2>/dev/null || printf '')
+    if [[ -n "$output" ]]; then
+      printf '[Showing parent cluster job log: %s]\n\n%s\n' "$parent_unit" "$output"
+      return 0
+    fi
+  fi
+  return "$rc"
 }
 
 remote_log_follow() {
@@ -2852,8 +2929,8 @@ case "${1:-}" in
     reconcile_remote_all
     ;;
   record-remote)
-    [[ $# -eq 6 || $# -eq 7 ]] || { usage >&2; exit 2; }
-    write_remote_ref "$2" "$3" "$4" "$5" "$6" "${7:-}"
+    [[ $# -eq 6 || $# -eq 7 || $# -eq 8 ]] || { usage >&2; exit 2; }
+    write_remote_ref "$2" "$3" "$4" "$5" "$6" "${7:-}" "${8:-}"
     record_rc=$?
     [[ "$record_rc" -ne 0 ]] || cleanup_remote_refs || true
     exit "$record_rc"

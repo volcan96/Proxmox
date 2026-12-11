@@ -2713,14 +2713,26 @@ UPDATE_HOST () {
       scp "$LOCAL_FILES/qga-guest-exec.sh" "$HOST":$LOCAL_FILES/qga-guest-exec.sh
     fi
   fi
+  local remote_local_log="" remote_log_dir="${UU_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}"
+  if [[ "${host_node,,}" != "${local_node,,}" && -n "${remote_job_unit:-}" ]]; then
+    if mkdir -p "$remote_log_dir" 2>/dev/null && : > "$remote_log_dir/$remote_job_unit.log" 2>/dev/null; then
+      chmod 0644 "$remote_log_dir/$remote_job_unit.log" 2>/dev/null || true
+      remote_local_log="$remote_log_dir/$remote_job_unit.log"
+    fi
+  fi
+  local -a remote_ssh_args
   if EFFECTIVE_HEADLESS; then
-    ssh -q -p "$SSH_PORT" "$HOST" "${remote_update_env}${remote_handoff_env}bash -s" < "$0" -- "-s -c host"
-    REMOTE_UPDATE_STATUS=$?
+    remote_ssh_args=(-s -c host)
   elif [[ "$WELCOME_SCREEN" == true ]]; then
-    ssh -q -p "$SSH_PORT" "$HOST" "${remote_update_env}${remote_handoff_env}bash -s" < "$0" -- "-c -w host"
-    REMOTE_UPDATE_STATUS=$?
+    remote_ssh_args=(-c -w host)
   else
-    ssh -q -p "$SSH_PORT" "$HOST" "${remote_update_env}${remote_handoff_env}bash -s" < "$0" -- "-c host"
+    remote_ssh_args=(-c host)
+  fi
+  if [[ -n "$remote_local_log" ]]; then
+    ssh -q -p "$SSH_PORT" "$HOST" "${remote_update_env}${remote_handoff_env}bash -s" < "$0" -- "${remote_ssh_args[*]}" 2>&1 | tee "$remote_local_log"
+    REMOTE_UPDATE_STATUS=${PIPESTATUS[0]}
+  else
+    ssh -q -p "$SSH_PORT" "$HOST" "${remote_update_env}${remote_handoff_env}bash -s" < "$0" -- "${remote_ssh_args[*]}"
     REMOTE_UPDATE_STATUS=$?
   fi
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
@@ -2752,7 +2764,7 @@ UPDATE_HOST () {
         remote_handoff_rc=1
       elif [[ -x "$LOCAL_FILES/job-runner.sh" ]] &&
         ! "$LOCAL_FILES/job-runner.sh" record-remote "$remote_job_unit" \
-          "node-${host_node}" "$host_node" "$HOST" "$SSH_PORT" "$remote_workspace"; then
+          "node-${host_node}" "$host_node" "$HOST" "$SSH_PORT" "$remote_workspace" "${UU_JOB_UNIT:-}"; then
         remote_handoff_rc=1
       fi
       if [[ "$remote_handoff_rc" -ne 0 ]]; then
@@ -2838,7 +2850,11 @@ UPDATE_HOST_ITSELF () {
   fi
   if EFFECTIVE_HEADLESS; then
     echo -e "\n${OR:-}--- APT UPGRADE HEADLESS ---${CL:-}" && \
-    RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+    if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
+      RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+    else
+      RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+    fi
     if [[ $ERROR_CODE != "" ]]; then return; fi
   else
     if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
@@ -3134,13 +3150,21 @@ UPDATE_CONTAINER () {
     # Check END
     if EFFECTIVE_HEADLESS; then
       echo -e "\n${OR:-}--- APT UPGRADE HEADLESS ---${CL:-}"
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
+        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      else
+        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      fi
       UNIFI=""
       if [[ $ERROR_CODE != "" ]]; then return; fi
     elif [[ "$UNIFI" == true ]]; then
       echo -e "\n${OR:-}--- APT UPGRADE HEADLESS (Unifi) ---${CL:-}"
       # Use --force-confdef/--force-confold to suppress Unifi interactive prompts
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
+        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      else
+        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      fi
       UNIFI=""
       if [[ $ERROR_CODE != "" ]]; then return; fi
     else
@@ -4112,6 +4136,10 @@ ERROR () {
   echo -e "$ID : $NAME" | tee -a "$ERROR_LOG_FILE" >/dev/null 2>&1
   echo -e "Error code:   $ERROR_CODE" | tee -a "$ERROR_LOG_FILE" >/dev/null 2>&1
   echo -e "Error output: $ERROR_MSG\n" | tee -a "$ERROR_LOG_FILE" >/dev/null 2>&1
+  printf '\n[ERROR] %s : %s (exit code: %s)\n' "${ID:-unknown}" "${NAME:-unknown}" "${ERROR_CODE:-1}" >&2
+  if [[ -n "${ERROR_MSG:-}" ]]; then
+    printf '%s\n' "$ERROR_MSG" >&2
+  fi
   echo
 }
 
