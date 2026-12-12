@@ -1602,6 +1602,11 @@ run_job() {
         post_check_rc=127
       fi
       post_check_message="post-update host status refresh rc=$post_check_rc"
+    elif [[ -f "${UU_REMOTE_WORK_DIR:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/temp}/reboot-initiated.${target}" ]]; then
+      rm -f -- "${UU_REMOTE_WORK_DIR:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/temp}/reboot-initiated.${target}" 2>/dev/null || true
+      post_check_rc=0
+      post_check_message="automatic reboot initiated; skipped immediate post-update check"
+      printf 'Automatic reboot initiated for %s; skipping immediate post-update check while system reboots.\n' "$target"
     elif [[ -x "$CHECK_CLI" ]]; then
       UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true "$CHECK_CLI" check "$target" </dev/null || post_check_rc=$?
       post_check_message="post-update target status refresh rc=$post_check_rc"

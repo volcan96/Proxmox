@@ -898,6 +898,219 @@ exit 0
     assert marker_present["targets"][0]["reboot_required"] is True
 
 
+def test_post_update_reboot_race_generation_and_pending_packages() -> None:
+    """Verify:
+    1. STATUS_MODEL_CAPTURE_TARGET_GENERATION emits '0 false ' for a brand-new external target
+       in a valid status.json (so first check isn't marked package_data_invalidated=True).
+    2. STATUS_MODEL_CLEAR_REBOOT_REQUIRED(..., 'post_update') resets pending counts & reboot_required,
+       and STATUS_MODEL_PRESERVE_UPDATE_RESULTS prevents a racing post-update full check (offline or
+       pre-reboot) from clobbering an external target that initiated a reboot during the same run.
+    3. reconcile_reboot_status() recomputes health_state and clears via rebooted_at.
+    4. Frontend describeTargetWork() and pendingPackagesSection() surface pending package names
+       and version transitions (e.g., tailscale: 1.106.4 -> 1.106.5).
+    """
+    import json
+    import re
+    from datetime import datetime, timezone
+
+    with tempfile.TemporaryDirectory(prefix="uu-post-reboot-race-") as tmp:
+        tmp_path = pathlib.Path(tmp)
+        status_file = tmp_path / "status.json"
+        before_file = tmp_path / "before.json"
+
+        # 1. Brand-new external target generation capture on valid status.json
+        status_file.write_text(
+            json.dumps({"schema_version": 1, "generated_at": "2026-12-11T23:00:00Z", "targets": []}) + "\n",
+            encoding="utf-8",
+        )
+        gen_res = subprocess.run(
+            [
+                "bash", "-c",
+                f"set -euo pipefail; export LOCAL_FILES={str(tmp_path)!r} STATUS_MODEL_FILE={str(status_file)!r}; "
+                f"source {str(ROOT / 'status-model.sh')!r}; STATUS_MODEL_CAPTURE_TARGET_GENERATION rpi-new; "
+                f"printf '%s|%s|%s\\n' \"$STATUS_MODEL_CHECK_GENERATION\" \"$STATUS_MODEL_CHECK_STARTED_DURING_MUTATION\" \"$STATUS_MODEL_CHECK_OPERATION_ID\"",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert gen_res.stdout.strip() == "0|false|", f"unexpected generation capture: {gen_res.stdout!r}"
+
+        # 2. STATUS_MODEL_CLEAR_REBOOT_REQUIRED post_update mode + STATUS_MODEL_PRESERVE_UPDATE_RESULTS
+        before_payload = {
+            "schema_version": 1,
+            "generated_at": "2026-12-11T23:00:00Z",
+            "targets": [
+                {
+                    "id": "rpi-181",
+                    "type": "external",
+                    "reachable": True,
+                    "check_status": "updates_available",
+                    "updates": {"available": 2},
+                    "normal_updates": 2,
+                    "security_updates": 0,
+                    "security_split_supported": True,
+                    "reboot_required": True,
+                    "packages": [{"name": "linux-image", "old_version": "6.1", "new_version": "6.2"}],
+                    "last_check": "2026-12-11T22:50:00Z",
+                    "last_update": {"status": "success", "timestamp": "2026-12-11T23:01:00Z", "reboot_required": True},
+                },
+                {
+                    "id": "rpi-234",
+                    "type": "external",
+                    "reachable": True,
+                    "check_status": "updates_available",
+                    "updates": {"available": 1},
+                    "normal_updates": 1,
+                    "security_updates": 0,
+                    "security_split_supported": True,
+                    "reboot_required": True,
+                    "last_check": "2026-12-11T22:50:00Z",
+                    "last_update": {"status": "success", "timestamp": "2026-12-11T23:01:05Z", "reboot_required": True},
+                },
+            ],
+        }
+        status_file.write_text(json.dumps(before_payload, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(
+            [
+                "bash", "-c",
+                f"set -euo pipefail; export LOCAL_FILES={str(tmp_path)!r} STATUS_MODEL_FILE={str(status_file)!r}; "
+                f"source {str(ROOT / 'status-model.sh')!r}; "
+                f"STATUS_MODEL_CLEAR_REBOOT_REQUIRED rpi-181 external post_update; "
+                f"STATUS_MODEL_CLEAR_REBOOT_REQUIRED rpi-234 external post_update",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        post_clear = {t["id"]: t for t in json.loads(status_file.read_text(encoding="utf-8"))["targets"]}
+        assert post_clear["rpi-181"]["reboot_required"] is False
+        assert post_clear["rpi-181"]["check_status"] == "ok"
+        assert post_clear["rpi-181"]["updates"]["available"] == 0
+        assert post_clear["rpi-181"]["normal_updates"] == 0
+        assert post_clear["rpi-181"]["packages"] == []
+        rebooted_181 = post_clear["rpi-181"]["last_update"]["rebooted_at"]
+        rebooted_234 = post_clear["rpi-234"]["last_update"]["rebooted_at"]
+        assert rebooted_181 and rebooted_234
+
+        # Snapshot this clean post-update state as `before.json`, then simulate a racing global
+        # post-update check marking rpi-181 offline and rpi-234 still reboot_required=True.
+        before_file.write_text(status_file.read_text(encoding="utf-8"), encoding="utf-8")
+        raced_payload = {
+            "schema_version": 1,
+            "generated_at": rebooted_181,
+            "targets": [
+                {
+                    "id": "rpi-181",
+                    "type": "external",
+                    "reachable": False,
+                    "check_status": "offline",
+                    "error": {"code": "SSH_CONNECTION_FAILED", "message": "Connection refused"},
+                    "updates": {"available": None},
+                    "normal_updates": None,
+                    "security_updates": None,
+                    "security_split_supported": True,
+                    "reboot_required": None,
+                    "last_check": rebooted_181,
+                },
+                {
+                    "id": "rpi-234",
+                    "type": "external",
+                    "reachable": True,
+                    "check_status": "updates_available",
+                    "error": None,
+                    "updates": {"available": 0},
+                    "normal_updates": 0,
+                    "security_updates": 0,
+                    "security_split_supported": True,
+                    "reboot_required": True,
+                    "last_check": rebooted_234,
+                },
+            ],
+        }
+        status_file.write_text(json.dumps(raced_payload, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(
+            [
+                "bash", "-c",
+                f"set -euo pipefail; export LOCAL_FILES={str(tmp_path)!r} STATUS_MODEL_FILE={str(status_file)!r}; "
+                f"source {str(ROOT / 'status-model.sh')!r}; "
+                f"STATUS_MODEL_PRESERVE_UPDATE_RESULTS {str(before_file)!r} '2026-12-11T23:00:00Z'",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        preserved = {t["id"]: t for t in json.loads(status_file.read_text(encoding="utf-8"))["targets"]}
+        for tid in ("rpi-181", "rpi-234"):
+            assert preserved[tid]["reboot_required"] is False, f"{tid} race not protected: {preserved[tid]}"
+            assert preserved[tid]["check_status"] == "ok", f"{tid} check_status not ok: {preserved[tid]}"
+            assert preserved[tid]["reachable"] is True
+            assert preserved[tid]["error"] is None
+            assert preserved[tid]["updates"]["available"] == 0
+
+    # 3. reconcile_reboot_status() recomputes health_state & honors rebooted_at
+    mod = load_web_module()
+    payload_with_rebooted_at = {
+        "schema_version": 1,
+        "generated_at": "2026-12-11T23:00:00Z",
+        "targets": [
+            {
+                "id": "host:beelink4",
+                "type": "host",
+                "name": "beelink4",
+                "reachable": True,
+                "check_status": "updates_available",
+                "health_state": "attention",
+                "updater": "apt",
+                "security_split_supported": True,
+                "updates": {"available": 0},
+                "normal_updates": 0,
+                "security_updates": 0,
+                "reboot_required": True,
+                "last_check": "2026-12-11T22:50:00Z",
+                "last_update": {
+                    "status": "success",
+                    "timestamp": "2026-12-11T22:51:00Z",
+                    "rebooted_at": "2026-12-11T22:55:00Z",
+                },
+            }
+        ],
+    }
+    rec = mod.reconcile_reboot_status(
+        payload_with_rebooted_at,
+        jobs=[],
+        local_node="beelink4",
+        boot_time=datetime(2026, 12, 11, 20, 0, 0, tzinfo=timezone.utc),
+        local_reboot_marker=False,
+    )
+    t_rec = rec["targets"][0]
+    assert t_rec["reboot_required"] is False
+    assert t_rec["check_status"] == "ok"
+    assert t_rec["health_state"] == "known"
+
+    # 4. Frontend pending package names & version diffs in describeTargetWork + pendingPackagesSection
+    page = mod.PAGE
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", page, re.S)
+    all_scripts = "\n".join(scripts)
+    part1 = all_scripts[all_scripts.index("const knownUpdates="):all_scripts.index("const isWindowsTarget=")]
+    part2 = all_scripts[all_scripts.index("function targetNeedsAttention("):all_scripts.index("function workTargetTypeTag(")]
+    node_test = f"""
+const esc=v=>String(v??'').replace(/[&<>\"']/g,m=>({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}}[m]));
+const detailError=t=>['None','good'];
+const targetSelection={{enabled:false,check:{{}},update:{{}}}};
+const selectionKey=t=>String(t.id||'');
+{part1}
+{part2}
+
+const host={{id:'host:beelink4',type:'host',name:'beelink4',reachable:true,check_status:'updates_available',health_state:'known',updater:'apt',security_split_supported:true,normal_updates:1,security_updates:0,updates:{{available:1}},reboot_required:false,packages:[{{name:'tailscale',old_version:'1.106.4',new_version:'1.106.5'}}]}};
+const work = describeTargetWork(host);
+if (!work.reasons[0].label.includes('tailscale')) throw new Error('Expected package name in Work Needed label: ' + work.reasons[0].label);
+if (!work.reasons[0].title.includes('1.106.4 → 1.106.5')) throw new Error('Expected version diff in tooltip: ' + work.reasons[0].title);
+const detailsHtml = pendingPackagesSection(host);
+if (!detailsHtml.includes('<code>tailscale</code>') || !detailsHtml.includes('1.106.4 → 1.106.5')) {{
+  throw new Error('Unexpected pendingPackagesSection HTML: ' + detailsHtml);
+}}
+console.log('PENDING_PACKAGES_UI_TEST_OK');
+"""
+    res = subprocess.run(["node", "-e", node_test], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Pending packages UI test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    assert "PENDING_PACKAGES_UI_TEST_OK" in res.stdout
+
+
 if __name__ == "__main__":
     test_job_runner_remote_log_local_and_parent_fallback()
     test_job_runner_rate_limit_property_enabled_even_in_debug()
@@ -909,5 +1122,6 @@ if __name__ == "__main__":
     test_fetch_remote_version_no_debug_body_dump()
     test_tui_ascii_welcome_banner_is_pink()
     test_reboot_clears_reboot_required_and_reconciles()
+    test_post_update_reboot_race_generation_and_pending_packages()
     print("work-needed dashboard & remote log regression tests: PASS")
 

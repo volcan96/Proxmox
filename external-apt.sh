@@ -440,8 +440,11 @@ REMOTE_REBOOT
     RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$reboot_script" 2>&1) || reboot_rc=$?
   if [[ "$reboot_out" == *UU_REBOOT_INITIATED* ]]; then
     printf '%s: automatic reboot initiated (REBOOT_IF_NEEDED=true)\n' "$EXTERNAL_TARGET"
+    local reboot_marker_dir="${UU_REMOTE_WORK_DIR:-${LOCAL_FILES:-/etc/ultimate-updater}/temp}"
+    mkdir -p -- "$reboot_marker_dir" 2>/dev/null || true
+    printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$reboot_marker_dir/reboot-initiated.${EXTERNAL_TARGET}" 2>/dev/null || true
     if declare -f STATUS_MODEL_CLEAR_REBOOT_REQUIRED >/dev/null 2>&1; then
-      STATUS_MODEL_CLEAR_REBOOT_REQUIRED "$EXTERNAL_TARGET" external || true
+      STATUS_MODEL_CLEAR_REBOOT_REQUIRED "$EXTERNAL_TARGET" external post_update || true
     fi
     return 0
   fi

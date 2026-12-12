@@ -197,6 +197,9 @@ try:
             active = False
         if type(generation) is int and generation >= 0 and type(active) is bool:
             print(generation, str(active).lower(), operation_id or "")
+    elif path == status_path:
+        if isinstance(payload, dict) and isinstance(payload.get("targets"), list):
+            print(0, "false", "")
     elif path != status_path:
         # STATUS_MODEL_INIT creates a sidecar for every run.  A valid legacy
         # status file may not contain this target yet; its first check starts
@@ -1394,7 +1397,39 @@ for item in before_targets:
     except (TypeError, ValueError):
         continue
     if update_time >= started and target_id in current_by_id:
-        current_by_id[target_id]["last_update"] = last_update
+        cur = current_by_id[target_id]
+        cur["last_update"] = last_update
+        rebooted_raw = last_update.get("rebooted_at")
+        if rebooted_raw and str(cur.get("type") or "").lower() == "external":
+            try:
+                rebooted_at = datetime.fromisoformat(str(rebooted_raw).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                rebooted_at = None
+            if rebooted_at is not None and rebooted_at >= started:
+                cur_err_code = (cur.get("error") or {}).get("code") if isinstance(cur.get("error"), dict) else None
+                cur_check_raw = cur.get("last_check")
+                try:
+                    cur_check_at = datetime.fromisoformat(str(cur_check_raw).replace("Z", "+00:00")) if cur_check_raw else None
+                except (TypeError, ValueError):
+                    cur_check_at = None
+                raced_offline = (
+                    cur.get("check_status") == "offline"
+                    or cur_err_code in {"SSH_CONNECTION_FAILED", "SSH_TIMEOUT"}
+                )
+                raced_pre_reboot = (
+                    cur.get("reboot_required") is True
+                    and (cur_check_at is None or abs((cur_check_at - rebooted_at).total_seconds()) <= 120)
+                )
+                if raced_offline or raced_pre_reboot:
+                    cur["reboot_required"] = False
+                    cur["check_status"] = "ok"
+                    cur["reachable"] = True
+                    cur["error"] = None
+                    cur["updates"] = {"available": 0}
+                    if cur.get("security_split_supported") is True or "normal_updates" in cur or "security_updates" in cur:
+                        cur["normal_updates"] = 0
+                        cur["security_updates"] = 0
+                    cur["packages"] = []
 
 directory = os.path.dirname(os.path.abspath(status_file)) or "."
 fd, temporary = tempfile.mkstemp(prefix=".status.", dir=directory, text=True)
@@ -2075,7 +2110,7 @@ PY
 
 STATUS_MODEL_CLEAR_REBOOT_REQUIRED() {
   local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
-  local target_id="$1" kind="${2:-}"
+  local target_id="$1" kind="${2:-}" mode="${3:-}"
   [[ -n "$target_id" && -f "$status_file" ]] || return 0
   local local_host=""
   local_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
@@ -2085,14 +2120,14 @@ STATUS_MODEL_CLEAR_REBOOT_REQUIRED() {
     exec {status_lock_fd}>&-
     return 1
   fi
-  python3 - "$status_file" "$target_id" "$kind" "$local_host" <<'PY'
+  python3 - "$status_file" "$target_id" "$kind" "$local_host" "$mode" <<'PY'
 import json
 import os
 import sys
 import tempfile
 from datetime import datetime, timezone
 
-status_file, target_id, kind, local_host = sys.argv[1:]
+status_file, target_id, kind, local_host, mode = sys.argv[1:]
 try:
     with open(status_file, encoding="utf-8") as source:
         payload = json.load(source)
@@ -2134,21 +2169,34 @@ for record in matched:
     if record.get("reboot_required") is True:
         record["reboot_required"] = False
         changed = True
-    updates_obj = record.get("updates")
-    avail = updates_obj.get("available") if isinstance(updates_obj, dict) else None
-    normal = record.get("normal_updates")
-    security = record.get("security_updates")
-    zero_updates = (
-        (isinstance(avail, int) and not isinstance(avail, bool) and avail == 0)
-        or (
-            isinstance(normal, int) and not isinstance(normal, bool) and normal == 0
-            and isinstance(security, int) and not isinstance(security, bool) and security == 0
-            and avail in (0, None)
-        )
-    )
-    if record.get("check_status") == "updates_available" and zero_updates:
+    if mode == "post_update":
+        record["reboot_required"] = False
         record["check_status"] = "ok"
+        record["reachable"] = True
+        record["error"] = None
+        record["last_check"] = timestamp
+        record["updates"] = {"available": 0}
+        if record.get("security_split_supported") is True or "normal_updates" in record or "security_updates" in record:
+            record["normal_updates"] = 0
+            record["security_updates"] = 0
+        record["packages"] = []
         changed = True
+    else:
+        updates_obj = record.get("updates")
+        avail = updates_obj.get("available") if isinstance(updates_obj, dict) else None
+        normal = record.get("normal_updates")
+        security = record.get("security_updates")
+        zero_updates = (
+            (isinstance(avail, int) and not isinstance(avail, bool) and avail == 0)
+            or (
+                isinstance(normal, int) and not isinstance(normal, bool) and normal == 0
+                and isinstance(security, int) and not isinstance(security, bool) and security == 0
+                and avail in (0, None)
+            )
+        )
+        if record.get("check_status") == "updates_available" and zero_updates:
+            record["check_status"] = "ok"
+            changed = True
     last_update = record.get("last_update")
     if isinstance(last_update, dict):
         if last_update.get("reboot_required") is True:
