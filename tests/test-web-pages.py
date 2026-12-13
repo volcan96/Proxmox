@@ -14,10 +14,12 @@ assert 'data-page="overview"' in page
 assert 'data-page="settings"' in page
 assert 'data-page="api"' in page
 assert 'data-page="scheduler"' in page
+assert 'data-page="arcane"' in page
 assert 'href="/settings"' in page
 assert 'href="/api"' in page
 assert 'href="/scheduler"' in page
-assert page.count('class="nav-icon"') == 6
+assert 'href="/arcane"' in page
+assert page.count('class="nav-icon"') == 7
 assert 'class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"' in page
 assert '.dashboard-meta .page-nav a .nav-icon' in page
 assert 'id="jobs"' in page

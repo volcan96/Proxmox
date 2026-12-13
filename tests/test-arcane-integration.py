@@ -444,6 +444,19 @@ def test_port_override_html_response_and_legacy_environments():
         assert snap["containers_running"] == 2
         assert snap["updates_available"] == 2
         assert snap["deep_link"] == f"http://127.0.0.1:{port}/environments/agent-105/containers"
+
+        # 4. Connection refused on https://<host> without explicit port gives actionable HTTP + 3552 hint
+        class _RefusedOpener:
+            def open(self, _req, timeout=None):
+                raise arcane.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+        refused_client = arcane.ArcaneClient("https://192.168.1.124", state.expected_key, opener=_RefusedOpener())
+        try:
+            refused_client.list_agents(force=True)
+            raise AssertionError("Expected ARCANE_UNREACHABLE on ConnectionRefusedError")
+        except arcane.ArcaneAPIError as err:
+            assert err.code == "ARCANE_UNREACHABLE"
+            assert "port 443" in str(err) and "http://192.168.1.124" in str(err) and "3552" in str(err)
     finally:
         srv.shutdown()
         srv.server_close()

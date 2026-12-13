@@ -884,6 +884,31 @@ class ArcaneClient:
                     "Arcane may be serving plain HTTP (try http:// instead of https://) or using a different port (default 3552).",
                     code="ARCANE_TLS_ERROR",
                 ) from error
+            if isinstance(reason, ConnectionRefusedError) or "Connection refused" in reason_str or "Errno 111" in reason_str:
+                parsed_url = urlsplit(self.base_url)
+                if parsed_url.port is None:
+                    scheme = parsed_url.scheme.lower()
+                    default_port = 443 if scheme == "https" else 80
+                    host_only = parsed_url.hostname or ""
+                    if ":" in host_only and not host_only.startswith("["):
+                        host_only = f"[{host_only}]"
+                    if scheme == "https":
+                        raise ArcaneAPIError(
+                            f"Could not reach Arcane Manager at {self.base_url} (port {default_port}: connection refused). "
+                            f"Arcane's container listens on plain HTTP port 3552 by default — try http://{host_only} with Port 3552, "
+                            "or use your reverse-proxy HTTPS URL.",
+                            code="ARCANE_UNREACHABLE",
+                        ) from error
+                    raise ArcaneAPIError(
+                        f"Could not reach Arcane Manager at {self.base_url} (port {default_port}: connection refused). "
+                        f"Arcane listens on port 3552 by default — set Port to 3552 (or use http://{host_only}:3552).",
+                        code="ARCANE_UNREACHABLE",
+                    ) from error
+                raise ArcaneAPIError(
+                    f"Could not reach Arcane Manager at {self.base_url} (port {parsed_url.port}: connection refused). "
+                    f"Verify Arcane is running and port {parsed_url.port} is reachable from the PorkMox host.",
+                    code="ARCANE_UNREACHABLE",
+                ) from error
             raise ArcaneAPIError(
                 f"Could not reach Arcane Manager at {self.base_url}: {reason_str}",
                 code="ARCANE_UNREACHABLE",
@@ -1396,8 +1421,8 @@ def _cli() -> int:
     try:
         client = ArcaneClient.from_config(cfg)
         if args.command == "check-target":
-            client.request("POST", f"/api/agents/{aid}/images/updates/check", {}, initiator=args.initiator)
             agents = {str(a.get("id")): a for a in client.list_agents(force=True)}
+            client.request("POST", client._agent_path(aid, "images/updates/check"), {}, initiator=args.initiator)
             summary = client.summarize_agent(aid, agents.get(aid), force=True)
             if args.status_file:
                 record_docker_status(args.status_file, tid, summary)
@@ -1431,7 +1456,7 @@ def _cli() -> int:
                     "worst_cve": outcome["worst_cve"],
                     "cve_counts": outcome["cve_counts"],
                     "cve_total": sum(outcome["cve_counts"].values()),
-                    "deep_link": agent_deep_link(client.base_url, aid),
+                    "deep_link": agent_deep_link(client.base_url, aid, client._resource_prefix),
                     "checked_at": _utc_now_iso(),
                 }
             summary["last_update"] = {
