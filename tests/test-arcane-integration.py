@@ -542,7 +542,12 @@ def test_server_api_v1_diagnostics_and_ui_js():
     # 4. Verify UI HTML/JS injection and validate every <script> block with node --check
     page = server_mod.PAGE
     for marker in (
+        'data-page="arcane"',
+        'id="arcane-page"',
         'id="arcane-panel"',
+        'id="arcane-agents-overview"',
+        'id="arcane-settings-card"',
+        'id="arcane-settings-open"',
         "docker-badge",
         "renderArcaneDetailSection",
         "safeArcaneHref",
