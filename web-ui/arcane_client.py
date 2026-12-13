@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener, HTTPSHandler, HTTPHandler
 
 
@@ -66,31 +67,34 @@ PHASE_PERMISSIONS = {
     ],
 }
 
-# Strict server-side allowlist of Arcane Manager v3.x API routes.
-# Explicitly excludes container exec, terminal, attach, user/role/API-key admin,
-# and generic proxying.
+# Strict server-side allowlist of Arcane Manager API routes (v3.x /api/agents
+# and legacy v1/v2 /api/environments). Explicitly excludes container exec,
+# terminal, attach, user/role/API-key admin, and generic proxying.
+_AGENT_SEG = r"(?:agents|environments)"
+_AGENT_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
+
 ALLOWED_GET_PATTERNS = (
-    re.compile(r"^/api/agents$"),
+    re.compile(rf"^/api/{_AGENT_SEG}$"),
     re.compile(r"^/api/roles/permissions$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/containers$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/projects$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/images$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/images/updates/summary$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/system/health$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/version$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/updater/overview$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/updater/status$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/updater/history$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/images/vulnerabilities/summaries$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/vulnerabilities/all$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/containers$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/summary$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/system/health$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/version$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/overview$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/status$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/history$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/vulnerabilities/summaries$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/all$"),
 )
 
 ALLOWED_POST_PATTERNS = (
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/images/updates/check$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/updater/run$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/updater/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{0,127})/check$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{0,127})/backups$"),
-    re.compile(r"^/api/agents/(?P<agent>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/images/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{0,191})/vulnerabilities/scan$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/run$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/check$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/backups$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})/vulnerabilities/scan$"),
 )
 
 
@@ -125,6 +129,23 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def validate_arcane_port(port: Any) -> int | None:
+    """Validate an optional TCP port override (1..65535)."""
+    if port is None or port == "":
+        return None
+    if isinstance(port, bool):
+        raise ArcaneConfigError("ARCANE_PORT must be a number between 1 and 65535.")
+    raw = str(port).strip()
+    if not raw:
+        return None
+    if not raw.isdigit():
+        raise ArcaneConfigError("ARCANE_PORT must be a number between 1 and 65535.")
+    value = int(raw)
+    if not (1 <= value <= 65535):
+        raise ArcaneConfigError("ARCANE_PORT must be between 1 and 65535.")
+    return value
+
+
 def validate_arcane_url(url: str) -> str:
     """Validate and normalize the Arcane Manager base URL."""
     if not isinstance(url, str):
@@ -144,6 +165,20 @@ def validate_arcane_url(url: str) -> str:
     if parsed.port is not None and not (1 <= parsed.port <= 65535):
         raise ArcaneConfigError("ARCANE_URL port is out of range.")
     return cleaned
+
+
+def resolve_arcane_base_url(url: str, port: Any = None) -> str:
+    """Apply an optional explicit port override to a validated Arcane URL."""
+    clean_url = validate_arcane_url(url)
+    clean_port = validate_arcane_port(port)
+    if not clean_url or clean_port is None:
+        return clean_url
+    parsed = urlsplit(clean_url)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{clean_port}"
+    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path.rstrip("/"), "", "")).rstrip("/")
 
 
 def validate_agent_id(agent_id: str) -> str:
@@ -214,6 +249,7 @@ def default_config() -> dict[str, Any]:
     return {
         "enabled": False,
         "url": "",
+        "port": None,
         "api_key": "",
         "verify_tls": True,
         "block_on": "none",
@@ -248,6 +284,8 @@ def load_config(path: Path | str = DEFAULT_ARCANE_CONFIG_FILE) -> dict[str, Any]
             cfg["enabled"] = _parse_bool(val, False)
         elif key == "ARCANE_URL":
             cfg["url"] = validate_arcane_url(val)
+        elif key == "ARCANE_PORT":
+            cfg["port"] = validate_arcane_port(val)
         elif key == "ARCANE_API_KEY":
             if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val) or len(val) > 512:
                 raise ArcaneConfigError("ARCANE_API_KEY contains invalid characters.")
@@ -310,10 +348,13 @@ def public_config_view(cfg: dict[str, Any]) -> dict[str, Any]:
             "project_backup": opts.get("project_backup", cfg.get("project_backup", False)),
         })
     key = str(cfg.get("api_key") or "")
+    port = validate_arcane_port(cfg.get("port"))
     return {
         "enabled": bool(cfg.get("enabled", False)),
         "configured": bool(cfg.get("url") and key),
         "url": cfg.get("url") or "",
+        "port": port,
+        "effective_url": resolve_arcane_base_url(cfg.get("url") or "", port) if cfg.get("url") else "",
         "api_key_configured": bool(key),
         "api_key_hint": mask_api_key(key),
         "verify_tls": bool(cfg.get("verify_tls", True)),
@@ -342,6 +383,8 @@ def save_config(path: Path | str, updates: dict[str, Any]) -> dict[str, Any]:
         merged["enabled"] = _parse_bool(updates["enabled"], False)
     if "url" in updates:
         merged["url"] = validate_arcane_url(str(updates["url"] or ""))
+    if "port" in updates:
+        merged["port"] = validate_arcane_port(updates["port"])
     if updates.get("clear_api_key") is True:
         merged["api_key"] = ""
     elif "api_key" in updates and str(updates["api_key"] or "").strip():
@@ -416,6 +459,7 @@ def save_config(path: Path | str, updates: dict[str, Any]) -> dict[str, Any]:
         "# PorkMox x Arcane integration configuration (root-only, mode 0600)",
         f'USE_ARCANE={"true" if merged["enabled"] else "false"}',
         f'ARCANE_URL={_quote(merged["url"])}',
+        f'ARCANE_PORT={_quote("" if merged.get("port") is None else str(merged["port"]))}',
         f'ARCANE_API_KEY={_quote(merged["api_key"])}',
         f'ARCANE_VERIFY_TLS={"true" if merged["verify_tls"] else "false"}',
         f'ARCANE_BLOCK_ON={_quote(merged["block_on"])}',
@@ -594,13 +638,14 @@ def summarize_image_updates(payload: Any) -> dict[str, Any]:
     return {"available": 0, "total": 0}
 
 
-def agent_deep_link(base_url: str, agent_id: str) -> str:
+def agent_deep_link(base_url: str, agent_id: str, resource_prefix: str = "agents") -> str:
     """Return a validated deep link into Arcane's Containers view for an agent."""
     clean_base = validate_arcane_url(base_url)
     clean_agent = validate_agent_id(agent_id)
+    prefix = "environments" if resource_prefix == "environments" else "agents"
     if not clean_base:
         return ""
-    return f"{clean_base}/agents/{quote(clean_agent, safe='')}/containers"
+    return f"{clean_base}/{prefix}/{quote(clean_agent, safe='')}/containers"
 
 
 def suggest_agent_mappings(
@@ -696,7 +741,7 @@ def suggest_agent_mappings(
 
 
 class ArcaneClient:
-    """Allowlisted HTTP client for Arcane Manager v3.x."""
+    """Allowlisted HTTP client for Arcane Manager (v3.x /api/agents & v1/v2 /api/environments)."""
 
     def __init__(
         self,
@@ -706,8 +751,9 @@ class ArcaneClient:
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         cache_ttl: float = DEFAULT_CACHE_TTL_SECONDS,
         opener: OpenerDirector | None = None,
+        port: Any = None,
     ):
-        self.base_url = validate_arcane_url(url)
+        self.base_url = resolve_arcane_base_url(url, port)
         if not self.base_url:
             raise ArcaneConfigError("ARCANE_URL is not configured.")
         self.api_key = str(api_key or "").strip()
@@ -716,6 +762,7 @@ class ArcaneClient:
         self.verify_tls = bool(verify_tls)
         self.timeout = max(2.0, min(60.0, float(timeout)))
         self.cache_ttl = max(MIN_CACHE_TTL_SECONDS, min(MAX_CACHE_TTL_SECONDS, float(cache_ttl)))
+        self._resource_prefix = "agents"
         parsed = urlsplit(self.base_url)
         self._origin = (parsed.scheme.lower(), parsed.netloc.lower())
         if opener is not None:
@@ -735,8 +782,15 @@ class ArcaneClient:
             api_key=cfg.get("api_key") or "",
             verify_tls=bool(cfg.get("verify_tls", True)),
             cache_ttl=float(cfg.get("cache_ttl") or DEFAULT_CACHE_TTL_SECONDS),
+            port=cfg.get("port"),
             **kwargs,
         )
+
+    def _agent_path(self, agent_id: str, suffix: str = "") -> str:
+        prefix = "environments" if self._resource_prefix == "environments" else "agents"
+        if suffix:
+            return f"/api/{prefix}/{agent_id}/{suffix.lstrip('/')}"
+        return f"/api/{prefix}/{agent_id}"
 
     def request(
         self,
@@ -784,10 +838,21 @@ class ArcaneClient:
                 if not raw:
                     parsed: Any = {}
                 else:
+                    stripped = raw.lstrip()
+                    if stripped.startswith((b"<!DOCTYPE", b"<!doctype", b"<html", b"<HTML")):
+                        raise ArcaneAPIError(
+                            f"Arcane Manager returned an HTML page instead of JSON at {self.base_url}{path}. "
+                            "Check the URL scheme (http:// vs https://), port (Arcane default is 3552), and reverse proxy rules.",
+                            code="ARCANE_HTML_RESPONSE",
+                        )
                     try:
                         parsed = json.loads(raw.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                        raise ArcaneAPIError("Arcane returned invalid JSON.", code="ARCANE_INVALID_JSON") from error
+                        raise ArcaneAPIError(
+                            f"Arcane Manager returned non-JSON data at {self.base_url}{path}. "
+                            "Verify the URL and port point to Arcane Manager.",
+                            code="ARCANE_INVALID_JSON",
+                        ) from error
         except HTTPError as error:
             detail = ""
             try:
@@ -800,14 +865,39 @@ class ArcaneClient:
                 msg = detail or "Arcane rejected the API key or required role permission."
                 raise ArcaneAPIError(msg, status_code=error.code, code="ARCANE_AUTH_FAILED") from error
             raise ArcaneAPIError(
-                detail or f"Arcane API returned HTTP {error.code}.",
+                detail or f"Arcane API returned HTTP {error.code} for {path}.",
                 status_code=error.code,
                 code="ARCANE_HTTP_ERROR",
             ) from error
         except URLError as error:
-            raise ArcaneAPIError(f"Could not reach Arcane Manager: {error.reason}", code="ARCANE_UNREACHABLE") from error
+            reason = error.reason
+            reason_str = str(reason)
+            if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in reason_str:
+                raise ArcaneAPIError(
+                    f"TLS certificate verification failed for {self.base_url}. "
+                    "If Arcane uses a self-signed certificate or IP address, uncheck 'Verify Arcane Manager TLS certificate'.",
+                    code="ARCANE_TLS_ERROR",
+                ) from error
+            if isinstance(reason, ssl.SSLError) or "WRONG_VERSION_NUMBER" in reason_str or "SSLEOF" in reason_str:
+                raise ArcaneAPIError(
+                    f"TLS handshake failed connecting to {self.base_url} ({reason_str}). "
+                    "Arcane may be serving plain HTTP (try http:// instead of https://) or using a different port (default 3552).",
+                    code="ARCANE_TLS_ERROR",
+                ) from error
+            raise ArcaneAPIError(
+                f"Could not reach Arcane Manager at {self.base_url}: {reason_str}",
+                code="ARCANE_UNREACHABLE",
+            ) from error
+        except HTTPException as error:
+            raise ArcaneAPIError(
+                f"HTTP protocol error talking to {self.base_url}: {error}. "
+                "Verify http:// vs https:// and the Arcane port (default 3552).",
+                code="ARCANE_PROTOCOL_ERROR",
+            ) from error
         except TimeoutError as error:
-            raise ArcaneAPIError("Timed out waiting for Arcane Manager.", code="ARCANE_TIMEOUT") from error
+            raise ArcaneAPIError(f"Timed out connecting to Arcane Manager at {self.base_url}.", code="ARCANE_TIMEOUT") from error
+        except OSError as error:
+            raise ArcaneAPIError(f"Network error talking to {self.base_url}: {error}", code="ARCANE_UNREACHABLE") from error
 
         if upper == "GET":
             with _CACHE_LOCK:
@@ -817,8 +907,21 @@ class ArcaneClient:
         return parsed
 
     def list_agents(self, *, force: bool = False) -> list[dict[str, Any]]:
-        payload = self.request("GET", "/api/agents", use_cache=not force)
-        return [item for item in _extract_list(payload, ("agents", "items")) if isinstance(item, dict)]
+        try:
+            payload = self.request("GET", f"/api/{self._resource_prefix}", use_cache=not force)
+            return [item for item in _extract_list(payload, ("agents", "environments", "items")) if isinstance(item, dict)]
+        except ArcaneAPIError as error:
+            # Automatically fall back from v3.x /api/agents to legacy /api/environments
+            if self._resource_prefix == "agents" and (
+                error.status_code == 404 or error.code in {"ARCANE_HTML_RESPONSE", "ARCANE_HTTP_ERROR"}
+            ):
+                try:
+                    payload = self.request("GET", "/api/environments", use_cache=not force)
+                    self._resource_prefix = "environments"
+                    return [item for item in _extract_list(payload, ("environments", "agents", "items")) if isinstance(item, dict)]
+                except ArcaneAPIError:
+                    raise error
+            raise
 
     def get_permissions(self, *, force: bool = False) -> list[str]:
         payload = self.request("GET", "/api/roles/permissions", use_cache=not force)
@@ -848,7 +951,7 @@ class ArcaneClient:
         health_err = None
         if raw_status == "unknown":
             try:
-                health = _extract_dict(self.request("GET", f"/api/agents/{aid}/system/health", use_cache=not force))
+                health = _extract_dict(self.request("GET", self._agent_path(aid, "system/health"), use_cache=not force))
                 if str(health.get("status") or "").lower() in {"ok", "healthy", "online"} or health.get("healthy") is True:
                     raw_status = "online"
                 elif health:
@@ -868,7 +971,7 @@ class ArcaneClient:
         if raw_status != "offline":
             try:
                 containers = _extract_list(
-                    self.request("GET", f"/api/agents/{aid}/containers", use_cache=not force),
+                    self.request("GET", self._agent_path(aid, "containers"), use_cache=not force),
                     ("containers", "items"),
                 )
                 containers_total = len(containers)
@@ -880,13 +983,13 @@ class ArcaneClient:
                 errors.append(str(error))
 
             try:
-                upd_payload = self.request("GET", f"/api/agents/{aid}/images/updates/summary", use_cache=not force)
+                upd_payload = self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=not force)
                 updates_available = summarize_image_updates(upd_payload)["available"]
             except ArcaneAPIError as error:
                 errors.append(str(error))
 
             try:
-                vuln_payload = self.request("GET", f"/api/agents/{aid}/images/vulnerabilities/summaries", use_cache=not force)
+                vuln_payload = self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=not force)
                 vuln_summary = summarize_vulnerabilities(vuln_payload)
             except ArcaneAPIError as error:
                 errors.append(str(error))
@@ -901,7 +1004,7 @@ class ArcaneClient:
             "worst_cve": vuln_summary["worst"],
             "cve_counts": vuln_summary["counts"],
             "cve_total": vuln_summary["total"],
-            "deep_link": agent_deep_link(self.base_url, aid),
+            "deep_link": agent_deep_link(self.base_url, aid, self._resource_prefix),
             "checked_at": _utc_now_iso(),
             "error": errors[0] if errors else None,
         }
@@ -980,11 +1083,17 @@ class ArcaneClient:
             "timestamp": _utc_now_iso(),
         }
 
+        # Detect API resource prefix (v3.x /api/agents vs legacy /api/environments)
+        try:
+            self.list_agents(force=False)
+        except ArcaneAPIError:
+            pass
+
         # 1. Optional Arcane project backup before mutating stacks
         if project_backup:
             log(f"[Arcane] Backing up projects on agent {aid}...")
             projects = _extract_list(
-                self.request("GET", f"/api/agents/{aid}/projects", use_cache=False),
+                self.request("GET", self._agent_path(aid, "projects"), use_cache=False),
                 ("projects", "items"),
             )
             for proj in projects:
@@ -997,7 +1106,7 @@ class ArcaneClient:
                 log(f"[Arcane] Creating backup for project {pname} ({pid})...")
                 self.request(
                     "POST",
-                    f"/api/agents/{aid}/projects/{pid}/backups",
+                    self._agent_path(aid, f"projects/{pid}/backups"),
                     {},
                     initiator=initiator,
                     job_unit=job_unit,
@@ -1008,13 +1117,13 @@ class ArcaneClient:
         log(f"[Arcane] Checking Docker image updates on agent {aid}...")
         self.request(
             "POST",
-            f"/api/agents/{aid}/images/updates/check",
+            self._agent_path(aid, "images/updates/check"),
             {},
             initiator=initiator,
             job_unit=job_unit,
         )
         before_upd = summarize_image_updates(
-            self.request("GET", f"/api/agents/{aid}/images/updates/summary", use_cache=False)
+            self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=False)
         )
         result["updates_before"] = before_upd["available"]
         log(f"[Arcane] Image updates available: {before_upd['available']}")
@@ -1023,7 +1132,7 @@ class ArcaneClient:
         baseline_vuln = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "worst": "none", "total": 0}
         try:
             baseline_vuln = summarize_vulnerabilities(
-                self.request("GET", f"/api/agents/{aid}/images/vulnerabilities/summaries", use_cache=False)
+                self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
             )
         except ArcaneAPIError as error:
             log(f"[Arcane] Baseline vulnerability summary unavailable (continuing): {error}")
@@ -1043,7 +1152,7 @@ class ArcaneClient:
             log(f"[Arcane] Running pre-redeploy Trivy vulnerability scan (policy: block on {threshold})...")
             self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
             pre_vuln = summarize_vulnerabilities(
-                self.request("GET", f"/api/agents/{aid}/images/vulnerabilities/summaries", use_cache=False)
+                self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
             )
             result["worst_cve"] = pre_vuln["worst"]
             result["cve_counts"] = pre_vuln["counts"]
@@ -1073,7 +1182,7 @@ class ArcaneClient:
         log(f"[Arcane] Triggering Arcane updater run on agent {aid}...")
         self.request(
             "POST",
-            f"/api/agents/{aid}/updater/run",
+            self._agent_path(aid, "updater/run"),
             {},
             initiator=initiator,
             job_unit=job_unit,
@@ -1083,7 +1192,7 @@ class ArcaneClient:
         last_state = "running"
         while time.monotonic() < deadline:
             status_data = _extract_dict(
-                self.request("GET", f"/api/agents/{aid}/updater/status", use_cache=False)
+                self.request("GET", self._agent_path(aid, "updater/status"), use_cache=False)
             )
             running_flag = status_data.get("running")
             state_str = str(status_data.get("status") or status_data.get("state") or "").strip().lower()
@@ -1106,7 +1215,7 @@ class ArcaneClient:
             self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
         try:
             post_vuln = summarize_vulnerabilities(
-                self.request("GET", f"/api/agents/{aid}/images/vulnerabilities/summaries", use_cache=False)
+                self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
             )
         except ArcaneAPIError as error:
             log(f"[Arcane] Post-update vulnerability summary unavailable: {error}")
@@ -1131,7 +1240,7 @@ class ArcaneClient:
         # 6. Refresh remaining updates count
         try:
             after_upd = summarize_image_updates(
-                self.request("GET", f"/api/agents/{aid}/images/updates/summary", use_cache=False)
+                self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=False)
             )
             result["updates_after"] = after_upd["available"]
         except ArcaneAPIError:
@@ -1145,7 +1254,7 @@ class ArcaneClient:
         scanned = 0
         try:
             images = _extract_list(
-                self.request("GET", f"/api/agents/{agent_id}/images", use_cache=False),
+                self.request("GET", self._agent_path(agent_id, "images"), use_cache=False),
                 ("images", "items"),
             )
         except ArcaneAPIError as error:
@@ -1161,7 +1270,7 @@ class ArcaneClient:
             try:
                 self.request(
                     "POST",
-                    f"/api/agents/{agent_id}/images/{encoded_id}/vulnerabilities/scan",
+                    self._agent_path(agent_id, f"images/{encoded_id}/vulnerabilities/scan"),
                     {},
                     initiator=initiator,
                     job_unit=job_unit,

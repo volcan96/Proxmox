@@ -45,6 +45,8 @@ class MockArcaneState:
         self.backup_calls: list[str] = []
         self.scan_calls: list[str] = []
         self.redirect_to_other_origin = False
+        self.return_html = False
+        self.legacy_environments_only = False
 
 
 def start_mock_arcane_server(state: MockArcaneState):
@@ -72,11 +74,20 @@ def start_mock_arcane_server(state: MockArcaneState):
                 self.send_header("Location", "http://evil.example.invalid/steal")
                 self.end_headers()
                 return
+            if state.return_html:
+                body = b"<!DOCTYPE html><html><head><title>Login</title></head><body>Not API</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if not self._check_auth():
                 return
             path = urlsplit(self.path).path
             state.calls.append(("GET", path, dict(self.headers)))
-            if path == "/api/agents":
+            prefix = "/api/environments" if state.legacy_environments_only else "/api/agents"
+            if path == prefix:
                 self._send(200, {
                     "data": [
                         {"id": "agent-105", "name": "docker-media", "hostname": "docker-media", "status": "online"},
@@ -85,7 +96,7 @@ def start_mock_arcane_server(state: MockArcaneState):
                 })
             elif path == "/api/roles/permissions":
                 self._send(200, {"data": ["agents:read", "updater:run", "vulnerabilities:scan"]})
-            elif path == "/api/agents/agent-105/containers":
+            elif path == f"{prefix}/agent-105/containers":
                 self._send(200, {
                     "data": [
                         {"id": "c1", "name": "plex", "state": "running"},
@@ -93,9 +104,9 @@ def start_mock_arcane_server(state: MockArcaneState):
                         {"id": "c3", "name": "stopped-helper", "state": "exited"},
                     ]
                 })
-            elif path == "/api/agents/agent-105/images/updates/summary":
+            elif path == f"{prefix}/agent-105/images/updates/summary":
                 self._send(200, {"data": {"updatesAvailable": state.updates_available}})
-            elif path == "/api/agents/agent-105/images/vulnerabilities/summaries":
+            elif path == f"{prefix}/agent-105/images/vulnerabilities/summaries":
                 self._send(200, {
                     "data": [
                         {
@@ -107,11 +118,11 @@ def start_mock_arcane_server(state: MockArcaneState):
                         }
                     ]
                 })
-            elif path == "/api/agents/agent-105/projects":
+            elif path == f"{prefix}/agent-105/projects":
                 self._send(200, {"data": [{"id": "proj-media", "name": "media-stack"}]})
-            elif path == "/api/agents/agent-105/images":
+            elif path == f"{prefix}/agent-105/images":
                 self._send(200, {"data": [{"id": "sha256:abc123", "repoTags": ["ghcr.io/demo/app:latest"]}]})
-            elif path == "/api/agents/agent-105/updater/status":
+            elif path == f"{prefix}/agent-105/updater/status":
                 self._send(200, {"data": {"running": False, "state": "completed", "updated": 2}})
             else:
                 self._send(404, {"error": f"not found: {path}"})
@@ -217,6 +228,26 @@ def test_config_security_and_roundtrip():
             try:
                 arcane.validate_arcane_url(bad_url)
                 raise AssertionError(f"Should reject URL: {bad_url}")
+            except arcane.ArcaneConfigError:
+                pass
+
+        # Optional port persistence + URL resolution (IPv4, hostname, IPv6) + invalid port rejection
+        saved_port = arcane.save_config(conf, {
+            "enabled": True,
+            "url": "https://192.168.1.124",
+            "port": "3552",
+            "api_key": "arc_live_port_test_key",
+        })
+        assert saved_port["port"] == 3552
+        assert arcane.load_config(conf)["port"] == 3552
+        port_view = arcane.public_config_view(saved_port)
+        assert port_view["port"] == 3552
+        assert port_view["effective_url"] == "https://192.168.1.124:3552"
+        assert arcane.resolve_arcane_base_url("http://[::1]/arcane", 8443) == "http://[::1]:8443/arcane"
+        for bad_port in ("0", "65536", "-1", "abc"):
+            try:
+                arcane.validate_arcane_port(bad_port)
+                raise AssertionError(f"Should reject port: {bad_port}")
             except arcane.ArcaneConfigError:
                 pass
 
@@ -376,6 +407,43 @@ def test_phase1_phase2_phase3_end_to_end():
             assert res_warn["warning"] is True
             assert res_warn["status"] == "completed_with_warnings"
             assert state.updater_run_count == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_port_override_html_response_and_legacy_environments():
+    state = MockArcaneState()
+    srv, _base_url = start_mock_arcane_server(state)
+    port = srv.server_address[1]
+    try:
+        arcane.invalidate_cache()
+        # 1. Explicit port override connects to http://127.0.0.1:<port>
+        client = arcane.ArcaneClient("http://127.0.0.1", state.expected_key, port=port, verify_tls=False)
+        assert client.base_url == f"http://127.0.0.1:{port}"
+        assert len(client.list_agents(force=True)) == 2
+
+        # 2. HTML response raises ARCANE_HTML_RESPONSE with actionable guidance instead of JSON crash
+        state.return_html = True
+        try:
+            client.list_agents(force=True)
+            raise AssertionError("Expected ARCANE_HTML_RESPONSE on HTML body")
+        except arcane.ArcaneAPIError as err:
+            assert err.code == "ARCANE_HTML_RESPONSE", f"Unexpected code: {err.code}"
+            assert "HTML" in str(err) and "3552" in str(err)
+        finally:
+            state.return_html = False
+
+        # 3. Legacy Arcane v1/v2 (/api/environments) automatic fallback
+        state.legacy_environments_only = True
+        legacy_client = arcane.ArcaneClient("http://127.0.0.1", state.expected_key, port=port, verify_tls=False)
+        agents = legacy_client.list_agents(force=True)
+        assert len(agents) == 2
+        assert legacy_client._resource_prefix == "environments"
+        snap = legacy_client.summarize_agent("agent-105", agents[0], force=True)
+        assert snap["containers_running"] == 2
+        assert snap["updates_available"] == 2
+        assert snap["deep_link"] == f"http://127.0.0.1:{port}/environments/agent-105/containers"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -548,6 +616,8 @@ def test_server_api_v1_diagnostics_and_ui_js():
         'id="arcane-agents-overview"',
         'id="arcane-settings-card"',
         'id="arcane-settings-open"',
+        'id="arcane-port"',
+        'id="arcane-effective-url"',
         "docker-badge",
         "renderArcaneDetailSection",
         "safeArcaneHref",
@@ -569,6 +639,7 @@ if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
     test_phase1_phase2_phase3_end_to_end()
+    test_port_override_html_response_and_legacy_environments()
     test_job_runner_snapshot_and_state_and_status_model()
     test_server_api_v1_diagnostics_and_ui_js()
     print("OK: all Arcane integration tests passed")
