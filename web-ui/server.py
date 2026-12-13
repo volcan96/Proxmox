@@ -71,6 +71,15 @@ except ImportError:  # pragma: no cover - direct module-loading fallback for tes
     load_api_token_config = _api_tokens_module.load_config
     revoke_api_token = _api_tokens_module.revoke_token
 
+try:
+    import arcane_client as arcane_mod
+except ImportError:  # pragma: no cover - direct module-loading fallback for tests
+    _arcane_spec = importlib.util.spec_from_file_location(
+        "ultimate_updater_arcane_client", Path(__file__).with_name("arcane_client.py")
+    )
+    arcane_mod = importlib.util.module_from_spec(_arcane_spec)
+    _arcane_spec.loader.exec_module(arcane_mod)
+
 
 DEFAULT_STATUS_FILE = Path("/etc/ultimate-updater/status.json")
 
@@ -175,6 +184,7 @@ VISIBLE_JOB_LIMIT = 20
 DEFAULT_BACKUP_STATE_FILE = Path("/var/lib/ultimate-updater/external-backup-verification.json")
 DEFAULT_AUTH_FILE = Path("/etc/ultimate-updater/web-auth.json")
 DEFAULT_API_TOKEN_FILE = Path("/etc/ultimate-updater/api-tokens.json")
+DEFAULT_ARCANE_CONFIG_FILE = Path("/etc/ultimate-updater/arcane.conf")
 DEFAULT_INTERNAL_SSH_FILE = Path("/etc/ultimate-updater/internal-ssh.conf")
 DEFAULT_SCHEDULER_FILE = Path("/etc/ultimate-updater/schedules.json")
 DEFAULT_SCHEDULER_UNIT_DIR = Path("/etc/systemd/system")
@@ -193,7 +203,7 @@ WEB_UI_TRUSTED_AUTH_ASSERTION_FILE_ENV = "WEB_UI_TRUSTED_AUTH_ASSERTION_FILE"
 WEB_UI_TRUSTED_AUTH_DEFAULT_IDENTITY_HEADER = "Remote-User"
 WEB_UI_TRUSTED_AUTH_ASSERTION_HEADER = "X-UU-Gateway-Assertion"
 TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-JOB_RE = re.compile(r"^ultimate-updater-(?:update|check|reboot|repair)-[A-Za-z0-9_.-]+$")
+JOB_RE = re.compile(r"^ultimate-updater-(?:update|check|reboot|repair|arcane-update)-[A-Za-z0-9_.-]+$")
 API_JOB_RE = JOB_RE
 REPAIR_ACTIONS = {
     "full-repair": "Full APT/dpkg repair",
@@ -1211,7 +1221,7 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     <section id="dashboard-work-needed" class="dashboard-work-needed" aria-live="polite" hidden></section>
     <section id="systems" class="systems-panel"><div class="section-title"><div class="heading-with-help"><div><h2>Systems</h2><span class="hint">Organized by Proxmox node and external target</span></div><span class="help-control"><button class="help-trigger" type="button" aria-label="About Systems" aria-expanded="false" aria-controls="systems-help-popover">?</button><span id="systems-help-popover" class="help-popover" role="tooltip"><p>Systems shows the complete active inventory grouped by Proxmox node and external target. Status and update information comes from the latest available check data.</p><p>Guests without current update information remain part of the inventory; status data is only an enrichment of the inventory.</p></span></span></div><div class="systems-header-actions"><button type="button" id="clear-errors-btn" class="danger clear-errors-btn" hidden>Clear errors</button><span class="view-note">Checks and updates use the existing CLI</span></div></div><p class="node-scope-help">Check/Update node: Only this node. LXCs and VMs are not checked or updated.</p><div id="system-data-loading" class="system-data-loading" role="status" aria-live="polite" hidden><span class="system-data-loading-spinner" aria-hidden="true"></span><span>Loading system inventory and status…</span></div><div id="targets" class="targets"></div><section id="details" class="details" hidden></section></section>
     <section id="jobs" class="jobs" hidden></section>
-    <section id="interactive-terminal-panel" class="interactive-terminal-panel" hidden aria-live="polite"><div class="interactive-terminal-dialog" role="dialog" aria-modal="true" aria-labelledby="interactive-terminal-heading"><div class="section-title"><div><h2 id="interactive-terminal-heading">Live terminal</h2><span id="interactive-terminal-title" class="hint"></span></div><div class="interactive-terminal-header-actions"><span id="interactive-terminal-status" class="pill warn">Disconnected</span><button id="interactive-terminal-stop" class="danger" type="button" hidden>Stop job</button><button id="interactive-terminal-detach" type="button" aria-label="Close window">Close window</button></div></div><div id="interactive-terminal" class="interactive-terminal" aria-label="Interactive job terminal"></div><div id="interactive-terminal-keybar" class="interactive-terminal-keybar" aria-label="Terminal keys" hidden><button type="button" data-interactive-key="Escape" disabled>Esc</button><button type="button" data-interactive-key="Tab" disabled>Tab</button><button type="button" data-interactive-key="ArrowLeft" aria-label="Left" disabled>←</button><button type="button" data-interactive-key="ArrowUp" aria-label="Up" disabled>↑</button><button type="button" data-interactive-key="ArrowDown" aria-label="Down" disabled>↓</button><button type="button" data-interactive-key="ArrowRight" aria-label="Right" disabled>→</button><button type="button" data-interactive-key="Enter" disabled>Enter</button></div><p id="interactive-terminal-help" class="interactive-terminal-help">Ctrl-C detaches from the terminal; the job keeps running.</p><div id="interactive-terminal-message" class="management-message" hidden></div><div class="interactive-terminal-actions"><div class="interactive-terminal-font-controls" aria-label="Terminal font size"><button id="interactive-terminal-font-decrease" type="button" aria-label="Decrease terminal font size">A−</button><span id="interactive-terminal-font-size">11px</span><button id="interactive-terminal-font-increase" type="button" aria-label="Increase terminal font size">A+</button></div><a id="interactive-terminal-download" class="job-download" href="#" download>Download full log</a></div></div></section>
+    <section id="interactive-terminal-panel" class="interactive-terminal-panel" hidden aria-live="polite"><div class="interactive-terminal-dialog" role="dialog" aria-modal="true" aria-labelledby="interactive-terminal-heading"><div class="section-title"><div><h2 id="interactive-terminal-heading">Live terminal</h2><span id="interactive-terminal-title" class="hint"></span></div><div class="interactive-terminal-header-actions"><span id="interactive-terminal-status" class="pill warn">Disconnected</span><button id="interactive-terminal-stop" class="danger" type="button" hidden>Stop job</button><button id="interactive-terminal-detach" type="button" aria-label="Close window">Close window</button></div></div><div id="interactive-terminal" class="interactive-terminal" aria-label="Interactive job terminal"></div><div id="interactive-terminal-keybar" class="interactive-terminal-keybar" aria-label="Terminal keys" hidden><button type="button" data-interactive-key="Escape" disabled>Esc</button><button type="button" data-interactive-key="Tab" disabled>Tab</button><button type="button" data-interactive-key="ArrowLeft" aria-label="Left" disabled>←</button><button type="button" data-interactive-key="ArrowUp" aria-label="Up" disabled>↑</button><button type="button" data-interactive-key="ArrowDown" aria-label="Down" disabled>↓</button><button type="button" data-interactive-key="ArrowRight" aria-label="Right" disabled>→</button><button type="button" data-interactive-key="Enter" disabled>Enter</button></div><p id="interactive-terminal-help" class="interactive-terminal-help">Ctrl-C detaches from the terminal; the job keeps running.</p><div id="interactive-terminal-message" class="management-message" hidden></div><div class="interactive-terminal-actions"><div class="interactive-terminal-font-controls" aria-label="Terminal font size"><button id="interactive-terminal-font-decrease" type="button" aria-label="Decrease terminal font size">A−</button><span id="interactive-terminal-font-size">11px</span><button id="interactive-terminal-font-increase" type="button" aria-label="Increase terminal font size">A+</button></div><div class="interactive-terminal-log-buttons"><button id="interactive-terminal-copy" type="button" class="job-copy">Copy log</button><a id="interactive-terminal-download" class="job-download" href="#" download>Download full log</a></div></div></div></section>
     </section>
     <section id="settings-page" class="page-section" hidden><div class="section-title"><div><h2>Settings</h2><span class="hint">Configure the existing Ultimate Updater behavior.</span></div></div><section class="management-grid settings-grid"><section class="settings-config-area" id="config-panel"><div class="section-title"><div><h2>Configuration</h2><span class="hint">Known settings only · update.conf remains the source of truth</span></div></div><form id="config-form" class="management-form open"></form><div id="config-message" class="management-message"></div></section></section><h2 class="settings-management-title">Connection management</h2><section class="management-grid connection-management-grid"><section class="management-panel" id="internal-ssh-card"><div class="section-title"><div><h2>Internal SSH Connections <span class="help-control"><button class="help-trigger" type="button" aria-label="About Internal SSH Connections" aria-expanded="false" aria-controls="internal-ssh-help">?</button><span id="internal-ssh-help" class="help-popover" role="tooltip"><p>Cluster nodes are detected automatically. Add an SSH connection only when a VM or LXC requires direct SSH access.</p><p>External systems are managed separately under External Targets.</p></span></span></h2><span class="hint">Manage SSH access for nodes and internal guests.</span></div><button id="internal-ssh-open" type="button">Open SSH settings</button></div></section><section class="management-panel" id="external-panel"><div class="section-title"><div><h2>External systems</h2><span class="hint">SSH targets from targets.conf</span></div><button id="target-add">+ Add system</button></div><div id="managed-targets"></div><form id="target-form" class="management-form"></form><div id="target-message" class="management-message"></div></section><section class="management-panel internal-ssh-view" id="internal-ssh-view" hidden><div class="section-title"><div><h2>Internal SSH Connections</h2><span class="hint">Nodes are detected automatically; add guest SSH access only when needed.</span></div><button id="internal-ssh-back" type="button">Back to settings</button></div><div class="settings-group"><h3>Proxmox Nodes</h3><div id="internal-ssh-nodes"><div class="empty">Loading…</div></div></div><div class="settings-group"><h3>Virtual Machines</h3><div id="internal-ssh-vms"><div class="empty">Loading…</div></div><button type="button" class="internal-ssh-add" data-ssh-add="vm">+ Add VM SSH connection</button></div><div class="settings-group"><h3>LXC Containers</h3><div id="internal-ssh-lxcs"><div class="empty">Loading…</div></div><button type="button" class="internal-ssh-add" data-ssh-add="lxc">+ Add LXC SSH connection</button></div><div id="internal-ssh-message" class="management-message"></div></section></section></section>
     <section id="scheduler-page" class="page-section" hidden><section class="management-panel scheduler-placeholder"><h2>Scheduler</h2><p>Scheduled checks and updates are planned for a future release.</p><p>Planned functionality:</p><ul><li>Check all systems</li><li>Update all systems</li><li>Check or update a single system</li><li>Enable or disable schedules</li><li>Individual schedules per job</li><li>Existing safety and include/exclude rules will continue to apply</li></ul><p>Coming in a future release.</p></section></section>
@@ -1270,7 +1280,9 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function TARGET_UPDATEABLE(t){return updateGate(t).enabled}
     function rememberLogScroll(node){if(suppressLogScroll||!node.isConnected||node.id!==`log-${openJobLogId}`)return;const distance=node.scrollHeight-node.scrollTop-node.clientHeight;logAutoFollow=distance<=LOG_BOTTOM_TOLERANCE;logScrollTop=node.scrollTop;const latest=node.parentElement?.querySelector('.log-latest');if(latest)latest.hidden=logAutoFollow}
     function attachLogScroll(node){if(node.dataset.scrollAttached==='true')return;node.dataset.scrollAttached='true';node.addEventListener('scroll',()=>rememberLogScroll(node));}
-    function createLogActions(node,unit){let actions=node.parentElement?.querySelector('.log-actions');if(!actions){actions=document.createElement('div');actions.className='log-actions';node.insertAdjacentElement('beforebegin',actions)}let download=actions.querySelector('.job-download');if(!download){download=document.createElement('a');download.className='job-download';download.dataset.downloadJob=unit;download.href=`/api/jobs/${encodeURIComponent(unit)}/download`;download.textContent='Download full log';actions.prepend(download)}return actions}
+    async function copyTextToClipboard(value){const textValue=String(value??'');if(navigator.clipboard&&typeof navigator.clipboard.writeText==='function'&&window.isSecureContext){try{await navigator.clipboard.writeText(textValue);return true}catch(_err){}}const area=document.createElement('textarea');area.value=textValue;area.setAttribute('readonly','');area.style.position='fixed';area.style.top='-9999px';area.style.left='-9999px';area.style.opacity='0';document.body.appendChild(area);area.focus();area.select();let ok=false;try{ok=document.execCommand('copy')}catch(_err){ok=false}finally{area.remove()}return ok}
+    async function copyJobLog(unit,button=null,fallbackNode=null){if(!unit)return false;const originalLabel=button?.textContent||'Copy log';if(button){button.disabled=true;button.textContent='Copying…'}try{let logText='';try{const res=await fetch(`/api/jobs/${encodeURIComponent(unit)}/download`,{cache:'no-store'});if(res.ok)logText=await res.text()}catch(_err){}if(!logText&&fallbackNode&&fallbackNode.textContent&&fallbackNode.textContent!=='(no journal output)'){logText=fallbackNode.textContent}if(!logText){try{const d=await api(`/api/jobs/${encodeURIComponent(unit)}/log`);if(typeof d.log==='string')logText=d.log}catch(_err){}}if(!logText){notice('No job log output is available to copy.',true);return false}const copied=await copyTextToClipboard(logText);if(!copied){notice('Could not copy log output to the clipboard.',true);return false}if(button&&button.isConnected){button.textContent='Copied!';button.classList.add('copied');setTimeout(()=>{if(button.isConnected){button.textContent=originalLabel;button.classList.remove('copied')}},2000)}return true}finally{if(button&&button.isConnected)button.disabled=false}}
+    function createLogActions(node,unit){let actions=node.parentElement?.querySelector('.log-actions');if(!actions){actions=document.createElement('div');actions.className='log-actions';node.insertAdjacentElement('beforebegin',actions)}let download=actions.querySelector('.job-download');if(!download){download=document.createElement('a');download.className='job-download';download.dataset.downloadJob=unit;download.href=`/api/jobs/${encodeURIComponent(unit)}/download`;download.textContent='Download full log';actions.prepend(download)}let copyBtn=actions.querySelector('.job-copy');if(!copyBtn){copyBtn=document.createElement('button');copyBtn.type='button';copyBtn.className='job-copy';copyBtn.dataset.copyJob=unit;copyBtn.textContent='Copy log';copyBtn.addEventListener('click',()=>copyJobLog(unit,copyBtn,node));download.insertAdjacentElement('afterend',copyBtn)}return actions}
     function createLogLatest(node,unit){const actions=createLogActions(node,unit);let latest=actions.querySelector('.log-latest');if(latest)return latest;latest=document.createElement('button');latest.type='button';latest.className='log-latest';latest.textContent='Jump to latest';latest.hidden=true;latest.addEventListener('click',()=>{logAutoFollow=true;node.scrollTop=node.scrollHeight;logScrollTop=node.scrollTop;latest.hidden=true});actions.append(latest);return latest}
     async function loadJobLog(unit,node){const job=jobs.find(j=>j.unit===unit),final=job&&job.state!=='running';if(final&&finalLogLoaded.has(unit)||logLoading.has(unit))return;if(!final)finalLogLoaded.delete(unit);logLoading.add(unit);try{const d=await api(`/api/jobs/${encodeURIComponent(unit)}/log`);node.hidden=false;const logText=typeof d.log==='string'?d.log:'';node.textContent=logText||'(no journal output)';if(logAutoFollow){node.scrollTop=node.scrollHeight}else{node.scrollTop=logScrollTop}logScrollTop=node.scrollTop;const latest=node.parentElement?.querySelector('.log-latest');if(latest)latest.hidden=logAutoFollow;if(final&&logText)finalLogLoaded.add(unit)}catch(e){notice(e.message,true)}finally{logLoading.delete(unit)}}
     function renderJobs(){const n=document.getElementById('jobs');if(!jobs.length){n.hidden=true;openJobLogId=null;return}if(openJobLogId&&!jobs.some(j=>j.unit===openJobLogId))openJobLogId=null;n.hidden=false;suppressLogScroll=true;n.innerHTML='<div class="section-title"><h2>Jobs</h2><span class="hint">Server-side state · safe across browser/device changes</span></div>'+jobs.map(j=>{const open=j.unit===openJobLogId;return `<div class="job"><code>${esc(j.unit)}</code><span>${esc(friendlyJobTarget(j.target))}</span><span class="pill ${j.state==='completed'?'good':j.state==='failed'||j.state==='interrupted'?'bad':'warn'}">${esc(j.state==='completed_with_warnings'?'Please check':j.state)}</span><button data-job="${esc(j.unit)}">${open?'Hide log':'Show log'}</button><div class="log" id="log-${esc(j.unit)}"${open?'':' hidden'}></div></div>`}).join('');suppressLogScroll=false;n.querySelectorAll('button[data-job]').forEach(b=>b.addEventListener('click',async()=>{const unit=b.dataset.job;const node=document.getElementById(`log-${unit}`);if(openJobLogId===unit){openJobLogId=null;node.hidden=true;b.textContent='Show log';return}openJobLogId=unit;logAutoFollow=true;logScrollTop=0;node.hidden=false;b.textContent='Hide log';await loadJobLog(unit,node);attachLogScroll(node)}));if(openJobLogId){const node=document.getElementById(`log-${openJobLogId}`);if(node){node.scrollTop=logAutoFollow?node.scrollHeight:logScrollTop;loadJobLog(openJobLogId,node).then(()=>{if(openJobLogId===node.id.slice(4))attachLogScroll(node)})}}}
@@ -1281,8 +1293,8 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function formatJobDuration(startedAt,finishedAt){if(!startedAt)return '';const start=Date.parse(startedAt),end=finishedAt?Date.parse(finishedAt):Date.now();if(!Number.isFinite(start)||!Number.isFinite(end))return '';const sec=Math.max(0,Math.round((end-start)/1000));if(sec<60)return `${sec}s`;const min=Math.floor(sec/60),rem=sec%60;return rem?`${min}m ${rem}s`:`${min}m`}
     function jobFinishedValue(job){const finished=Date.parse(job?.finished_at||'');if(Number.isFinite(finished))return finished;return jobSortValue(job||{})}
     function selectPrimaryTerminalJob(candidates){if(!Array.isArray(candidates)||!candidates.length)return null;const sorted=[...candidates].sort((a,b)=>{const diff=jobFinishedValue(b)-jobFinishedValue(a);if(Math.abs(diff)<=15000){const aGlobal=a?.target==='all-systems'?1:0,bGlobal=b?.target==='all-systems'?1:0;if(aGlobal!==bGlobal)return bGlobal-aGlobal;const aRemote=a?.remote?1:0,bRemote=b?.remote?1:0;if(aRemote!==bRemote)return aRemote-bRemote}if(diff!==0)return diff;return String(b?.unit||'').localeCompare(String(a?.unit||''))});return sorted[0]}
-    function jobOutcomeMessage(job){const targetLabel=job?.target==='all-systems'?'all systems':friendlyJobTarget(job?.target),verb=job?.type==='check'?'Check':job?.type==='repair'?'Repair':job?.type==='reboot'?'Reboot':job?.type==='selfupdate'?'Self-update':'Update';if(job?.state==='completed')return [`${verb} for ${targetLabel} completed.`,false];if(job?.state==='completed_with_warnings'){const errCount=(currentStatus.targets||[]).filter(t=>t&&(t.check_status==='error'||Boolean(t.error))).length;const suffix=job?.type==='check'&&errCount>0?` (${errCount} target${errCount===1?'':'s'} need attention)`:'';return [`${verb} for ${targetLabel} finished with warnings${suffix}.`,false]}if(job?.state==='cancelled')return [`${verb} for ${targetLabel} was cancelled.`,false];if(job?.state==='interrupted')return [`${verb} for ${targetLabel} was interrupted.`,true];const exitPart=Number.isInteger(job?.exit_code)?` (exit ${job.exit_code})`:'';return [`${verb} for ${targetLabel} failed${exitPart}.`,true]}
-    async function loadJobs(generation=authGeneration){const reqSeq=++jobsRequestSeq;try{const d=await api('/api/jobs',{cache:'no-store'});if(reqSeq!==jobsRequestSeq||generation!==authGeneration||!window.__uu_authenticated)return;const previous=new Map(jobs.map(job=>[job.unit,job.state]));jobs=sortJobs(Array.isArray(d.jobs)?d.jobs:[]);const terminalStates=['completed','completed_with_warnings','failed','interrupted','cancelled'];const activeStates=['running','pending','starting','unresolved'];const newlyFinished=jobs.filter(job=>terminalStates.includes(job.state)&&(activeStates.includes(previous.get(job.unit))||(lastStartedJobUnit&&job.unit===lastStartedJobUnit)));const primaryFinished=selectPrimaryTerminalJob(newlyFinished);const statusRefreshJobFinished=newlyFinished.some(isStatusRefreshJob);if(primaryFinished){lastFinishedJobUnit=primaryFinished.unit;dismissedFinishedJobs.delete(lastFinishedJobUnit);if(statusRefreshJobFinished){workNeededCollapsed=false;workNeededShowAllClear=true;workNeededLastJobUnit=primaryFinished.unit}if(newlyFinished.some(job=>job.unit===lastStartedJobUnit))lastStartedJobUnit=null}renderJobs();reorderJobDom();if(jobsLoadError){jobsLoadError=false;notice('Job list refreshed.')}if(statusRefreshJobFinished){await loadStatus(generation);if(openDetailId){const refreshed=(currentStatus.targets||[]).find(item=>item&&item.id===openDetailId);if(refreshed){openDetailId=null;renderDetails(refreshed)}}}if(reqSeq!==jobsRequestSeq||generation!==authGeneration||!window.__uu_authenticated)return;if(primaryFinished){const [msg,isErr]=jobOutcomeMessage(primaryFinished);notice(msg,isErr,primaryFinished.unit);renderDashboardJobStatus()}clearTimeout(pollTimer);pollTimer=setTimeout(()=>loadJobs(generation),jobs.some(isActiveJob)?2000:10000);render(currentStatus)}catch(e){if(reqSeq!==jobsRequestSeq||generation!==authGeneration||!window.__uu_authenticated)return;if(!jobsLoadError){jobsLoadError=true;notice('Job list could not be refreshed. Existing job data is retained; retrying shortly.',true)}clearTimeout(pollTimer);pollTimer=setTimeout(()=>loadJobs(generation),10000)}}
+    function jobOutcomeMessage(job){const targetLabel=job?.target==='all-systems'?'all systems':friendlyJobTarget(job?.target),verb=job?.type==='check'?'Check':job?.type==='repair'?'Repair':job?.type==='reboot'?'Reboot':job?.type==='selfupdate'?'Self-update':'Update';if(job?.state==='completed')return [`${verb} for ${targetLabel} completed.`,false];if(job?.state==='skipped')return [`${verb} for ${targetLabel}: no updates were needed.`,false];if(job?.state==='completed_with_warnings'){const diagSummary=job?.diagnostic?.summary;if(diagSummary)return [`${verb} for ${targetLabel} finished with warnings: ${diagSummary}`,false];const errCount=(currentStatus.targets||[]).filter(t=>t&&(t.check_status==='error'||Boolean(t.error))).length;const suffix=job?.type==='check'&&errCount>0?` (${errCount} target${errCount===1?'':'s'} need attention)`:'';return [`${verb} for ${targetLabel} finished with warnings${suffix}.`,false]}if(job?.state==='cancelled')return [`${verb} for ${targetLabel} was cancelled.`,false];if(job?.state==='interrupted')return [`${verb} for ${targetLabel} was interrupted.`,true];const exitPart=Number.isInteger(job?.exit_code)?` (exit ${job.exit_code})`:'';const diagSummary=job?.diagnostic?.summary;return [diagSummary?`${verb} for ${targetLabel} failed${exitPart}: ${diagSummary}`:`${verb} for ${targetLabel} failed${exitPart}.`,true]}
+    async function loadJobs(generation=authGeneration){const reqSeq=++jobsRequestSeq;try{const d=await api('/api/jobs',{cache:'no-store'});if(reqSeq!==jobsRequestSeq||generation!==authGeneration||!window.__uu_authenticated)return;const previous=new Map(jobs.map(job=>[job.unit,job.state]));jobs=sortJobs(Array.isArray(d.jobs)?d.jobs:[]);const terminalStates=['completed','completed_with_warnings','skipped','failed','interrupted','cancelled'];const activeStates=['running','pending','starting','unresolved'];const newlyFinished=jobs.filter(job=>terminalStates.includes(job.state)&&(activeStates.includes(previous.get(job.unit))||(lastStartedJobUnit&&job.unit===lastStartedJobUnit)));const primaryFinished=selectPrimaryTerminalJob(newlyFinished);const statusRefreshJobFinished=newlyFinished.some(isStatusRefreshJob);if(primaryFinished){lastFinishedJobUnit=primaryFinished.unit;dismissedFinishedJobs.delete(lastFinishedJobUnit);if(statusRefreshJobFinished){workNeededCollapsed=false;workNeededShowAllClear=true;workNeededLastJobUnit=primaryFinished.unit}if(newlyFinished.some(job=>job.unit===lastStartedJobUnit))lastStartedJobUnit=null}renderJobs();reorderJobDom();if(jobsLoadError){jobsLoadError=false;notice('Job list refreshed.')}if(statusRefreshJobFinished){await loadStatus(generation);if(openDetailId){const refreshed=(currentStatus.targets||[]).find(item=>item&&item.id===openDetailId);if(refreshed){openDetailId=null;renderDetails(refreshed)}}}if(reqSeq!==jobsRequestSeq||generation!==authGeneration||!window.__uu_authenticated)return;if(primaryFinished){const [msg,isErr]=jobOutcomeMessage(primaryFinished);notice(msg,isErr,primaryFinished.unit);renderDashboardJobStatus()}clearTimeout(pollTimer);pollTimer=setTimeout(()=>loadJobs(generation),jobs.some(isActiveJob)?2000:10000);render(currentStatus)}catch(e){if(reqSeq!==jobsRequestSeq||generation!==authGeneration||!window.__uu_authenticated)return;if(!jobsLoadError){jobsLoadError=true;notice('Job list could not be refreshed. Existing job data is retained; retrying shortly.',true)}clearTimeout(pollTimer);pollTimer=setTimeout(()=>loadJobs(generation),10000)}}
     updaterVersion=null;
     function versionDisplay(data,value,commitValue,betaValue){if(!value)return 'Unavailable';let display=value;if(data?.branch==='beta'&&Number.isInteger(betaValue))display+=` Beta ${betaValue}`;else if(data?.branch==='develop')display+=' develop';if((data?.branch==='beta'||data?.branch==='develop')&&/^[0-9a-f]{40}$/.test(commitValue||''))display+=` · ${commitValue.slice(0,7)}`;return display}
     const shortCommit=value=>value&&/^[0-9a-f]{40}$/.test(value)?value.slice(0,7):(value||'Unknown');
@@ -1346,10 +1358,10 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function rebootTargetBlocked(t){return running(t.id)||running(t.node||'')||t.reachable!==true||t.check_status==='offline'}
     const REPAIR_OPTIONS=[{id:'full-repair',label:'Full APT / dpkg repair',desc:'Safely clears stale unheld locks, finishes interrupted dpkg, fixes broken dependencies, and refreshes APT lists.',cmd:'safe lock check → dpkg --configure -a → apt-get -f install -y → apt-get update'},{id:'dpkg-configure',label:'Finish interrupted dpkg',desc:'Completes packages left half-configured after an interrupted update or reboot.',cmd:'dpkg --configure -a --force-confdef --force-confold'},{id:'apt-fix-broken',label:'Fix broken dependencies',desc:'Resolves unmet package dependencies and repairs half-installed packages.',cmd:'apt-get -o DPkg::Lock::Timeout=60 -f install -y'},{id:'clear-apt-locks',label:'Clear stale APT / dpkg locks',desc:'Checks lock files with fuser/lsof/flock; aborts if held by an active process, removes stale locks only, then runs dpkg --configure -a.',cmd:'safe check & remove unheld /var/lib/{dpkg,apt}/*lock → dpkg --configure -a'},{id:'apt-refresh-clock',label:'Refresh APT lists (clock-skew safe)',desc:'Updates package indexes with lock wait and 15-minute clock-skew tolerance.',cmd:'apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Max-FutureTime=900'},{id:'apt-clean',label:'Clean APT cache & autoremove',desc:'Clears cached .deb archives to free disk space and removes orphaned packages.',cmd:'apt-get clean && apt-get --purge autoremove -y && apt-get autoclean -y'}];
     function repairTargetSupported(t){return Boolean(t&&['host','lxc','vm','external'].includes(t.type)&&!isWindowsTarget(t))}
-    function repairTargetBlocked(t){return !t||running(t.id)||t.check_status==='offline'}
+    function repairTargetBlocked(t){return !t||running(t.id)||((t.type==='host'||t.type==='external')&&t.check_status==='offline')}
     let activeRepairTarget=null;
     function closeRepairModal(){const modal=document.getElementById('repair-modal');if(modal)modal.classList.remove('open');activeRepairTarget=null}
-    function openRepairModal(t){if(!repairTargetSupported(t))return;const modal=document.getElementById('repair-modal'),targetLabel=document.getElementById('repair-modal-target'),errorBox=document.getElementById('repair-modal-error'),list=document.getElementById('repair-options-list'),msg=document.getElementById('repair-modal-message'),runBtn=document.getElementById('repair-run-btn');if(!modal||!list)return;activeRepairTarget=t;if(targetLabel)targetLabel.textContent=`${friendlyType(t)} · ${friendlyTarget(t)}${t.node&&t.type!=='host'?` (on ${t.node})`:''}`;const [errText]=detailError(t),hasErr=t.check_status==='error'||Boolean(t.error);if(errorBox){if(hasErr&&errText&&errText!=='No recorded error'){errorBox.hidden=false;errorBox.innerHTML=`<strong>Current recorded error</strong><span>${esc(errText)}</span>`}else{errorBox.hidden=true;errorBox.replaceChildren()}}const defaultAction=/lock|frontend/i.test(errText||'')?'clear-apt-locks':/not valid yet|clock/i.test(errText||'')?'apt-refresh-clock':/dpkg|configure|audit/i.test(errText||'')?'dpkg-configure':'full-repair';list.replaceChildren();REPAIR_OPTIONS.forEach(opt=>{const label=document.createElement('label');label.className='repair-option';label.innerHTML=`<input type="radio" name="repair_action" value="${esc(opt.id)}"${opt.id===defaultAction?' checked':''}><span class="repair-option-body"><strong>${esc(opt.label)}</strong><span class="repair-option-desc">${esc(opt.desc)}</span><code class="repair-option-cmd">${esc(opt.cmd)}</code></span>`;list.appendChild(label)});if(msg){msg.className='management-message';msg.textContent=repairTargetBlocked(t)?(t.check_status==='offline'?'This target is currently offline.':'A job is already running for this target.'):''}if(runBtn)runBtn.disabled=repairTargetBlocked(t);modal.classList.add('open')}
+    function openRepairModal(t){if(!repairTargetSupported(t))return;const modal=document.getElementById('repair-modal'),targetLabel=document.getElementById('repair-modal-target'),errorBox=document.getElementById('repair-modal-error'),list=document.getElementById('repair-options-list'),msg=document.getElementById('repair-modal-message'),runBtn=document.getElementById('repair-run-btn');if(!modal||!list)return;activeRepairTarget=t;if(targetLabel)targetLabel.textContent=`${friendlyType(t)} · ${friendlyTarget(t)}${t.node&&t.type!=='host'?` (on ${t.node})`:''}`;const [errText]=detailError(t),hasErr=t.check_status==='error'||Boolean(t.error);if(errorBox){if(hasErr&&errText&&errText!=='No recorded error'){errorBox.hidden=false;errorBox.innerHTML=`<strong>Current recorded error</strong><span>${esc(errText)}</span>`}else{errorBox.hidden=true;errorBox.replaceChildren()}}const defaultAction=/lock|frontend/i.test(errText||'')?'clear-apt-locks':/not valid yet|clock/i.test(errText||'')?'apt-refresh-clock':/dpkg|configure|audit/i.test(errText||'')?'dpkg-configure':'full-repair';list.replaceChildren();REPAIR_OPTIONS.forEach(opt=>{const label=document.createElement('label');label.className='repair-option';label.innerHTML=`<input type="radio" name="repair_action" value="${esc(opt.id)}"${opt.id===defaultAction?' checked':''}><span class="repair-option-body"><strong>${esc(opt.label)}</strong><span class="repair-option-desc">${esc(opt.desc)}</span><code class="repair-option-cmd">${esc(opt.cmd)}</code></span>`;list.appendChild(label)});if(msg){msg.className='management-message';const guestAutoStart=(t.type==='lxc'||t.type==='vm')&&(t.check_status==='stopped'||t.check_status==='offline'||t.reachable===false);msg.textContent=repairTargetBlocked(t)?((t.type==='host'||t.type==='external')&&t.check_status==='offline'?'This target is currently offline.':'A job is already running for this target.'):(guestAutoStart?'This guest is currently stopped; the repair job will start it automatically and shut it back down when finished.':'')}if(runBtn)runBtn.disabled=repairTargetBlocked(t);modal.classList.add('open')}
     async function runTargetRepair(t,actionId,triggerBtn=null){if(!repairTargetSupported(t)||repairTargetBlocked(t))return false;const opt=REPAIR_OPTIONS.find(item=>item.id===actionId);if(!opt)return false;const label=t.type==='host'?`node ${friendlyTarget(t)}`:friendlyTarget(t);if(!confirm(`Run "${opt.label}" on ${label}?\n\nCommand: ${opt.cmd}\n\nLive output will appear in the Jobs section.`))return false;if(triggerBtn)triggerBtn.disabled=true;try{const result=await api(`/api/targets/${encodeURIComponent(t.id)}/repair`,{method:'POST',body:JSON.stringify({action:actionId})});notice(result.message||`${opt.label} started.`);closeRepairModal();jobsUserCollapsed=false;jobsExpanded=true;await loadJobs();await loadStatus();document.getElementById('jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'});return true}catch(error){const modal=document.getElementById('repair-modal'),msg=document.getElementById('repair-modal-message');if(modal?.classList.contains('open')&&msg){msg.className='management-message error';msg.textContent=error.message||'Repair job could not be started.'}notice(error.message||'Repair job could not be started.',true);return false}finally{if(triggerBtn&&triggerBtn.isConnected)triggerBtn.disabled=false}}
     document.getElementById('repair-modal-close')?.addEventListener('click',closeRepairModal);
     document.getElementById('repair-cancel-btn')?.addEventListener('click',closeRepairModal);
@@ -1381,8 +1393,8 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     const jobProgressSummary=job=>{const p=job&&typeof job.progress==='object'?job.progress:null;if(!p)return null;const pct=Number.isFinite(Number(p.percent))?Math.max(0,Math.min(100,Math.round(Number(p.percent)))):null,total=Number.isInteger(p.total)?p.total:0,completed=Number.isInteger(p.completed)?p.completed:0,label=typeof p.label==='string'?p.label.trim():'';return {percent:pct,total,completed,label,indeterminate:total<=0&&(!pct||pct<=0)}};
     function openJobLogInPanel(unit){const section=document.getElementById('jobs');if(!section||!unit)return;applyPageRoute(false,'overview');jobsUserCollapsed=false;jobsExpanded=true;finalLogLoaded.delete(unit);renderJobs();section.classList.remove('collapsed');const row=[...section.querySelectorAll('.job')].find(item=>item.dataset.unit===unit);if(row){const btn=row.querySelector('button[data-job]'),logNode=row.querySelector('.log');if(openJobLogId!==unit&&btn){btn.click()}else if(logNode){logNode.hidden=false;createLogActions(logNode,unit);createLogLatest(logNode,unit);loadJobLog(unit,logNode).then(()=>attachLogScroll(logNode))}row.scrollIntoView({behavior:'smooth',block:'nearest'})}else{section.scrollIntoView({behavior:'smooth',block:'start'})}}
     function syncGlobalActionButtons(){const checkBtn=document.getElementById('check-all'),updateBtn=document.getElementById('update-all');const activeFullCheck=jobs.find(j=>isActiveJob(j)&&j.type==='check'&&j.target==='all-systems');const activeFullUpdate=jobs.find(j=>isActiveJob(j)&&j.type==='update'&&j.target==='all-systems');if(checkBtn&&checkBtn.dataset.submitting!=='true'){const p=activeFullCheck?jobProgressSummary(activeFullCheck):null;const pct=p&&!p.indeterminate&&p.percent!==null?` · ${p.percent}%`:'';checkBtn.disabled=Boolean(activeFullCheck);checkBtn.textContent=activeFullCheck?`Full check running${pct}`:'Check all systems'}if(updateBtn&&updateBtn.dataset.submitting!=='true'){const p=activeFullUpdate?jobProgressSummary(activeFullUpdate):null;const pct=p&&!p.indeterminate&&p.percent!==null?` · ${p.percent}%`:'';updateBtn.disabled=Boolean(activeFullUpdate);updateBtn.textContent=activeFullUpdate?`Full update running${pct}`:'Update all systems'}}
-    function renderDashboardJobStatus(){const host=document.getElementById('dashboard-job-status');if(!host)return;const runningJobs=jobs.filter(isActiveJob);if(runningJobs.length){host.hidden=false;host.replaceChildren(...runningJobs.map(job=>{const card=document.createElement('article');card.className='dashboard-job-card tone-running';card.dataset.unit=job.unit;const kindLabel=job.source==='initial-inventory'?'INITIAL INVENTORY':String(job.type||'update').toUpperCase();const targetLabel=job.target==='all-systems'?'All systems':(job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target));const defaultStep=job.type==='check'?'Running check…':job.type==='repair'?'Running repair…':job.type==='reboot'?'Rebooting target…':'Running update…';const progress=jobProgressSummary(job)||{percent:0,total:0,completed:0,label:defaultStep,indeterminate:true};const duration=formatJobDuration(job.started_at,null);const pctText=progress.indeterminate?'In progress…':`${progress.percent}%${progress.total>1&&progress.total!==100?` (${progress.completed}/${progress.total})`:''}`;const liveAvailable=job.state==='running';const liveLabel=job.interactive?'Live terminal':'Live output';card.innerHTML=`<div class="dashboard-job-head"><div class="dashboard-job-title"><span class="dashboard-job-dot" aria-hidden="true"></span><span class="dashboard-job-kind">${esc(kindLabel)}</span><strong>${esc(targetLabel)}</strong><span class="pill warn">${esc(jobStateLabel(job.state))}</span></div><div class="dashboard-job-actions">${liveAvailable?`<button type="button" data-dash-live>${esc(liveLabel)}</button>`:''}<button type="button" data-dash-log>View log</button><button type="button" class="danger" data-dash-stop>Stop</button></div></div><div class="dashboard-job-progress"><div class="dashboard-job-progress-meta"><span class="dashboard-job-step">${esc(progress.label||defaultStep)}</span><strong class="dashboard-job-pct">${esc(pctText)}${duration?` · ${esc(duration)}`:''}</strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"${progress.indeterminate?'':` aria-valuenow="${progress.percent}"`}><div class="job-progress-fill${progress.indeterminate?' indeterminate':''}" style="width:${progress.indeterminate?'35':Math.max(4,progress.percent)}%"></div></div></div>`;const liveBtn=card.querySelector('[data-dash-live]');if(liveBtn)liveBtn.onclick=()=>job.interactive?openInteractiveTerminal(job.unit):openLiveOutput(job.unit);card.querySelector('[data-dash-log]').onclick=()=>openJobLogInPanel(job.unit);card.querySelector('[data-dash-stop]').onclick=event=>stopJobByUnit(job.unit,event.currentTarget);return card}));return}const recentTerminalCandidates=jobs.filter(j=>!isActiveJob(j)&&!dismissedFinishedJobs.has(j.unit)&&(j.unit===lastFinishedJobUnit||(j.finished_at&&Number.isFinite(Date.parse(j.finished_at))&&(Date.now()-Date.parse(j.finished_at))<=600000)));const explicitFinished=lastFinishedJobUnit?recentTerminalCandidates.find(j=>j.unit===lastFinishedJobUnit):null;const latestTerminal=explicitFinished||selectPrimaryTerminalJob(recentTerminalCandidates);if(!latestTerminal){host.hidden=true;host.replaceChildren();return}host.hidden=false;const tone=jobStateTone(latestTerminal.state);const [summaryText]=jobOutcomeMessage(latestTerminal);const kindLabel=latestTerminal.source==='initial-inventory'?'INITIAL INVENTORY':String(latestTerminal.type||'update').toUpperCase();const targetLabel=latestTerminal.target==='all-systems'?'All systems':(latestTerminal.owner_node?`${friendlyJobTarget(latestTerminal.target)} · ${latestTerminal.owner_node}`:friendlyJobTarget(latestTerminal.target));const duration=formatJobDuration(latestTerminal.started_at,latestTerminal.finished_at);const finishedLabel=latestTerminal.finished_at?date(latestTerminal.finished_at):'';const card=document.createElement('article');card.className=`dashboard-job-card tone-${tone} is-clickable`;card.dataset.unit=latestTerminal.unit;card.innerHTML=`<div class="dashboard-job-head"><div class="dashboard-job-title"><span class="dashboard-job-kind">${esc(kindLabel)}</span><strong>${esc(targetLabel)}</strong><span class="pill ${tone}">${esc(jobStateLabel(latestTerminal.state))}</span></div><div class="dashboard-job-actions"><button type="button" data-dash-log>View log</button><button type="button" data-dash-dismiss aria-label="Dismiss latest job status">Dismiss</button></div></div><div class="dashboard-job-meta"><span>${esc(summaryText)}</span><small>${finishedLabel?`Finished ${esc(finishedLabel)}`:''}${duration?` · ${esc(duration)}`:''}${latestTerminal.exit_code!==null&&latestTerminal.exit_code!==undefined?` · Exit ${esc(latestTerminal.exit_code)}`:''}</small></div>`;card.addEventListener('click',event=>{if(!event.target.closest('button'))openJobLogInPanel(latestTerminal.unit)});card.querySelector('[data-dash-log]').onclick=()=>openJobLogInPanel(latestTerminal.unit);card.querySelector('[data-dash-dismiss]').onclick=()=>{dismissedFinishedJobs.add(latestTerminal.unit);if(lastFinishedJobUnit===latestTerminal.unit)lastFinishedJobUnit=null;renderDashboardJobStatus()};host.replaceChildren(card)}
-    function renderRunningIndicator(){const indicator=document.getElementById('job-running-indicator'),label=document.getElementById('job-running-label'),runningJobs=jobs.filter(isActiveJob);if(!indicator||!label)return;indicator.hidden=runningJobs.length===0;if(!runningJobs.length)return;const pcts=runningJobs.map(j=>jobProgressSummary(j)).filter(p=>p&&!p.indeterminate&&p.percent!==null).map(p=>p.percent);const pctSuffix=pcts.length?` · ${Math.round(pcts.reduce((a,b)=>a+b,0)/pcts.length)}%`:'';if(runningJobs.length===1){const j=runningJobs[0],verb=j.type==='check'?'Checking':j.type==='repair'?'Repairing':j.type==='reboot'?'Rebooting':'Updating',target=j.target==='all-systems'?'all systems':friendlyJobTarget(j.target);label.textContent=`${verb} ${target}${pctSuffix}`}else{label.textContent=`${runningJobs.length} jobs running${pctSuffix}`}}
+    function renderDashboardJobStatus(){const host=document.getElementById('dashboard-job-status');if(!host)return;const runningJobs=jobs.filter(isActiveJob);if(runningJobs.length){host.hidden=false;host.replaceChildren(...runningJobs.map(job=>{const card=document.createElement('article');card.className='dashboard-job-card tone-running';card.dataset.unit=job.unit;const kindLabel=job.source==='initial-inventory'?'INITIAL INVENTORY':job.type==='arcane'?'DOCKER (ARCANE)':String(job.type||'update').toUpperCase();const targetLabel=job.target==='all-systems'?'All systems':(job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target));const defaultStep=job.type==='check'?'Running check…':job.type==='repair'?'Running repair…':job.type==='reboot'?'Rebooting target…':job.type==='arcane'?'Running Arcane Docker update…':'Running update…';const progress=jobProgressSummary(job)||{percent:0,total:0,completed:0,label:defaultStep,indeterminate:true};const duration=formatJobDuration(job.started_at,null);const pctText=progress.indeterminate?'In progress…':`${progress.percent}%${progress.total>1&&progress.total!==100?` (${progress.completed}/${progress.total})`:''}`;const liveAvailable=job.state==='running';const liveLabel=job.interactive?'Live terminal':'Live output';card.innerHTML=`<div class="dashboard-job-head"><div class="dashboard-job-title"><span class="dashboard-job-dot" aria-hidden="true"></span><span class="dashboard-job-kind">${esc(kindLabel)}</span><strong>${esc(targetLabel)}</strong><span class="pill warn">${esc(jobStateLabel(job.state))}</span></div><div class="dashboard-job-actions">${liveAvailable?`<button type="button" data-dash-live>${esc(liveLabel)}</button>`:''}<button type="button" data-dash-log>View log</button><button type="button" class="danger" data-dash-stop>Stop</button></div></div><div class="dashboard-job-progress"><div class="dashboard-job-progress-meta"><span class="dashboard-job-step">${esc(progress.label||defaultStep)}</span><strong class="dashboard-job-pct">${esc(pctText)}${duration?` · ${esc(duration)}`:''}</strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"${progress.indeterminate?'':` aria-valuenow="${progress.percent}"`}><div class="job-progress-fill${progress.indeterminate?' indeterminate':''}" style="width:${progress.indeterminate?'35':Math.max(4,progress.percent)}%"></div></div></div>`;const liveBtn=card.querySelector('[data-dash-live]');if(liveBtn)liveBtn.onclick=()=>job.interactive?openInteractiveTerminal(job.unit):openLiveOutput(job.unit);card.querySelector('[data-dash-log]').onclick=()=>openJobLogInPanel(job.unit);card.querySelector('[data-dash-stop]').onclick=event=>stopJobByUnit(job.unit,event.currentTarget);return card}));return}const recentTerminalCandidates=jobs.filter(j=>!isActiveJob(j)&&!dismissedFinishedJobs.has(j.unit)&&(j.unit===lastFinishedJobUnit||(j.finished_at&&Number.isFinite(Date.parse(j.finished_at))&&(Date.now()-Date.parse(j.finished_at))<=600000)));const explicitFinished=lastFinishedJobUnit?recentTerminalCandidates.find(j=>j.unit===lastFinishedJobUnit):null;const latestTerminal=explicitFinished||selectPrimaryTerminalJob(recentTerminalCandidates);if(!latestTerminal){host.hidden=true;host.replaceChildren();return}host.hidden=false;const tone=jobStateTone(latestTerminal.state);const [summaryText]=jobOutcomeMessage(latestTerminal);const kindLabel=latestTerminal.source==='initial-inventory'?'INITIAL INVENTORY':latestTerminal.type==='arcane'?'DOCKER (ARCANE)':String(latestTerminal.type||'update').toUpperCase();const targetLabel=latestTerminal.target==='all-systems'?'All systems':(latestTerminal.owner_node?`${friendlyJobTarget(latestTerminal.target)} · ${latestTerminal.owner_node}`:friendlyJobTarget(latestTerminal.target));const duration=formatJobDuration(latestTerminal.started_at,latestTerminal.finished_at);const finishedLabel=latestTerminal.finished_at?date(latestTerminal.finished_at):'';const diagFix=latestTerminal.diagnostic?.fix_hint?`<div class="dashboard-job-fix"><strong>What to do:</strong> ${esc(latestTerminal.diagnostic.fix_hint)}</div>`:'';const card=document.createElement('article');card.className=`dashboard-job-card tone-${tone} is-clickable`;card.dataset.unit=latestTerminal.unit;card.innerHTML=`<div class="dashboard-job-head"><div class="dashboard-job-title"><span class="dashboard-job-kind">${esc(kindLabel)}</span><strong>${esc(targetLabel)}</strong><span class="pill ${tone}">${esc(jobStateLabel(latestTerminal.state))}</span></div><div class="dashboard-job-actions"><button type="button" data-dash-log>View log</button><button type="button" data-dash-dismiss aria-label="Dismiss latest job status">Dismiss</button></div></div><div class="dashboard-job-meta"><span>${esc(summaryText)}</span><small>${finishedLabel?`Finished ${esc(finishedLabel)}`:''}${duration?` · ${esc(duration)}`:''}${latestTerminal.exit_code!==null&&latestTerminal.exit_code!==undefined?` · Exit ${esc(latestTerminal.exit_code)}`:''}</small></div>${diagFix}`;card.addEventListener('click',event=>{if(!event.target.closest('button'))openJobLogInPanel(latestTerminal.unit)});card.querySelector('[data-dash-log]').onclick=()=>openJobLogInPanel(latestTerminal.unit);card.querySelector('[data-dash-dismiss]').onclick=()=>{dismissedFinishedJobs.add(latestTerminal.unit);if(lastFinishedJobUnit===latestTerminal.unit)lastFinishedJobUnit=null;renderDashboardJobStatus()};host.replaceChildren(card)}
+    function renderRunningIndicator(){const indicator=document.getElementById('job-running-indicator'),label=document.getElementById('job-running-label'),runningJobs=jobs.filter(isActiveJob);if(!indicator||!label)return;indicator.hidden=runningJobs.length===0;if(!runningJobs.length)return;const pcts=runningJobs.map(j=>jobProgressSummary(j)).filter(p=>p&&!p.indeterminate&&p.percent!==null).map(p=>p.percent);const pctSuffix=pcts.length?` · ${Math.round(pcts.reduce((a,b)=>a+b,0)/pcts.length)}%`:'';if(runningJobs.length===1){const j=runningJobs[0],verb=j.type==='check'?'Checking':j.type==='repair'?'Repairing':j.type==='reboot'?'Rebooting':j.type==='arcane'?'Updating Docker on':'Updating',target=j.target==='all-systems'?'all systems':friendlyJobTarget(j.target);label.textContent=`${verb} ${target}${pctSuffix}`}else{label.textContent=`${runningJobs.length} jobs running${pctSuffix}`}}
     document.getElementById('job-running-indicator').addEventListener('click',()=>{applyPageRoute(false,'overview');const section=document.getElementById('jobs');if(!section)return;jobsUserCollapsed=false;jobsExpanded=true;renderJobs();section.classList.remove('collapsed');section.scrollIntoView({behavior:'smooth',block:'start'});const first=section.querySelector('.job[data-running="true"]');first?.scrollIntoView({behavior:'smooth',block:'nearest'})});
     const refreshOnTabVisible=()=>{if(document.hidden||!window.__uu_authenticated)return;const nowMs=Date.now();if(nowMs-lastVisibilityRefreshAt<1500)return;lastVisibilityRefreshAt=nowMs;loadJobs(authGeneration)};
     document.addEventListener('visibilitychange',refreshOnTabVisible);
@@ -1390,7 +1402,8 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function renderJobsStable(){const n=document.getElementById('jobs');if(!jobs.length){n.hidden=true;openJobLogId=null;return}if(openJobLogId&&!jobs.some(j=>j.unit===openJobLogId))openJobLogId=null;n.hidden=false;const runningCount=jobs.filter(isActiveJob).length,finishedCount=jobs.length-runningCount;if(runningCount>0&&!jobsUserCollapsed)jobsExpanded=true;let list=n.querySelector('.job-list');if(!list||!n.querySelector('.job-toggle')){n.innerHTML='<div class="section-title"><button class="job-toggle"><span class="chevron" aria-hidden="true"></span><span>Jobs <span class="job-count"></span></span></button><div class="job-header-actions"><span class="job-summary">Server-side state · safe across browser/device changes</span><button type="button" id="jobs-clear-finished" class="job-clear-btn">Clear finished</button><button type="button" id="jobs-clear-all" class="danger job-clear-btn" hidden>Stop &amp; clear all</button></div></div><div class="job-list"></div>';n.querySelector('.job-toggle').addEventListener('click',()=>{jobsExpanded=!jobsExpanded;jobsUserCollapsed=!jobsExpanded;n.classList.toggle('collapsed',!jobsExpanded)});n.querySelector('#jobs-clear-finished').addEventListener('click',event=>clearJobQueue(false,event.currentTarget));n.querySelector('#jobs-clear-all').addEventListener('click',event=>clearJobQueue(true,event.currentTarget));list=n.querySelector('.job-list')}n.classList.toggle('collapsed',!jobsExpanded);n.querySelector('.job-count').textContent=`(${runningCount} running, ${finishedCount} finished)`;const clearFinishedBtn=n.querySelector('#jobs-clear-finished'),clearAllBtn=n.querySelector('#jobs-clear-all');if(clearFinishedBtn)clearFinishedBtn.disabled=finishedCount===0;if(clearAllBtn){clearAllBtn.hidden=runningCount===0;clearAllBtn.disabled=jobs.length===0}const existing=new Map([...list.querySelectorAll('.job')].map(item=>[item.dataset.unit,item]));const seen=new Set();for(const j of jobs){let item=existing.get(j.unit);if(!item){item=document.createElement('div');item.className='job';item.dataset.unit=j.unit;item.innerHTML=`<code></code><span></span><span class="pill"></span><button data-job="${esc(j.unit)}">Show log</button><div class="log" id="log-${esc(j.unit)}" hidden></div>`;const button=item.querySelector('button[data-job]');button.addEventListener('click',async()=>{const unit=button.dataset.job,node=document.getElementById(`log-${unit}`);if(openJobLogId===unit){openJobLogId=null;finalLogLoaded.delete(unit);node.hidden=true;item.querySelector('.log-actions')?.remove();button.textContent='Show log';return}if(openJobLogId&&openJobLogId!==unit){const previous=[...document.querySelectorAll('.job')].find(candidate=>candidate.dataset.unit===openJobLogId);previous?.querySelector('.log-actions')?.remove();const previousLog=previous?.querySelector('.log');if(previousLog)previousLog.hidden=true;const previousButton=previous?.querySelector('button[data-job]');if(previousButton)previousButton.textContent='Show log'}openJobLogId=unit;finalLogLoaded.delete(unit);logAutoFollow=true;logScrollTop=0;node.hidden=false;button.textContent='Hide log';createLogActions(node,unit);const latest=createLogLatest(node,unit);latest.hidden=true;await loadJobLog(unit,node);attachLogScroll(node)});list.appendChild(item)}seen.add(j.unit);item.querySelector('code').textContent=j.unit;item.querySelector('code').title=j.unit;item.querySelector('span').textContent=j.owner_node?`${friendlyJobTarget(j.target)} · ${j.owner_node}`:friendlyJobTarget(j.target);const state=item.querySelector('.pill');state.textContent=j.state==='completed_with_warnings'?'Please check':j.state;state.className=`pill ${j.state==='completed'?'good':j.state==='failed'||j.state==='interrupted'?'bad':'warn'}`;const button=item.querySelector('button[data-job]'),node=item.querySelector('.log'),open=j.unit===openJobLogId;button.textContent=open?'Hide log':'Show log';node.hidden=!open}for(const [unit,item] of existing){if(!seen.has(unit))item.remove()}if(openJobLogId){const job=jobs.find(j=>j.unit===openJobLogId),node=document.getElementById(`log-${openJobLogId}`);if(job&&node){node.hidden=false;loadJobLog(openJobLogId,node).then(()=>{if(openJobLogId===node.id.slice(4))attachLogScroll(node)})}}}
     renderJobs=renderJobsStable;window.renderJobs=renderJobsStable;
     function normalizeJobsHeading(){const toggle=document.querySelector('#jobs .job-toggle'),label=toggle?.querySelector('span:not(.chevron)');if(!label)return;const count=label.querySelector('.job-count');label.textContent='Jobs ';if(count)label.appendChild(count)}
-    function decorateJobRows(){normalizeJobsHeading();const list=document.querySelector('#jobs .job-list');if(!list)return;for(const item of list.querySelectorAll('.job')){const job=jobs.find(candidate=>candidate.unit===item.dataset.unit);if(!job)continue;const active=isActiveJob(job);item.dataset.running=String(active);const target=item.querySelector('span');if(target){const label=job.source==='initial-inventory'?'INITIAL INVENTORY':String(job.type||'update').toUpperCase();target.textContent=`${label} · ${job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target)}`}let progressWrap=item.querySelector('.job-progress');if(active){const defaultProgressLabel=job.type==='check'?'Running check…':job.type==='repair'?'Running repair…':job.type==='reboot'?'Rebooting target…':'Running update…';const progress=jobProgressSummary(job)||{percent:0,total:0,completed:0,label:defaultProgressLabel,indeterminate:true};if(!progressWrap){progressWrap=document.createElement('div');progressWrap.className='job-progress';progressWrap.innerHTML='<div class="job-progress-head"><span class="job-progress-label"></span><strong class="job-progress-pct"></strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="job-progress-fill"></div></div>';const logNode=item.querySelector('.log');if(logNode)item.insertBefore(progressWrap,logNode);else item.appendChild(progressWrap)}const pLabel=progressWrap.querySelector('.job-progress-label'),pPct=progressWrap.querySelector('.job-progress-pct'),pTrack=progressWrap.querySelector('.job-progress-track'),pFill=progressWrap.querySelector('.job-progress-fill');pLabel.textContent=progress.label||defaultProgressLabel;if(progress.indeterminate){pPct.textContent='In progress…';pTrack.removeAttribute('aria-valuenow');pFill.classList.add('indeterminate');pFill.style.width='35%'}else{const countText=(progress.total>1&&progress.total!==100)?` · ${progress.completed}/${progress.total}`:'';pPct.textContent=`${progress.percent}%${countText}`;pTrack.setAttribute('aria-valuenow',String(progress.percent));pFill.classList.remove('indeterminate');pFill.style.width=`${Math.max(4,progress.percent)}%`}}else if(progressWrap){progressWrap.remove()}let meta=item.querySelector('.job-meta');if(!meta){meta=document.createElement('small');meta.className='job-meta';item.appendChild(meta)}const started=job.started_at?date(job.started_at):'Unknown';let duration='';if(job.started_at){const end=job.finished_at?Date.parse(job.finished_at):Date.now(),start=Date.parse(job.started_at);if(Number.isFinite(start)&&Number.isFinite(end))duration=` · ${Math.max(0,Math.round((end-start)/1000))}s`};meta.textContent=`Started ${started}${duration} · Exit ${job.exit_code===null||job.exit_code===undefined?'—':job.exit_code}`}}
+    function resolveJobRepairTarget(job){if(!job||!Array.isArray(currentStatus?.targets))return null;const raw=String(job.diagnostic?.repair_target_id||job.target||'');if(!raw||raw==='all-systems')return null;const candidates=raw.startsWith('node-')?[raw,`host:${raw.slice(5)}`]:(raw==='host'||raw==='local-host'?[raw]:[raw,`host:${raw}`]);return currentStatus.targets.find(t=>t&&candidates.includes(String(t.id||'')))||null}
+    function decorateJobRows(){normalizeJobsHeading();const list=document.querySelector('#jobs .job-list');if(!list)return;for(const item of list.querySelectorAll('.job')){const job=jobs.find(candidate=>candidate.unit===item.dataset.unit);if(!job)continue;const active=isActiveJob(job);item.dataset.running=String(active);const target=item.querySelector('span');if(target){const label=job.source==='initial-inventory'?'INITIAL INVENTORY':job.type==='arcane'?'DOCKER (ARCANE)':String(job.type||'update').toUpperCase();target.textContent=`${label} · ${job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target)}`}let progressWrap=item.querySelector('.job-progress');if(active){const defaultProgressLabel=job.type==='check'?'Running check…':job.type==='repair'?'Running repair…':job.type==='reboot'?'Rebooting target…':job.type==='arcane'?'Running Arcane Docker update…':'Running update…';const progress=jobProgressSummary(job)||{percent:0,total:0,completed:0,label:defaultProgressLabel,indeterminate:true};if(!progressWrap){progressWrap=document.createElement('div');progressWrap.className='job-progress';progressWrap.innerHTML='<div class="job-progress-head"><span class="job-progress-label"></span><strong class="job-progress-pct"></strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="job-progress-fill"></div></div>';const logNode=item.querySelector('.log');if(logNode)item.insertBefore(progressWrap,logNode);else item.appendChild(progressWrap)}const pLabel=progressWrap.querySelector('.job-progress-label'),pPct=progressWrap.querySelector('.job-progress-pct'),pTrack=progressWrap.querySelector('.job-progress-track'),pFill=progressWrap.querySelector('.job-progress-fill');pLabel.textContent=progress.label||defaultProgressLabel;if(progress.indeterminate){pPct.textContent='In progress…';pTrack.removeAttribute('aria-valuenow');pFill.classList.add('indeterminate');pFill.style.width='35%'}else{const countText=(progress.total>1&&progress.total!==100)?` · ${progress.completed}/${progress.total}`:'';pPct.textContent=`${progress.percent}%${countText}`;pTrack.setAttribute('aria-valuenow',String(progress.percent));pFill.classList.remove('indeterminate');pFill.style.width=`${Math.max(4,progress.percent)}%`}}else if(progressWrap){progressWrap.remove()}let diagBox=item.querySelector('.job-diagnostic');const diag=!active&&job.diagnostic&&typeof job.diagnostic==='object'&&job.diagnostic.summary?job.diagnostic:null;if(diag){const sev=diag.severity||(job.state==='failed'||job.state==='interrupted'?'bad':job.state==='completed_with_warnings'?'warn':'info');if(!diagBox){diagBox=document.createElement('div');diagBox.className='job-diagnostic';const anchor=item.querySelector('.log-actions')||item.querySelector('.log');if(anchor)item.insertBefore(diagBox,anchor);else item.appendChild(diagBox)}diagBox.className=`job-diagnostic tone-${sev}`;const details=Array.isArray(diag.details)?diag.details.filter(line=>line&&line!==diag.summary).slice(0,3):[];const repairTarget=diag.repair_action?resolveJobRepairTarget(job):null;const canRepair=repairTarget&&repairTargetSupported(repairTarget)&&!repairTargetBlocked(repairTarget);const headingLabel=sev==='bad'?'Error':sev==='warn'?'Warning':'Status';diagBox.innerHTML=`<div class="job-diagnostic-summary"><strong>${esc(headingLabel)}:</strong> <span>${esc(diag.summary)}</span></div>${details.length?`<div class="job-diagnostic-lines">${details.map(line=>`<code>${esc(line)}</code>`).join('')}</div>`:''}${diag.fix_hint?`<div class="job-diagnostic-fix"><strong>How to fix:</strong> <span>${esc(diag.fix_hint)}</span>${canRepair?'<button type="button" class="job-diag-repair">Open Repair</button>':''}</div>`:''}`;const repairBtn=diagBox.querySelector('.job-diag-repair');if(repairBtn&&repairTarget){repairBtn.addEventListener('click',event=>{event.stopPropagation();openRepairModal(repairTarget)})}}else if(diagBox){diagBox.remove()}let meta=item.querySelector('.job-meta');if(!meta){meta=document.createElement('small');meta.className='job-meta';item.appendChild(meta)}const started=job.started_at?date(job.started_at):'Unknown';let duration='';if(job.started_at){const end=job.finished_at?Date.parse(job.finished_at):Date.now(),start=Date.parse(job.started_at);if(Number.isFinite(start)&&Number.isFinite(end))duration=` · ${Math.max(0,Math.round((end-start)/1000))}s`};meta.textContent=`Started ${started}${duration} · Exit ${job.exit_code===null||job.exit_code===undefined?'—':job.exit_code}`}}
     const interactiveAttached=new Set(),interactiveAttachments=new Map(),interactiveQueues=new Map(),finalOutputLoaded=new Set(),finalOutputLoading=new Set();let interactiveTerminal=null,userClosedTerminal=false,reconnectTimer=null,terminalGeneration=0;
     const INPUT_BATCH_DELAY=15,INPUT_CHUNK_BYTES=2048,RESIZE_DEBOUNCE=150,TERMINAL_FONT_MIN=8,TERMINAL_FONT_MAX=16,TERMINAL_FONT_KEY='ultimate-updater-terminal-font-size';
     const interactiveKeyData={Escape:'\x1b',Tab:'\t',ArrowLeft:'\x1b[D',ArrowUp:'\x1b[A',ArrowDown:'\x1b[B',ArrowRight:'\x1b[C',Enter:'\r'};
@@ -1414,11 +1427,12 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     const disposeInteractiveTerminal=async detach=>{const current=interactiveTerminal;if(!current)return;interactiveTerminal=null;current.inputClosed=true;if(current.inputTimer)clearTimeout(current.inputTimer);if(current.resizeTimer)clearTimeout(current.resizeTimer);current.resizeObserver?.disconnect();if(current.viewportHandler){window.visualViewport?.removeEventListener('resize',current.viewportHandler);window.removeEventListener('orientationchange',current.viewportHandler)}if(current.eventSource)current.eventSource.close();if(current.fitAddon)current.fitAddon.dispose();if(current.terminal)current.terminal.dispose();document.getElementById('interactive-terminal').replaceChildren();document.getElementById('interactive-terminal-panel').hidden=true;interactiveKeybarState(true);if(detach&&current.attachment_id){try{await api(`/api/jobs/${encodeURIComponent(current.unit)}/detach`,{method:'POST',body:JSON.stringify({attachment_id:current.attachment_id})})}catch(_error){}}interactiveAttached.delete(current.unit);interactiveAttachments.delete(current.unit);interactiveQueues.delete(current.unit);decorateInteractiveJobs()};
     const closeInteractiveTerminal=async()=>{userClosedTerminal=true;terminalGeneration++;if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}document.getElementById('interactive-terminal-panel').hidden=true;interactiveKeybarState(true);await disposeInteractiveTerminal(true)};
     const finalJobState=job=>job?.state&&job.state!=='running';
-    const finalJobStatus=job=>job?.state==='cancelled'?['Job cancelled',false]:job?.state==='failed'||(Number.isInteger(job?.exit_code)&&job.exit_code!==0)?['Job failed',true]:job?.state==='interrupted'?['Job interrupted',true]:['Job finished',false];
-    const showFinalOutput=async(state,job)=>{if(interactiveTerminal!==state||!finalJobState(job)||state.finalizing)return;state.finalizing=true;state.mode='final';state.inputClosed=true;state.attachment_id=null;interactiveAttached.delete(state.unit);interactiveAttachments.delete(state.unit);interactiveQueues.delete(state.unit);if(state.inputTimer)clearTimeout(state.inputTimer);if(state.resizeTimer)clearTimeout(state.resizeTimer);state.resizeObserver?.disconnect();if(state.viewportHandler){window.visualViewport?.removeEventListener('resize',state.viewportHandler);window.removeEventListener('orientationchange',state.viewportHandler)}if(state.eventSource){state.eventSource.close();state.eventSource=null}interactiveKeybarVisibility(false);interactiveKeybarState(true);const heading=document.getElementById('interactive-terminal-heading'),help=document.getElementById('interactive-terminal-help');if(heading)heading.textContent='Final output';if(help)help.hidden=true;const [status,error]=finalJobStatus(job);terminalStatus(status,error);terminalMessage(error?'Update failed. See the terminal output and full job log for the detailed cause.':'',error);if(finalOutputLoaded.has(state.unit)||finalOutputLoading.has(state.unit))return;finalOutputLoading.add(state.unit);try{const result=await api(`/api/jobs/${encodeURIComponent(state.unit)}/log`);if(interactiveTerminal!==state)return;state.terminal.reset();state.terminal.write(String(result.log||'(no journal output)').replace(/\r?\n/g,'\r\n'));finalOutputLoaded.add(state.unit)}catch(loadError){if(interactiveTerminal===state)terminalMessage(loadError.message||'The final job output could not be loaded.',true)}finally{finalOutputLoading.delete(state.unit)}};
+    const finalJobStatus=job=>job?.state==='cancelled'?['Job cancelled',false]:job?.state==='skipped'?['No updates needed',false]:job?.state==='completed_with_warnings'?['Finished with warnings',false]:job?.state==='failed'||(Number.isInteger(job?.exit_code)&&job.exit_code!==0&&job.exit_code!==10)?['Job failed',true]:job?.state==='interrupted'?['Job interrupted',true]:['Job finished',false];
+    const showFinalOutput=async(state,job)=>{if(interactiveTerminal!==state||!finalJobState(job)||state.finalizing)return;state.finalizing=true;state.mode='final';state.inputClosed=true;state.attachment_id=null;interactiveAttached.delete(state.unit);interactiveAttachments.delete(state.unit);interactiveQueues.delete(state.unit);if(state.inputTimer)clearTimeout(state.inputTimer);if(state.resizeTimer)clearTimeout(state.resizeTimer);state.resizeObserver?.disconnect();if(state.viewportHandler){window.visualViewport?.removeEventListener('resize',state.viewportHandler);window.removeEventListener('orientationchange',state.viewportHandler)}if(state.eventSource){state.eventSource.close();state.eventSource=null}interactiveKeybarVisibility(false);interactiveKeybarState(true);const heading=document.getElementById('interactive-terminal-heading'),help=document.getElementById('interactive-terminal-help');if(heading)heading.textContent='Final output';if(help)help.hidden=true;const [status,error]=finalJobStatus(job);terminalStatus(status,error);terminalMessage(error?(job?.diagnostic?.summary||'Update failed. See the terminal output and full job log for the detailed cause.'):(job?.diagnostic?.summary||''),error||Boolean(job?.diagnostic?.summary));if(finalOutputLoaded.has(state.unit)||finalOutputLoading.has(state.unit))return;finalOutputLoading.add(state.unit);try{const result=await api(`/api/jobs/${encodeURIComponent(state.unit)}/log`);if(interactiveTerminal!==state)return;state.terminal.reset();state.terminal.write(String(result.log||'(no journal output)').replace(/\r?\n/g,'\r\n'));finalOutputLoaded.add(state.unit)}catch(loadError){if(interactiveTerminal===state)terminalMessage(loadError.message||'The final job output could not be loaded.',true)}finally{finalOutputLoading.delete(state.unit)}};
     const openInteractiveTerminal=async(unit,reconnect=false,generation=terminalGeneration)=>{if(!reconnect){userClosedTerminal=false;generation=++terminalGeneration}if(userClosedTerminal||generation!==terminalGeneration)return;const job=jobs.find(item=>item.unit===unit);if(finalJobState(job))return;if(typeof Terminal!=='function'||typeof FitAddon==='undefined'||typeof FitAddon.FitAddon!=='function'){notice('The interactive terminal assets are unavailable.',true);return}if(interactiveTerminal?.unit===unit){interactiveTerminal.terminal.focus();return}if(interactiveTerminal)await disposeInteractiveTerminal(true);let attachment_id=interactiveAttachments.get(unit),createdAttachment=false,panel=null;try{if(!attachment_id){const result=await api(`/api/jobs/${encodeURIComponent(unit)}/attach`,{method:'POST',body:'{}'});attachment_id=result.attachment_id;if(!attachment_id)throw new Error('The interactive attachment is unavailable.');createdAttachment=true;interactiveAttachments.set(unit,attachment_id);interactiveAttached.add(unit)}if(userClosedTerminal||generation!==terminalGeneration||jobs.find(item=>item.unit===unit)?.state!=='running'){if(createdAttachment)await api(`/api/jobs/${encodeURIComponent(unit)}/detach`,{method:'POST',body:JSON.stringify({attachment_id})});return}const container=document.getElementById('interactive-terminal'),currentJob=jobs.find(item=>item.unit===unit);panel=document.getElementById('interactive-terminal-panel');panel.hidden=false;const title=document.getElementById('interactive-terminal-title'),download=document.getElementById('interactive-terminal-download');if(title)title.textContent=currentJob?jobTitle(currentJob):unit;if(download)download.href=`/api/jobs/${encodeURIComponent(unit)}/download`;terminalMessage('');interactiveKeybarState(false);const fontSize=readInteractiveFontSize(),terminal=new Terminal({scrollback:2000,convertEol:false,fontSize});const fitAddon=new FitAddon.FitAddon();terminal.loadAddon(fitAddon);terminal.open(container);interactiveTerminal={unit,attachment_id,terminal,fitAddon,fontSize,eventSource:null,inputBuffer:[],inputTimer:null,inputClosed:false,resizeObserver:null,resizeTimer:null,viewportHandler:null,resizeInFlight:false,resizeAgain:false,lastSize:null,generation};const state=interactiveTerminal;updateInteractiveFontLabel(fontSize);terminal.attachCustomKeyEventHandler(event=>{if(event.type!=='keydown')return true;if(event.ctrlKey&&event.key.toLowerCase()==='c'){event.preventDefault();disposeInteractiveTerminal(true);return false}if(event.ctrlKey&&(event.key.toLowerCase()==='d'||event.key.toLowerCase()==='z')){event.preventDefault();terminalMessage('This control key is disabled for the interactive job.',true);return false}return true});terminal.onData(queueInteractiveInput);fitAddon.fit();await sendInteractiveResize(true);if(userClosedTerminal||generation!==terminalGeneration||interactiveTerminal!==state){if(interactiveTerminal===state)await disposeInteractiveTerminal(true);return}const refit=()=>{if(interactiveTerminal!==state)return;scheduleInteractiveResize()};state.viewportHandler=refit;if(typeof ResizeObserver==='function'){state.resizeObserver=new ResizeObserver(refit);state.resizeObserver.observe(container)}window.addEventListener('orientationchange',refit);window.visualViewport?.addEventListener('resize',refit);terminal.focus();const source=new EventSource(`/api/jobs/${encodeURIComponent(unit)}/stream?attachment_id=${encodeURIComponent(attachment_id)}&from=0`);state.eventSource=source;terminalStatus('Connecting…');source.onopen=()=>{if(interactiveTerminal===state&&!userClosedTerminal)terminalStatus('Connected')};source.addEventListener('attached',()=>{if(interactiveTerminal===state&&!userClosedTerminal)terminalStatus('Connected')});source.addEventListener('output',event=>{if(interactiveTerminal!==state||userClosedTerminal)return;try{terminal.write(terminalBytes(event.data))}catch(error){terminalMessage('Terminal output could not be rendered.',true);terminalStatus('Stream error',true)}});source.addEventListener('truncated',()=>{if(interactiveTerminal===state&&!userClosedTerminal)terminalMessage('Earlier terminal output is no longer available. Use “Download full log” for the complete journal.',true)});source.addEventListener('heartbeat',()=>{});source.addEventListener('closed',()=>{source.close();if(interactiveTerminal===state&&!userClosedTerminal){state.inputClosed=true;interactiveKeybarState(true);terminalStatus('Job finished')}});source.onerror=()=>{if(interactiveTerminal!==state||userClosedTerminal||state.finalizing)return;if(source.readyState===EventSource.CLOSED){terminalStatus('Stream unavailable',true);terminalMessage('The live terminal stream ended. The existing job log remains available.',true)}else terminalStatus('Reconnecting…')};decorateInteractiveJobs()}catch(error){const message=error.message||'The interactive terminal could not be opened.',state=interactiveTerminal;if(state?.unit===unit){state.inputClosed=true;if(state.inputTimer)clearTimeout(state.inputTimer);if(state.resizeTimer)clearTimeout(state.resizeTimer);state.resizeObserver?.disconnect();if(state.viewportHandler){window.visualViewport?.removeEventListener('resize',state.viewportHandler);window.removeEventListener('orientationchange',state.viewportHandler)}state.eventSource?.close();terminalStatus('Stream unavailable',true)}else if(attachment_id&&createdAttachment){try{await api(`/api/jobs/${encodeURIComponent(unit)}/detach`,{method:'POST',body:JSON.stringify({attachment_id})})}catch(_error){}}if(panel&&!userClosedTerminal){panel.hidden=false;interactiveKeybarState(true);terminalMessage(message,true);terminalStatus('Stream unavailable',true)}else if(!userClosedTerminal)notice(message,true);interactiveAttached.delete(unit);interactiveAttachments.delete(unit);interactiveQueues.delete(unit)}};
     const openLiveOutput=async unit=>{const job=jobs.find(item=>item.unit===unit);if(finalJobState(job))return;if(typeof Terminal!=='function'||typeof FitAddon==='undefined'||typeof FitAddon.FitAddon!=='function'){notice('The live output assets are unavailable.',true);return}if(interactiveTerminal?.unit===unit){interactiveTerminal.terminal.focus();return}if(interactiveTerminal)await disposeInteractiveTerminal(true);try{const panel=document.getElementById('interactive-terminal-panel'),container=document.getElementById('interactive-terminal'),currentJob=jobs.find(item=>item.unit===unit);panel.hidden=false;document.getElementById('interactive-terminal-heading').textContent='Live output';document.getElementById('interactive-terminal-title').textContent=currentJob?jobTitle(currentJob):unit;document.getElementById('interactive-terminal-download').href=`/api/jobs/${encodeURIComponent(unit)}/download`;terminalMessage('');interactiveKeybarVisibility(false);interactiveKeybarState(true);document.getElementById('interactive-terminal-help').hidden=true;const fontSize=readInteractiveFontSize(),terminal=new Terminal({scrollback:2000,convertEol:false,fontSize,disableStdin:true});const fitAddon=new FitAddon.FitAddon();terminal.loadAddon(fitAddon);terminal.open(container);interactiveTerminal={unit,mode:'output',attachment_id:null,terminal,fitAddon,fontSize,eventSource:null,inputBuffer:[],inputTimer:null,inputClosed:true,resizeObserver:null,resizeTimer:null,viewportHandler:null,resizeInFlight:false,resizeAgain:false,lastSize:null};const state=interactiveTerminal;updateInteractiveFontLabel(fontSize);fitAddon.fit();const refit=()=>{if(interactiveTerminal===state)scheduleInteractiveResize()};state.viewportHandler=refit;if(typeof ResizeObserver==='function'){state.resizeObserver=new ResizeObserver(refit);state.resizeObserver.observe(container)}window.addEventListener('orientationchange',refit);window.visualViewport?.addEventListener('resize',refit);terminal.focus();const source=new EventSource(`/api/jobs/${encodeURIComponent(unit)}/output-stream`);state.eventSource=source;terminalStatus('Connecting…');source.onopen=()=>{if(interactiveTerminal===state)terminalStatus('Connected')};source.addEventListener('attached',()=>{if(interactiveTerminal===state)terminalStatus('Connected')});source.addEventListener('output',event=>{if(interactiveTerminal!==state)return;try{terminal.write(terminalBytes(event.data))}catch(error){terminalMessage('Live output could not be rendered.',true);terminalStatus('Stream error',true)}});source.addEventListener('heartbeat',()=>{});source.addEventListener('closed',()=>{source.close();if(interactiveTerminal===state)terminalStatus('Job finished')});source.onerror=()=>{if(interactiveTerminal!==state||state.finalizing)return;if(source.readyState===EventSource.CLOSED){terminalStatus('Stream unavailable',true);terminalMessage('The live output stream ended. The existing job log remains available.',true)}else terminalStatus('Reconnecting…')};}catch(error){await disposeInteractiveTerminal(false);notice(error.message||'The live output could not be opened.',true)}};
     document.getElementById('interactive-terminal-detach').onclick=()=>closeInteractiveTerminal();
+    document.getElementById('interactive-terminal-copy')?.addEventListener('click',event=>{if(interactiveTerminal?.unit)copyJobLog(interactiveTerminal.unit,event.currentTarget)});
     const decorateInteractiveJob=item=>{const unit=item.dataset.unit,job=jobs.find(candidate=>candidate.unit===unit),available=job?.interactive&&job?.socket_available&&job?.state==='running';let controls=item.querySelector('.interactive-controls');if(!available){if(controls)controls.remove();interactiveAttached.delete(unit);if(!interactiveTerminal||interactiveTerminal.unit!==unit)interactiveAttachments.delete(unit);return}if(!controls){controls=document.createElement('div');controls.className='interactive-controls';controls.innerHTML='<span class="interactive-status"></span><button type="button" data-interactive-terminal>Live terminal</button>';item.appendChild(controls);controls.querySelector('[data-interactive-terminal]').onclick=()=>openInteractiveTerminal(unit)}const attached=interactiveAttached.has(unit),status=controls.querySelector('.interactive-status'),terminalButton=controls.querySelector('[data-live-job],[data-interactive-terminal]');status.textContent=attached?'Interactive terminal attached':'Interactive terminal available';terminalButton.textContent=interactiveTerminal?.unit===unit?'Terminal open':'Live terminal';terminalButton.disabled=false};
     const decorateInteractiveJobs=()=>document.querySelectorAll('#jobs .job').forEach(decorateInteractiveJob);
     const decorateAllLiveJobs=()=>document.querySelectorAll('#jobs .job').forEach(item=>{const unit=item.dataset.unit,job=jobs.find(candidate=>candidate.unit===unit),active=isActiveJob(job),liveStream=job?.state==='running',interactive=job?.interactive===true;let controls=item.querySelector('.interactive-controls');if(!active){if(controls)controls.remove();if(!interactiveTerminal||interactiveTerminal.unit!==unit)interactiveAttachments.delete(unit);return}if(!controls){controls=document.createElement('div');controls.className='interactive-controls';controls.innerHTML='<span class="interactive-status"></span><button type="button" data-live-job></button><button type="button" class="danger job-stop-btn" data-stop-job>Stop job</button>';item.appendChild(controls);controls.querySelector('[data-live-job]').onclick=()=>interactive?openInteractiveTerminal(unit):openLiveOutput(unit);controls.querySelector('[data-stop-job]').onclick=event=>stopJobByUnit(unit,event.currentTarget)}const status=controls.querySelector('.interactive-status'),button=controls.querySelector('[data-live-job]'),stopButton=controls.querySelector('[data-stop-job]');status.textContent=liveStream?(interactive?(interactiveAttached.has(unit)?'Interactive terminal attached':'Interactive terminal available'):'Live output available'):`Job ${jobStateLabel(job.state).toLowerCase()}`;button.hidden=!liveStream;button.textContent=interactive?(interactiveTerminal?.unit===unit?'Terminal open':'Live terminal'):'Live output';button.disabled=!liveStream;if(stopButton){stopButton.dataset.stopJob=unit;if(stopButton.textContent!=='Stopping…'){stopButton.disabled=false;stopButton.textContent='Stop job'}}});
@@ -1828,7 +1842,7 @@ PAGE = PAGE.replace(
     '<section id="jobs" class="jobs"><div class="section-title"><h2>Jobs</h2><span class="job-summary">Server-side state · safe across browser/device changes</span></div><div class="empty job-empty">No active or recent jobs.</div></section>',
     1,
 )
-job_state_helpers = """const jobStateLabel=state=>({running:'Running',starting:'Starting',completed:'Completed',cancelled:'Cancelled',failed:'Failed',pending:'Pending',unresolved:'Status unresolved',remote_unavailable:'Remote state unavailable',interrupted:'Interrupted',completed_with_warnings:'Please check'}[state]||state);const jobStateTone=state=>state==='completed'?'good':state==='failed'||state==='interrupted'?'bad':state==='cancelled'?'neutral':'warn';const jobStateHint=state=>state==='unresolved'?'The job status could not be confirmed. The operation may still be running. Starting another update is blocked until the existing job state has been resolved.':state==='remote_unavailable'?'The remote job state is currently unavailable. Do not start another update until the existing job state is confirmed.':'';"""
+job_state_helpers = """const jobStateLabel=state=>({running:'Running',starting:'Starting',completed:'Completed',skipped:'No updates needed',cancelled:'Cancelled',failed:'Failed',pending:'Pending',unresolved:'Status unresolved',remote_unavailable:'Remote state unavailable',interrupted:'Interrupted',completed_with_warnings:'Please check'}[state]||state);const jobStateTone=state=>state==='completed'?'good':state==='failed'||state==='interrupted'?'bad':state==='cancelled'||state==='skipped'?'neutral':'warn';const jobStateHint=state=>state==='unresolved'?'The job status could not be confirmed. The operation may still be running. Starting another update is blocked until the existing job state has been resolved.':state==='remote_unavailable'?'The remote job state is currently unavailable. Do not start another update until the existing job state is confirmed.':'';"""
 PAGE = PAGE.replace(
     "function renderJobsStable(){const n=document.getElementById('jobs');if(!jobs.length){n.hidden=true;openJobLogId=null;return}",
     job_state_helpers + "function renderJobsStable(){const n=document.getElementById('jobs');if(!jobs.length){n.hidden=false;openJobLogId=null;n.classList.remove('collapsed');n.innerHTML='<div class=\"section-title\"><h2>Jobs</h2><span class=\"job-summary\">Server-side state · safe across browser/device changes</span></div><div class=\"empty job-empty\">No active or recent jobs.</div>';return}",
@@ -3533,6 +3547,39 @@ html[data-theme="porkmox-light"] .pending-packages li span { color:#475569; }
 .node-attention-summary.tone-bad { color:var(--bad); }
 .guest-panel-title { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
 .guest-panel-summary { font-size:.73rem; font-weight:600; color:var(--muted); }
+.job-copy { display:inline-flex; align-items:center; justify-content:center; padding:6px 10px; border-radius:8px; border:1px solid var(--line); background:transparent; color:var(--text); font-size:.78rem; font-weight:600; cursor:pointer; }
+.job-copy:hover:not(:disabled), .job-copy:focus-visible { border-color:var(--accent); }
+.job-copy.copied { border-color:var(--good); color:var(--good); }
+.interactive-terminal-log-buttons { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.job-diagnostic { grid-column:1 / -1; display:grid; gap:6px; padding:10px 12px; border-radius:9px; border:1px solid var(--line); background:rgba(148,163,184,0.08); font-size:.8rem; line-height:1.4; }
+.job-diagnostic.tone-bad { border-left:3px solid var(--bad); background:rgba(239,68,68,0.08); }
+.job-diagnostic.tone-warn { border-left:3px solid var(--warn); background:rgba(245,158,11,0.09); }
+.job-diagnostic.tone-info { border-left:3px solid var(--muted); background:rgba(148,163,184,0.08); }
+.job-diagnostic-summary strong { margin-right:4px; }
+.job-diagnostic.tone-bad .job-diagnostic-summary strong { color:var(--bad); }
+.job-diagnostic.tone-warn .job-diagnostic-summary strong { color:var(--warn); }
+.job-diagnostic-lines { display:grid; gap:4px; padding:7px 9px; border-radius:6px; background:rgba(2,6,23,0.35); border:1px solid rgba(148,163,184,0.16); overflow-x:auto; }
+.job-diagnostic-lines code { font-size:.73rem; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--text); }
+.job-diagnostic-fix { display:flex; align-items:center; gap:8px; flex-wrap:wrap; color:var(--muted); font-size:.77rem; }
+.job-diagnostic-fix strong { color:var(--text); }
+.job-diag-repair { margin-left:auto; padding:4px 10px; font-size:.74rem; }
+.dashboard-job-fix { margin-top:4px; font-size:.76rem; color:var(--muted); line-height:1.35; }
+.dashboard-job-fix strong { color:var(--text); }
+html[data-theme="porkmox"] .job-copy { border-color:#f48fb13d; background:#ff8fab12; color:var(--text); }
+html[data-theme="porkmox"] .job-copy:hover:not(:disabled), html[data-theme="porkmox"] .job-copy:focus-visible { border-color:#ff8fab; background:#ff8fab24; }
+html[data-theme="porkmox-light"] .job-copy { border-color:#cbd5e1; background:#ffffff; color:#0f172a; }
+html[data-theme="porkmox-light"] .job-copy:hover:not(:disabled), html[data-theme="porkmox-light"] .job-copy:focus-visible { border-color:#94a3b8; background:#f1f5f9; color:#0f172a; }
+html[data-theme="porkmox-light"] .job-copy.copied { border-color:#059669; color:#047857; background:#ecfdf5; }
+html[data-theme="porkmox-light"] .job-diagnostic { background:#f8fafc; border-color:#cbd5e1; color:#0f172a; }
+html[data-theme="porkmox-light"] .job-diagnostic.tone-bad { background:#fef2f2; border-color:#fecaca; border-left-color:#dc2626; }
+html[data-theme="porkmox-light"] .job-diagnostic.tone-warn { background:#fffbeb; border-color:#fde68a; border-left-color:#d97706; }
+html[data-theme="porkmox-light"] .job-diagnostic.tone-bad .job-diagnostic-summary strong { color:#b91c1c; }
+html[data-theme="porkmox-light"] .job-diagnostic.tone-warn .job-diagnostic-summary strong { color:#b45309; }
+html[data-theme="porkmox-light"] .job-diagnostic-lines { background:#f1f5f9; border-color:#cbd5e1; }
+html[data-theme="porkmox-light"] .job-diagnostic-lines code { color:#0f172a; }
+html[data-theme="porkmox-light"] .job-diagnostic-fix { color:#475569; }
+html[data-theme="porkmox-light"] .job-diagnostic-fix strong { color:#0f172a; }
+html[data-theme="classic"] .job-diagnostic { border-radius:4px; }
 .guest-panel-summary.tone-warn { color:var(--warn); }
 .guest-panel-summary.tone-bad { color:var(--bad); }
 .guest-panel-summary.tone-good { color:var(--good); }
@@ -3615,6 +3662,129 @@ PAGE = PAGE.replace(
     1,
 )
 
+ARCANE_STYLES = """<style>
+.docker-badge{display:inline-flex;align-items:center;gap:5px;margin-top:5px;margin-right:6px;padding:2px 8px;border-radius:999px;border:1px solid #38bdf866;background:#0ea5e91a;color:#7dd3fc;font-size:.69rem;font-weight:600;line-height:1.35;text-decoration:none;width:max-content;max-width:100%;transition:background .15s,border-color .15s}
+.docker-badge:hover,.docker-badge:focus-visible{background:#0ea5e933;border-color:#38bdf8;text-decoration:none}
+.docker-badge.tone-warn{border-color:#f59e0b88;background:#f59e0b1f;color:#fcd34d}
+.docker-badge.tone-bad{border-color:#f43f5e88;background:#f43f5e24;color:#fda4af}
+.docker-badge.tone-good{border-color:#10b98177;background:#10b9811a;color:#6ee7b7}
+.docker-badge.tone-neutral{border-color:var(--line);background:rgba(148,163,184,.12);color:var(--muted)}
+.docker-node-badge{display:inline-flex;align-items:center;gap:4px;margin-left:6px;padding:2px 8px;border-radius:999px;font-size:.68rem;font-weight:600;border:1px solid #38bdf866;background:#0ea5e918;color:#7dd3fc}
+.docker-node-badge.tone-warn{border-color:#f59e0b88;background:#f59e0b1f;color:#fcd34d}
+.docker-node-badge.tone-bad{border-color:#f43f5e88;background:#f43f5e24;color:#fda4af}
+.arcane-detail-section{margin-top:14px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:rgba(14,165,233,.06)}
+.arcane-detail-header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.arcane-detail-header h4{margin:0}
+.arcane-detail-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.arcane-cve-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.arcane-cve-pill{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:.68rem;font-weight:700;border:1px solid var(--line)}
+.arcane-cve-pill.crit{border-color:#f43f5e99;background:#f43f5e26;color:#fda4af}
+.arcane-cve-pill.high{border-color:#f9731699;background:#f9731624;color:#fdba74}
+.arcane-cve-pill.med{border-color:#eab30888;background:#eab30820;color:#fde047}
+.arcane-cve-pill.low{border-color:#38bdf877;background:#38bdf81c;color:#7dd3fc}
+.arcane-cve-pill.none{border-color:#10b98177;background:#10b9811a;color:#6ee7b7}
+.arcane-grid-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:12px}
+.arcane-key-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:4px;font-size:.74rem;color:var(--muted)}
+.arcane-mapping-list{display:flex;flex-direction:column;gap:8px;margin:10px 0}
+.arcane-mapping-row{display:grid;grid-template-columns:minmax(130px,1fr) minmax(180px,1.4fr) auto auto auto;gap:8px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:8px;background:rgba(148,163,184,.05)}
+.arcane-mapping-row label.inline-check{display:inline-flex;align-items:center;gap:5px;font-size:.74rem;white-space:nowrap;margin:0}
+.arcane-suggestions{margin:10px 0;padding:10px 12px;border:1px solid #38bdf866;border-radius:8px;background:#0ea5e912;font-size:.76rem}
+.arcane-suggestions ul{margin:6px 0 8px 18px;padding:0}
+.arcane-perms-box{margin-top:12px;font-size:.75rem;color:var(--muted)}
+.arcane-perms-box summary{cursor:pointer;font-weight:600;color:var(--text)}
+.arcane-perms-box code{font-size:.7rem;word-break:break-word}
+html[data-theme="porkmox-light"] .docker-badge{background:#e0f2fe;border-color:#0284c766;color:#0369a1}
+html[data-theme="porkmox-light"] .docker-badge.tone-good{background:#d1fae5;border-color:#05966966;color:#047857}
+html[data-theme="porkmox-light"] .docker-badge.tone-warn{background:#fef3c7;border-color:#d9770688;color:#b45309}
+html[data-theme="porkmox-light"] .docker-badge.tone-bad{background:#ffe4e6;border-color:#e11d4888;color:#be123c}
+html[data-theme="porkmox-light"] .docker-node-badge{background:#e0f2fe;border-color:#0284c766;color:#0369a1}
+html[data-theme="porkmox-light"] .docker-node-badge.tone-warn{background:#fef3c7;border-color:#d9770688;color:#b45309}
+html[data-theme="porkmox-light"] .docker-node-badge.tone-bad{background:#ffe4e6;border-color:#e11d4888;color:#be123c}
+html[data-theme="porkmox-light"] .arcane-detail-section{background:#f0f9ff;border-color:#bae6fd}
+html[data-theme="porkmox-light"] .arcane-cve-pill.crit{background:#ffe4e6;border-color:#e11d4877;color:#be123c}
+html[data-theme="porkmox-light"] .arcane-cve-pill.high{background:#ffedd5;border-color:#ea580c77;color:#c2410c}
+html[data-theme="porkmox-light"] .arcane-cve-pill.med{background:#fef9c3;border-color:#ca8a0477;color:#a16207}
+html[data-theme="porkmox-light"] .arcane-cve-pill.low{background:#e0f2fe;border-color:#0284c766;color:#0369a1}
+html[data-theme="porkmox-light"] .arcane-cve-pill.none{background:#d1fae5;border-color:#05966966;color:#047857}
+html[data-theme="porkmox-light"] .arcane-mapping-row{background:#f8fafc;border-color:#cbd5e1}
+html[data-theme="classic"] .docker-badge,html[data-theme="classic"] .arcane-detail-section,html[data-theme="classic"] .arcane-mapping-row{border-radius:0}
+@media(max-width:720px){.arcane-mapping-row{grid-template-columns:1fr}}
+</style></head>"""
+
+ARCANE_SETTINGS_HTML = (
+    '<section class="management-panel" id="arcane-panel">'
+    '<div class="section-title"><div><h2>Arcane (Docker)</h2>'
+    '<span class="hint">Connect to your Arcane Manager for container visibility, coordinated updates, and Trivy CVE gating (root-only arcane.conf, mode 0600).</span>'
+    '</div><span id="arcane-status-pill" class="pill neutral">Disabled</span></div>'
+    '<form id="arcane-form" class="management-form open">'
+    '<div class="arcane-grid-fields">'
+    '<label class="inline-check"><input type="checkbox" id="arcane-enabled" name="enabled"> Enable Arcane integration (<code>USE_ARCANE</code>)</label>'
+    '<label class="inline-check"><input type="checkbox" id="arcane-verify-tls" name="verify_tls" checked> Verify Arcane Manager TLS certificate</label>'
+    '</div>'
+    '<div class="arcane-grid-fields">'
+    '<label>Arcane Manager URL<input id="arcane-url" name="url" type="url" placeholder="https://arcane.example.com" autocomplete="off"></label>'
+    '<label>Scoped API Key (<code>X-API-Key</code>)<input id="arcane-api-key" name="api_key" type="password" placeholder="arc_... (leave blank to keep saved key)" autocomplete="new-password">'
+    '<div class="arcane-key-row"><span id="arcane-key-state">No key saved</span><label class="inline-check" id="arcane-clear-key-wrap" hidden><input type="checkbox" id="arcane-clear-key"> Clear saved key</label></div></label>'
+    '</div>'
+    '<div class="arcane-grid-fields">'
+    '<label>CVE Security Gate (<code>ARCANE_BLOCK_ON</code>)<select id="arcane-block-on" name="block_on"><option value="none">None (disabled)</option><option value="critical">Critical CVEs only</option><option value="high">High &amp; Critical CVEs</option></select></label>'
+    '<label>Security Gate Mode (<code>ARCANE_BLOCK_MODE</code>)<select id="arcane-block-mode" name="block_mode"><option value="warn">Warn only (complete with warnings)</option><option value="enforce">Enforce (skip redeploy &amp; keep running container)</option></select></label>'
+    '</div>'
+    '<div class="arcane-grid-fields">'
+    '<label class="inline-check"><input type="checkbox" id="arcane-update-with-guest" name="update_with_guest"> Default: update Docker after guest OS updates</label>'
+    '<label class="inline-check"><input type="checkbox" id="arcane-project-backup" name="project_backup"> Default: create Arcane project backup before update</label>'
+    '</div>'
+    '<div class="settings-group"><h3>Target ↔ Arcane Agent Mappings</h3>'
+    '<p class="hint">Map Proxmox guest VMIDs (or host/external IDs) to Arcane Agent UUIDs (use <code>0</code> for the Manager\'s local Docker). Click <strong>Test &amp; Discover Agents</strong> to auto-match by name.</p>'
+    '<div id="arcane-suggestions" class="arcane-suggestions" hidden></div>'
+    '<div id="arcane-mappings-list" class="arcane-mapping-list"></div>'
+    '<button type="button" id="arcane-add-mapping">+ Add mapping</button></div>'
+    '<div class="form-actions"><button type="button" id="arcane-test-btn">Test &amp; Discover Agents</button><button type="submit" class="primary" id="arcane-save-btn">Save Arcane settings</button></div>'
+    '</form>'
+    '<div id="arcane-message" class="management-message" role="status"></div>'
+    '<details class="arcane-perms-box"><summary>Recommended Arcane role permissions for the "porkmox" user</summary>'
+    '<p><strong>Phase 1 (read-only):</strong> <code>agents:read, containers:list, containers:read, projects:read, images:read, updater:read, vulnerabilities:read</code></p>'
+    '<p><strong>Phase 2 (updates &amp; backups):</strong> <code>containers:update, containers:redeploy, images:pull, projects:deploy, projects:backup, updater:run</code></p>'
+    '<p><strong>Phase 3 (Trivy security gate):</strong> <code>vulnerabilities:read, vulnerabilities:scan</code></p>'
+    '</details></section>'
+)
+
+ARCANE_JS = """
+    let arcaneSummary={enabled:false,configured:false,targets:{},totals:{}};
+    let arcaneConfigCache=null;
+    let arcaneLastSuggestions=[];
+    const safeArcaneHref=url=>typeof url==='string'&&/^https?:\\/\\//i.test(url)?url:'';
+    const arcaneTargetInfo=t=>{if(!t)return null;const id=String(t.id||'');const live=arcaneSummary?.enabled&&arcaneSummary.targets?arcaneSummary.targets[id]:null;if(live)return live;if(t.docker&&typeof t.docker==='object')return t.docker;return null};
+    const formatArcaneBadge=info=>{if(!info)return null;const status=String(info.status||'unknown').toLowerCase(),upd=Number(info.updates_available||0),cves=info.cve_counts||{},crit=Number(cves.critical||info.critical_cves||0),high=Number(cves.high||info.high_cves||0),running=Number(info.containers_running||0),total=Number(info.containers_total||0);let text='Docker',tone='neutral';if(status==='offline'){text='Docker · Offline';tone='bad'}else if(crit>0){text=`Docker · ${crit} Critical CVE${crit===1?'':'s'}`;tone='bad'}else if(upd>0){text=`Docker · ${upd} update${upd===1?'':'s'}`;tone='warn'}else if(high>0){text=`Docker · ${high} High CVE${high===1?'':'s'}`;tone='warn'}else if(total>0){text=`Docker · ${running}/${total} up`;tone='good'}else{text=`Docker · ${status==='online'?'Online':status}`;tone=status==='online'?'good':'neutral'}return{text,tone,href:safeArcaneHref(info.deep_link||'')}};
+    async function loadArcaneSummary(force=false){try{const data=await api(`/api/arcane/summary${force?'?force=1':''}`);arcaneSummary=data&&typeof data==='object'?data:{enabled:false,configured:false,targets:{},totals:{}};if(currentStatus?.targets)render(currentStatus)}catch(_err){}}
+    async function checkArcaneTarget(targetId,btn=null){if(!targetId)return;if(btn){btn.disabled=true;btn.textContent='Checking…'}try{const d=await api(`/api/arcane/check/${encodeURIComponent(targetId)}`,{method:'POST',body:'{}'});notice(d.message||'Docker image check completed.');await loadArcaneSummary(true);await loadStatus()}catch(err){notice(err.message||'Arcane check failed.',true)}finally{if(btn&&btn.isConnected){btn.disabled=false;btn.textContent='Check Docker updates'}}}
+    async function triggerArcaneUpdate(targetId,withGuestOs=false,btn=null){if(!targetId)return;const label=withGuestOs?'guest OS + Docker containers':'Docker containers via Arcane';if(!confirm(`Start coordinated update (${label}) for ${targetId}?\\n\\nLive progress and output will appear in the Jobs section.`))return;if(btn)btn.disabled=true;try{const d=await api(`/api/arcane/update/${encodeURIComponent(targetId)}`,{method:'POST',body:JSON.stringify({with_guest_os:Boolean(withGuestOs)})});notice(d.message||'Arcane Docker update started.');jobsUserCollapsed=false;jobsExpanded=true;await loadJobs();document.getElementById('jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(err){notice(err.message||'Could not start Arcane update job.',true)}finally{if(btn&&btn.isConnected)btn.disabled=false}}
+    const renderArcaneDetailSection=t=>{const info=arcaneTargetInfo(t);if(!info)return'';const cves=info.cve_counts||{},crit=Number(cves.critical||info.critical_cves||0),high=Number(cves.high||info.high_cves||0),med=Number(cves.medium||info.medium_cves||0),low=Number(cves.low||info.low_cves||0),href=safeArcaneHref(info.deep_link||''),lastUpd=info.last_update&&typeof info.last_update==='object'?info.last_update:null,gate=info.security_gate&&typeof info.security_gate==='object'?info.security_gate:null;const cvePills=(crit+high+med+low)===0?'<span class="arcane-cve-pill none">No open CVEs</span>':[crit?`<span class="arcane-cve-pill crit">${crit} Critical</span>`:'',high?`<span class="arcane-cve-pill high">${high} High</span>`:'',med?`<span class="arcane-cve-pill med">${med} Medium</span>`:'',low?`<span class="arcane-cve-pill low">${low} Low</span>`:''].filter(Boolean).join('');const openBtn=href?`<a class="job-download" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open in Arcane ↗</a>`:'';const canRun=Boolean(arcaneSummary?.enabled);return`<section class="arcane-detail-section"><div class="arcane-detail-header"><h4>Docker (Arcane)</h4>${openBtn}</div><div class="detail-grid"><div><span>Agent</span><strong>${esc(info.agent_name||info.agent_id||'Unknown')} (${esc(info.status||'unknown')})</strong></div><div><span>Containers</span><strong>${Number(info.containers_running||0)} running / ${Number(info.containers_total||0)} total</strong></div><div><span>Image updates</span><strong>${Number(info.updates_available||0)} available</strong></div><div><span>Vulnerabilities</span><div class="arcane-cve-pills">${cvePills}</div></div>${lastUpd?`<div><span>Last Docker update</span><strong>${esc(lastUpd.status||'unknown')}${lastUpd.blocked_by_security_gate?' (gate blocked)':''}</strong></div>`:''}${gate&&gate.policy&&gate.policy!=='none'?`<div><span>Security gate</span><strong>Block ${esc(gate.policy)} (${esc(gate.mode||'warn')})</strong></div>`:''}</div>${canRun?`<div class="arcane-detail-actions"><button type="button" data-arcane-check="${esc(t.id)}">Check Docker updates</button><button type="button" class="primary" data-arcane-update="${esc(t.id)}">Update Docker containers</button><button type="button" data-arcane-update-both="${esc(t.id)}">Update OS + Docker</button></div>`:''}</section>`};
+    const _baseTargetRowBeforeArcane=targetRow;
+    targetRow=function(t){const row=_baseTargetRowBeforeArcane(t);const info=arcaneTargetInfo(t),badgeData=formatArcaneBadge(info);if(badgeData){const nameBox=row.firstElementChild;if(nameBox){const el=badgeData.href?document.createElement('a'):document.createElement('span');el.className=`docker-badge tone-${badgeData.tone}`;el.textContent=badgeData.href?`${badgeData.text} ↗`:badgeData.text;el.title=badgeData.href?'Open Docker containers for this agent in Arcane':'Arcane Docker status';if(badgeData.href){el.href=badgeData.href;el.target='_blank';el.rel='noopener noreferrer';el.addEventListener('click',ev=>ev.stopPropagation())}nameBox.appendChild(el)}}return row};
+    const _baseNodeGroupBeforeArcane=nodeGroup;
+    nodeGroup=function(node,guests,host){const parts=_baseNodeGroupBeforeArcane(node,guests,host);const mapped=[host,...guests].filter(Boolean).map(arcaneTargetInfo).filter(Boolean);if(mapped.length){const updSum=mapped.reduce((s,i)=>s+Number(i.updates_available||0),0),critSum=mapped.reduce((s,i)=>s+Number((i.cve_counts||{}).critical||i.critical_cves||0),0),highSum=mapped.reduce((s,i)=>s+Number((i.cve_counts||{}).high||i.high_cves||0),0),header=parts.card.querySelector('.group-status');if(header&&(updSum>0||critSum>0||highSum>0)){const b=document.createElement('span');b.className=`docker-node-badge ${critSum>0?'tone-bad':updSum>0||highSum>0?'tone-warn':''}`;b.textContent=critSum>0?`Docker · ${critSum} Critical CVE${critSum===1?'':'s'}`:updSum>0?`Docker · ${updSum} update${updSum===1?'':'s'}`:`Docker · ${highSum} High CVE${highSum===1?'':'s'}`;header.appendChild(b)}}return parts};
+    const _baseRenderDetailsBeforeArcane=renderDetails;
+    renderDetails=function(t){_baseRenderDetailsBeforeArcane(t);const container=document.querySelector('#details .detail-sections');if(!container||openDetailId!==t.id)return;const html=renderArcaneDetailSection(t);if(!html)return;container.insertAdjacentHTML('beforeend',html);container.querySelector('[data-arcane-check]')?.addEventListener('click',ev=>checkArcaneTarget(t.id,ev.currentTarget));container.querySelector('[data-arcane-update]')?.addEventListener('click',ev=>triggerArcaneUpdate(t.id,false,ev.currentTarget));container.querySelector('[data-arcane-update-both]')?.addEventListener('click',ev=>triggerArcaneUpdate(t.id,true,ev.currentTarget))};
+    function renderArcaneMappingRow(entry={},availableTargets=[]){const row=document.createElement('div');row.className='arcane-mapping-row';const optsHtml=['<option value="">Select or type target…</option>',...availableTargets.map(t=>`<option value="${esc(t.id)}"${String(entry.target_id||'')===String(t.id)?' selected':''}>${esc(t.id)} · ${esc(t.name)} (${esc(t.type)})</option>`)].join('');const customKnown=!entry.target_id||availableTargets.some(t=>String(t.id)===String(entry.target_id));row.innerHTML=`<select class="arcane-map-target">${optsHtml}${!customKnown?`<option value="${esc(entry.target_id)}" selected>${esc(entry.target_id)}</option>`:''}</select><input type="text" class="arcane-map-agent" placeholder="Arcane agent UUID (or 0)" value="${esc(entry.agent_id||'')}"><label class="inline-check"><input type="checkbox" class="arcane-map-with-guest"${entry.update_with_guest?' checked':''}> With OS</label><label class="inline-check"><input type="checkbox" class="arcane-map-backup"${entry.project_backup?' checked':''}> Backup</label><button type="button" class="arcane-map-remove">Remove</button>`;row.querySelector('.arcane-map-remove').addEventListener('click',()=>row.remove());return row}
+    async function loadArcaneSettings(){const form=document.getElementById('arcane-form');if(!form)return;try{const cfg=await api('/api/arcane/config');arcaneConfigCache=cfg;document.getElementById('arcane-enabled').checked=Boolean(cfg.enabled);document.getElementById('arcane-verify-tls').checked=cfg.verify_tls!==false;document.getElementById('arcane-url').value=cfg.url||'';document.getElementById('arcane-api-key').value='';document.getElementById('arcane-clear-key').checked=false;document.getElementById('arcane-clear-key-wrap').hidden=!cfg.api_key_configured;document.getElementById('arcane-key-state').textContent=cfg.api_key_configured?`Saved (${cfg.api_key_hint||'configured'})`:'No API key saved';document.getElementById('arcane-block-on').value=cfg.block_on||'none';document.getElementById('arcane-block-mode').value=cfg.block_mode||'warn';document.getElementById('arcane-update-with-guest').checked=Boolean(cfg.update_with_guest);document.getElementById('arcane-project-backup').checked=Boolean(cfg.project_backup);const pill=document.getElementById('arcane-status-pill');if(pill){pill.className=`pill ${cfg.enabled?(cfg.configured?'good':'warn'):'neutral'}`;pill.textContent=cfg.enabled?(cfg.configured?'Enabled':'Needs URL/Key'):'Disabled'}const list=document.getElementById('arcane-mappings-list');list.replaceChildren();const avail=Array.isArray(cfg.available_targets)?cfg.available_targets:[];(cfg.mappings||[]).forEach(m=>list.appendChild(renderArcaneMappingRow(m,avail)))}catch(err){const msg=document.getElementById('arcane-message');if(msg){msg.className='management-message error';msg.textContent=err.message||'Could not load Arcane settings.'}}}
+    document.getElementById('arcane-add-mapping')?.addEventListener('click',()=>{const list=document.getElementById('arcane-mappings-list');if(!list)return;const avail=Array.isArray(arcaneConfigCache?.available_targets)?arcaneConfigCache.available_targets:[];list.appendChild(renderArcaneMappingRow({update_with_guest:document.getElementById('arcane-update-with-guest')?.checked,project_backup:document.getElementById('arcane-project-backup')?.checked},avail))});
+    document.getElementById('arcane-test-btn')?.addEventListener('click',async event=>{const btn=event.currentTarget,msg=document.getElementById('arcane-message'),sugBox=document.getElementById('arcane-suggestions');btn.disabled=true;btn.textContent='Testing…';if(msg){msg.className='management-message';msg.textContent=''}try{const res=await api('/api/arcane/test',{method:'POST',body:JSON.stringify({url:document.getElementById('arcane-url').value.trim(),api_key:document.getElementById('arcane-api-key').value.trim(),verify_tls:document.getElementById('arcane-verify-tls').checked})});arcaneLastSuggestions=Array.isArray(res.agents)?res.agents:[];if(msg){msg.className='management-message ok';msg.textContent=res.message||'Connected to Arcane Manager.'}if(sugBox){if(arcaneLastSuggestions.length){sugBox.hidden=false;const items=arcaneLastSuggestions.map(a=>`<li><strong>${esc(a.agent_name)}</strong> (<code>${esc(a.agent_id)}</code>, ${esc(a.status)})${a.suggested_target_id?` → suggested Proxmox target <strong>${esc(a.suggested_target_id)} · ${esc(a.suggested_target_name)}</strong>`:' — no automatic guest match'}</li>`).join('');sugBox.innerHTML=`<strong>Discovered Arcane Agents (${arcaneLastSuggestions.length})</strong><ul>${items}</ul><button type="button" id="arcane-apply-suggestions">Apply suggested mappings</button>`;document.getElementById('arcane-apply-suggestions')?.addEventListener('click',()=>{const list=document.getElementById('arcane-mappings-list'),avail=Array.isArray(arcaneConfigCache?.available_targets)?arcaneConfigCache.available_targets:[],existing=new Set([...list.querySelectorAll('.arcane-map-target')].map(s=>s.value).filter(Boolean));let added=0;arcaneLastSuggestions.forEach(a=>{if(!a.suggested_target_id||existing.has(String(a.suggested_target_id)))return;existing.add(String(a.suggested_target_id));list.appendChild(renderArcaneMappingRow({target_id:a.suggested_target_id,agent_id:a.agent_id,agent_name:a.agent_name,update_with_guest:document.getElementById('arcane-update-with-guest')?.checked,project_backup:document.getElementById('arcane-project-backup')?.checked},avail));added++});notice(added?`Added ${added} suggested Arcane mapping${added===1?'':'s'}. Click Save to persist.`:'All suggested mappings are already listed.')})}else{sugBox.hidden=true}}}catch(err){if(msg){msg.className='management-message error';msg.textContent=err.message||'Connection to Arcane Manager failed.'}}finally{btn.disabled=false;btn.textContent='Test & Discover Agents'}});
+    document.getElementById('arcane-form')?.addEventListener('submit',async event=>{event.preventDefault();const msg=document.getElementById('arcane-message'),saveBtn=document.getElementById('arcane-save-btn');saveBtn.disabled=true;try{const mappings=[...document.querySelectorAll('#arcane-mappings-list .arcane-mapping-row')].map(row=>({target_id:row.querySelector('.arcane-map-target')?.value.trim()||'',agent_id:row.querySelector('.arcane-map-agent')?.value.trim()||'',update_with_guest:Boolean(row.querySelector('.arcane-map-with-guest')?.checked),project_backup:Boolean(row.querySelector('.arcane-map-backup')?.checked)})).filter(item=>item.target_id&&item.agent_id);const payload={enabled:document.getElementById('arcane-enabled').checked,url:document.getElementById('arcane-url').value.trim(),api_key:document.getElementById('arcane-api-key').value.trim(),clear_api_key:document.getElementById('arcane-clear-key').checked,verify_tls:document.getElementById('arcane-verify-tls').checked,block_on:document.getElementById('arcane-block-on').value,block_mode:document.getElementById('arcane-block-mode').value,update_with_guest:document.getElementById('arcane-update-with-guest').checked,project_backup:document.getElementById('arcane-project-backup').checked,mappings};const res=await api('/api/arcane/config',{method:'POST',body:JSON.stringify(payload)});if(msg){msg.className='management-message ok';msg.textContent=res.message||'Arcane settings saved.'}await loadArcaneSettings();await loadArcaneSummary(true)}catch(err){if(msg){msg.className='management-message error';msg.textContent=err.message||'Could not save Arcane settings.'}}finally{saveBtn.disabled=false}});
+    const _baseApplyPageRouteBeforeArcane=applyPageRoute;
+    applyPageRoute=function(push=false,requestedPage=null){_baseApplyPageRouteBeforeArcane(push,requestedPage);const activePage=requestedPage||(location.pathname==='/settings'?'settings':location.pathname==='/api'?'api':location.pathname==='/scheduler'?'scheduler':'overview');if(activePage==='settings')loadArcaneSettings()};
+    const _baseBootstrapBeforeArcane=bootstrap;
+    bootstrap=async function(){await _baseBootstrapBeforeArcane();loadArcaneSummary(false)};
+"""
+
+PAGE = PAGE.replace('</head>', ARCANE_STYLES, 1)
+PAGE = PAGE.replace(
+    '</section><section class="management-panel internal-ssh-view"',
+    '</section>' + ARCANE_SETTINGS_HTML + '<section class="management-panel internal-ssh-view"',
+    1,
+)
+PAGE = PAGE.replace('    bootstrap();', ARCANE_JS + '\n    bootstrap();', 1)
+
 
 def error_payload(code, message):
     return {"error": {"code": code, "message": message}}
@@ -3670,9 +3840,258 @@ def parse_state_line(line):
     return {"unit": unit, "target": target, "state": state,
             "started_at": started or None, "finished_at": finished or None,
             "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None,
-            "type": job_type if job_type in {"check", "update", "selfupdate", "reboot", "repair"} else "update",
+            "type": job_type if job_type in {"check", "update", "selfupdate", "reboot", "repair", "arcane"} else "update",
             "source": source, "owner_node": owner_node, "remote": owner_node is not None,
             "interactive": interactive, "socket_available": socket_available}
+
+
+_JOB_DIAGNOSTIC_CACHE = {}
+
+
+def _clean_diagnostic_lines(log_text):
+    """Return meaningful non-xtrace lines from a job log for error/warning diagnosis."""
+    if not log_text:
+        return []
+    cleaned = strip_ansi(log_text)
+    lines = []
+    skip_py_block = False
+    for raw in cleaned.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        # Skip raw bash `set -x` trace lines and massive base64 payloads.
+        if line.startswith("+"):
+            continue
+        if line.startswith(("import ", "from ", "def ", "class ", "try:", "except ", "raise ", "normalized.", "values = {", "if not isinstance(", "for item in ", "print(json.dumps(")):
+            skip_py_block = True
+            continue
+        if skip_py_block and (line.startswith(("'", '"')) or line.endswith(("'", '"'))):
+            skip_py_block = False
+            continue
+        if len(line) > 320 and " " not in line[:120]:
+            continue
+        if line.startswith(("STATUS_MODEL_INIT ", "STATUS_MODEL_FINISH ")):
+            continue
+        lines.append(line)
+    return lines
+
+
+def extract_job_diagnostic(job, state_message="", log_text="", status_targets=None):
+    """Extract a plain-English error/warning summary and actionable fix hint for a terminal job."""
+    if not isinstance(job, dict):
+        return None
+    state = str(job.get("state") or "")
+    if state not in {"failed", "interrupted", "completed_with_warnings", "skipped"}:
+        return None
+    exit_code = job.get("exit_code")
+    target = str(job.get("target") or "")
+    job_type = str(job.get("type") or "update")
+    msg = (state_message or "").strip()
+    raw_stripped = strip_ansi(log_text or "")
+    lines = _clean_diagnostic_lines(raw_stripped)
+    combined = "\n".join([part for part in (msg, "\n".join(lines)) if part])
+
+    error_markers = re.compile(
+        r"(\[ERROR\]|^E:\s|^dpkg:\s*error|Sub-process .* returned an error|Unmet dependencies|"
+        r"Could not get lock|Unable to acquire|ACTIVE LOCK:|is not running|did not become ready|"
+        r"Guest agent is not running|Permission denied|Connection refused|Connection timed out|"
+        r"No route to host|Host key verification failed|can't connect|No space left on device|"
+        r"not valid yet|Failed to start|failed with result|status=[1-9]\d*/FAILURE|"
+        r"^\s*⚠|^\s*❌|ERROR:|Error:)",
+        re.IGNORECASE,
+    )
+    error_lines = []
+    for line in lines:
+        if error_markers.search(line) and line not in error_lines:
+            error_lines.append(line[:240])
+    # Filter systemd boilerplate when more specific errors are present
+    specific_errors = [
+        line for line in error_lines
+        if not re.match(r"^(Failed to start |ultimate-updater-.*: (Main process exited|Failed with result))", line)
+    ]
+    picked_details = (specific_errors or error_lines)[:3]
+
+    def build(summary, fix_hint, severity=None, details=None, repair_action=None):
+        sev = severity or ("bad" if state in {"failed", "interrupted"} else "warn" if state == "completed_with_warnings" else "info")
+        detail_list = [d for d in (details if details is not None else picked_details) if d and d != summary][:3]
+        result = {
+            "summary": summary[:260],
+            "details": detail_list,
+            "fix_hint": fix_hint[:320],
+            "severity": sev,
+        }
+        if repair_action:
+            result["repair_action"] = repair_action
+            if target and target != "all-systems":
+                result["repair_target_id"] = target
+        return result
+
+    # 1. Stopped guest during repair
+    m_stopped = re.search(r"((?:VM|LXC container)\s+\d+\s+is not running[^\n]*)", combined, re.IGNORECASE)
+    if m_stopped:
+        return build(
+            m_stopped.group(1).strip(),
+            "Run the repair job again — stopped LXCs and VMs are now started automatically for repair and shut back down afterward.",
+            repair_action="full-repair",
+        )
+
+    # 2. QEMU Guest Agent timeout / not running
+    if re.search(r"QEMU Guest Agent did not become ready|Guest agent is not running|QGA_NOT_READY|QGA_TRANSPORT|qm agent.*failed", combined, re.IGNORECASE):
+        return build(
+            "QEMU Guest Agent did not respond on this VM.",
+            "Confirm qemu-guest-agent is installed and running inside the VM and enabled in Proxmox VM Options, or configure Internal SSH for this VM.",
+        )
+
+    # 3. APT / dpkg lock held or stale
+    if re.search(r"Could not get lock|Unable to acquire the dpkg|ACTIVE LOCK:|lock-frontend", combined, re.IGNORECASE):
+        return build(
+            "Another process held the APT/dpkg lock (or a stale lock file remained).",
+            'Wait for background package tasks to finish, then run "Clear stale APT / dpkg locks" if the lock persists.',
+            repair_action="clear-apt-locks",
+        )
+
+    # 4. Clock skew / Release file not valid yet
+    if re.search(r"Release file for .* is not valid yet|invalid for another", combined, re.IGNORECASE):
+        return build(
+            "APT rejected repository metadata because the target clock is behind.",
+            'Synchronize the system clock (NTP) or run "Refresh APT lists (clock-skew safe)".',
+            repair_action="apt-refresh-clock",
+        )
+
+    # 5. Interrupted dpkg / broken packages / APT errors
+    if re.search(r"dpkg was interrupted|dpkg --configure -a|Sub-process /usr/bin/dpkg returned an error|Unmet dependencies|apt --fix-broken install|^E:\s", combined, re.IGNORECASE | re.MULTILINE):
+        first_apt = next((ln for ln in specific_errors if re.search(r"^(E:|dpkg:)|dpkg|Unmet|Sub-process", ln, re.I)), None)
+        return build(
+            first_apt or "APT/dpkg encountered a package management error.",
+            'Run "Full APT / dpkg repair" on this target to finish interrupted configuration and fix broken dependencies.',
+            repair_action="full-repair",
+        )
+
+    # 6. Disk full
+    if re.search(r"No space left on device|not enough free space", combined, re.IGNORECASE):
+        return build(
+            "The target ran out of disk space during package operations.",
+            'Free disk space on the target (or run "Clean APT cache & autoremove") and retry.',
+            repair_action="apt-clean",
+        )
+
+    # 7. SSH / connectivity errors
+    if re.search(r"Permission denied \(publickey|Connection refused|Connection timed out|No route to host|Host key verification failed|can't connect|Could not resolve hostname|SSH_UNREACHABLE", combined, re.IGNORECASE):
+        first_ssh = next((ln for ln in specific_errors if re.search(r"Permission denied|Connection|No route|Host key|can't connect|resolve", ln, re.I)), None)
+        return build(
+            first_ssh or "Could not connect to the target over SSH.",
+            "Verify the target is online, SSH is listening on the configured port, and key authentication succeeds.",
+        )
+
+    # 7b. Arcane security gate / API diagnostics
+    if re.search(r"Blocked Docker redeploy:|CVE finding\(s\) (?:detected|remain)|Arcane security gate", combined, re.IGNORECASE):
+        m_gate = re.search(r"((?:Blocked Docker redeploy|Docker containers updated, but)[^\n]*)", combined, re.IGNORECASE)
+        return build(
+            m_gate.group(1).strip() if m_gate else "Arcane CVE security gate flagged findings at or above the configured threshold.",
+            "Inspect the affected container images in Arcane (Trivy vulnerabilities), patch or pin safe tags, or adjust ARCANE_BLOCK_ON in Settings.",
+            severity="warn",
+        )
+    if re.search(r"Arcane rejected the API key|Could not reach Arcane Manager|Arcane.*not mapped", combined, re.IGNORECASE):
+        first_arc = next((ln for ln in lines if "arcane" in ln.lower()), None)
+        return build(
+            first_arc or "Arcane Manager request failed.",
+            "Open Settings → Arcane (Docker) to verify the Manager URL, scoped API key permissions, and target-to-agent mapping.",
+        )
+
+    # 8. Neutral exit 10 / no-op (e.g. node run where updated/checked targets all succeeded with 0 errors)
+    has_hard_error = bool(specific_errors) or bool(re.search(r"UPDATE_FAILURE=true|SAFETY_FAILURE=true|status=failed|UPDATE_WARNING_REAL=true|Post-update status refresh failed", raw_stripped))
+    if state == "skipped" or (
+        state == "completed_with_warnings"
+        and job_type == "update"
+        and exit_code == 10
+        and not has_hard_error
+        and (
+            bool(lines)
+            or "UPDATE_FINAL_RC 0" in raw_stripped
+            or "No package updates were needed" in msg
+            or "no package mutation was required" in combined.lower()
+        )
+    ):
+        updated_names = []
+        for ln in lines:
+            m_upd = re.match(r"^(?:🔄\s*)?Updating\s+(.+)$", ln)
+            if m_upd:
+                updated_names.append(m_upd.group(1).strip())
+        summary = (
+            msg
+            if msg and "completed with warnings" not in msg.lower()
+            else "All checked targets succeeded; one or more systems had no updates to install (exit 10)."
+        )
+        info_details = []
+        if updated_names:
+            preview = ", ".join(updated_names[:4])
+            if len(updated_names) > 4:
+                preview += f" (+{len(updated_names) - 4} more)"
+            info_details.append(f"Checked/updated: {preview}")
+        return build(
+            summary,
+            "No action is required — every target in this run completed without errors.",
+            severity="info",
+            details=info_details,
+        )
+
+    # 9. Correlate with failing targets in status.json for check/update warnings
+    if isinstance(status_targets, list) and status_targets:
+        node_scope = target[5:] if target.startswith("node-") else None
+        failing = []
+        for rec in status_targets:
+            if not isinstance(rec, dict) or rec.get("skipped") is True:
+                continue
+            if rec.get("check_status") != "error" and not rec.get("error"):
+                continue
+            rec_id = str(rec.get("id") or "")
+            rec_node = str(rec.get("node") or (rec_id[5:] if rec_id.startswith("host:") else ""))
+            if target == "all-systems" or rec_id == target or (node_scope and rec_node.casefold() == node_scope.casefold()):
+                err_obj = rec.get("error")
+                err_text = ""
+                if isinstance(err_obj, dict):
+                    err_text = ": ".join(part for part in (err_obj.get("code"), err_obj.get("message")) if part)
+                elif isinstance(err_obj, str):
+                    err_text = err_obj
+                name = rec.get("name") or rec_id
+                label = f"{rec_id} ({name})" if rec.get("type") in {"lxc", "vm"} and name and name != rec_id else str(name)
+                failing.append((label, err_text or "Check failed"))
+        if failing:
+            names = ", ".join(item[0] for item in failing[:4])
+            if len(failing) > 4:
+                names += f" (+{len(failing) - 4} more)"
+            return build(
+                f"{len(failing)} target{'s' if len(failing) != 1 else ''} reported errors: {names}.",
+                "Open the affected target in Work Needed or click Fix to repair it, then re-run Check.",
+                details=[f"{lbl}: {err}" for lbl, err in failing[:3]],
+            )
+
+    # 10. Generic fallback using state message or extracted log lines
+    if picked_details:
+        summary = msg if (msg and msg.lower() not in {"check completed with warnings", "node update completed with warnings"}) else picked_details[0]
+        return build(
+            summary,
+            "Review the error details above or expand the full log, then run Repair or re-check the affected target.",
+        )
+    if msg:
+        hint = (
+            "No action is required if no updates were pending."
+            if state == "skipped"
+            else "Expand the full log for details, then re-run Check or Repair on the affected target."
+        )
+        return build(msg, hint)
+    if state in {"failed", "interrupted"}:
+        exit_part = f" (exit {exit_code})" if isinstance(exit_code, int) else ""
+        return build(
+            f"{job_type.capitalize()} job {state}{exit_part}.",
+            "Open the full log to inspect the failing command, then run Repair or re-check the target.",
+        )
+    if state == "completed_with_warnings":
+        return build(
+            "Job finished with warnings.",
+            "Open the full log or check Work Needed to review any target that requires attention.",
+        )
+    return None
 
 
 class RemoteInteractiveConnection:
@@ -6522,17 +6941,88 @@ class StatusHandler(BaseHTTPRequestHandler):
         selected = running + finished[:max(0, VISIBLE_JOB_LIMIT - len(running))]
         selected.sort(key=sort_key, reverse=True)
         read_progress = getattr(self, "read_job_progress", None)
+        read_diagnostic = getattr(self, "read_job_diagnostic", None)
+        status_targets = None
+        if callable(read_diagnostic) and any(
+            row.get("state") in {"failed", "interrupted", "completed_with_warnings"}
+            for row in selected
+        ):
+            try:
+                status_payload = self.read_status_data()
+                if isinstance(status_payload, dict) and isinstance(status_payload.get("targets"), list):
+                    status_targets = status_payload["targets"]
+            except Exception:
+                status_targets = None
         for row in selected:
             if row.get("interactive"):
                 row["attached"] = self.server.interactive_broker.attached(row["unit"])
             progress = read_progress(row["unit"]) if callable(read_progress) else None
             if progress is not None:
                 row["progress"] = progress
+            if callable(read_diagnostic) and row.get("state") in {"failed", "interrupted", "completed_with_warnings", "skipped"}:
+                diag = read_diagnostic(row, status_targets=status_targets)
+                if diag is not None:
+                    row["diagnostic"] = diag
         if reconcile:
             schedule_reconciliation = getattr(self, "schedule_remote_reconciliation", None)
             if schedule_reconciliation is not None:
                 schedule_reconciliation()
         return selected
+
+    def read_job_state_message(self, job):
+        """Read the optional message= field from a local or cached remote job state file."""
+        unit = job.get("unit") if isinstance(job, dict) else ""
+        if not unit or not JOB_RE.fullmatch(unit):
+            return ""
+        jobs_dir = getattr(self.server, "jobs_dir", None)
+        if not jobs_dir:
+            return ""
+        candidates = [jobs_dir / f"{unit}.state", jobs_dir / "remote" / f"{unit}.cache"]
+        for path in candidates:
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in raw.splitlines():
+                if line.startswith("message="):
+                    value = line.partition("=")[2].strip()
+                    if value:
+                        return value
+        return ""
+
+    def read_job_diagnostic(self, job, status_targets=None):
+        """Return a cached diagnostic summary + fix hint for a terminal failed/warning job."""
+        if not isinstance(job, dict):
+            return None
+        unit = job.get("unit") or ""
+        state = job.get("state") or ""
+        if not JOB_RE.fullmatch(unit) or state not in {"failed", "interrupted", "completed_with_warnings", "skipped"}:
+            return None
+        error_fingerprint = ""
+        if status_targets and state == "completed_with_warnings":
+            err_ids = sorted(
+                str(t.get("id") or "")
+                for t in status_targets
+                if isinstance(t, dict) and not t.get("skipped") and (t.get("check_status") == "error" or t.get("error"))
+            )
+            error_fingerprint = ",".join(err_ids[:20])
+        cache_key = (unit, state, job.get("finished_at"), job.get("exit_code"), error_fingerprint)
+        if cache_key in _JOB_DIAGNOSTIC_CACHE:
+            return _JOB_DIAGNOSTIC_CACHE[cache_key]
+        state_message = self.read_job_state_message(job)
+        log_text = self.read_local_job_log(unit, tail_lines=400)
+        if not log_text and not job.get("remote"):
+            try:
+                res = self.run_command(["journalctl", "-u", unit, "-n", "120", "--no-pager", "-o", "cat"], timeout=2, encoding="utf-8")
+                if res.returncode == 0 and res.stdout:
+                    log_text = res.stdout
+            except Exception:
+                log_text = ""
+        diag = extract_job_diagnostic(job, state_message=state_message, log_text=log_text, status_targets=status_targets)
+        if len(_JOB_DIAGNOSTIC_CACHE) > 128:
+            _JOB_DIAGNOSTIC_CACHE.clear()
+        _JOB_DIAGNOSTIC_CACHE[cache_key] = diag
+        return diag
 
     def read_job_progress(self, unit):
         """Read optional sidecar progress metadata for a local job unit."""
@@ -6811,7 +7301,42 @@ class StatusHandler(BaseHTTPRequestHandler):
         windows_update = cls._api_v1_windows_update(record.get("windows_update"))
         if windows_update is not None:
             target["windows_update"] = windows_update
+        docker_info = cls._api_v1_docker(record.get("docker"))
+        if docker_info is not None:
+            target["docker"] = docker_info
         return target
+
+    @classmethod
+    def _api_v1_docker(cls, docker):
+        if not isinstance(docker, dict):
+            return None
+        cves = docker.get("cve_counts") if isinstance(docker.get("cve_counts"), dict) else {}
+        last_upd = docker.get("last_update") if isinstance(docker.get("last_update"), dict) else None
+        gate = docker.get("security_gate") if isinstance(docker.get("security_gate"), dict) else None
+        return {
+            "agent_id": cls._api_v1_public_value(docker.get("agent_id"), maximum=128),
+            "agent_name": cls._api_v1_public_value(docker.get("agent_name"), maximum=128),
+            "status": cls._api_v1_public_value(docker.get("status"), maximum=32),
+            "containers_total": cls._api_v1_public_value(docker.get("containers_total"), "int"),
+            "containers_running": cls._api_v1_public_value(docker.get("containers_running"), "int"),
+            "updates_available": cls._api_v1_public_value(docker.get("updates_available"), "int"),
+            "worst_cve": cls._api_v1_public_value(docker.get("worst_cve"), maximum=32),
+            "critical_cves": cls._api_v1_public_value(cves.get("critical"), "int") or 0,
+            "high_cves": cls._api_v1_public_value(cves.get("high"), "int") or 0,
+            "medium_cves": cls._api_v1_public_value(cves.get("medium"), "int") or 0,
+            "low_cves": cls._api_v1_public_value(cves.get("low"), "int") or 0,
+            "checked_at": cls._api_v1_public_value(docker.get("checked_at"), maximum=128),
+            "last_update": {
+                "status": cls._api_v1_public_value(last_upd.get("status"), maximum=64),
+                "timestamp": cls._api_v1_public_value(last_upd.get("timestamp"), maximum=128),
+                "blocked_by_security_gate": bool(last_upd.get("blocked_by_security_gate")),
+            } if last_upd else None,
+            "security_gate": {
+                "policy": cls._api_v1_public_value(gate.get("policy"), maximum=32),
+                "mode": cls._api_v1_public_value(gate.get("mode"), maximum=32),
+                "blocked": bool(gate.get("blocked")),
+            } if gate else None,
+        }
 
     @staticmethod
     def _api_v1_status_file(path):
@@ -6956,7 +7481,35 @@ class StatusHandler(BaseHTTPRequestHandler):
         )
         counts = dict(summary["targets"])
         counts["targets"] = counts.pop("total")
-        return {
+        docker_targets = {}
+        docker_updates_total = 0
+        docker_critical_total = 0
+        docker_high_total = 0
+        docker_agents_online = 0
+        for rec in payload.get("targets", []):
+            if not isinstance(rec, dict) or not isinstance(rec.get("docker"), dict):
+                continue
+            d_clean = self._api_v1_docker(rec.get("docker"))
+            if not d_clean:
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "_", str(rec.get("name") or rec.get("id") or "").lower()).strip("_") or str(rec.get("id") or "")
+            upd_cnt = d_clean.get("updates_available") or 0
+            crit_cnt = d_clean.get("critical_cves") or 0
+            high_cnt = d_clean.get("high_cves") or 0
+            docker_updates_total += upd_cnt
+            docker_critical_total += crit_cnt
+            docker_high_total += high_cnt
+            if d_clean.get("status") == "online":
+                docker_agents_online += 1
+            docker_targets[slug] = {
+                "target_id": self._api_v1_public_value(rec.get("id"), maximum=128),
+                "docker_updates": upd_cnt,
+                "docker_critical_cves": crit_cnt,
+                "docker_high_cves": high_cnt,
+                "worst_cve": d_clean.get("worst_cve") or "none",
+                "status": d_clean.get("status") or "unknown",
+            }
+        response_summary = {
             "api_version": 1,
             "schema_version": 1,
             "generated_at": summary.get("generated_at"),
@@ -6968,6 +7521,16 @@ class StatusHandler(BaseHTTPRequestHandler):
             "updates_available": summary["updates_available"],
             "reboot_required": summary["reboot_required"],
         }
+        if docker_targets:
+            response_summary["docker"] = {
+                "mapped_targets": len(docker_targets),
+                "agents_online": docker_agents_online,
+                "updates_available": docker_updates_total,
+                "critical_cves": docker_critical_total,
+                "high_cves": docker_high_total,
+                "targets": docker_targets,
+            }
+        return response_summary
 
     @staticmethod
     def _api_v1_job(row):
@@ -7028,6 +7591,17 @@ class StatusHandler(BaseHTTPRequestHandler):
             }
 
         paused_check = self._api_v1_config_bool(values, "CHECK_PAUSED_VM")
+        arcane_cap = {"enabled": False, "configured": False, "block_on": "none", "block_mode": "warn"}
+        try:
+            acfg = arcane_mod.load_config(self._arcane_config_path())
+            arcane_cap = {
+                "enabled": bool(acfg.get("enabled")),
+                "configured": bool(acfg.get("url") and acfg.get("api_key")),
+                "block_on": str(acfg.get("block_on") or "none"),
+                "block_mode": str(acfg.get("block_mode") or "warn"),
+            }
+        except (OSError, ValueError, arcane_mod.ArcaneConfigError):
+            pass
         return {
             "api_version": 1,
             "schema_version": API_SCHEMA_VERSION,
@@ -7039,6 +7613,7 @@ class StatusHandler(BaseHTTPRequestHandler):
                     "capabilities": True,
                     "actions": "permission_gated",
                 },
+                "arcane": arcane_cap,
                 "stopped_container": lifecycle_capability(
                     "CHECK_STOPPED_CONTAINER", "STOPPED_CONTAINER"
                 ),
@@ -9072,6 +9647,20 @@ class StatusHandler(BaseHTTPRequestHandler):
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 self.send_json(error_payload("BACKUP_STATUS_UNAVAILABLE", "Backup verification status is unavailable."), HTTPStatus.SERVICE_UNAVAILABLE)
             return
+        if path == "/api/arcane/config":
+            try:
+                self.handle_arcane_config_get()
+            except (OSError, ValueError, arcane_mod.ArcaneConfigError) as error:
+                self.send_json(error_payload("ARCANE_CONFIG_INVALID", str(error) or "Arcane configuration is invalid."), HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        if path == "/api/arcane/summary":
+            try:
+                force = parse_qs(urlsplit(self.path).query).get("force", ["0"])[0] == "1"
+                self.handle_arcane_summary_get(force=force)
+            except (OSError, ValueError, arcane_mod.ArcaneConfigError, arcane_mod.ArcaneAPIError) as error:
+                code = getattr(error, "code", "ARCANE_UNAVAILABLE")
+                self.send_json(error_payload(code, str(error) or "Arcane summary is unavailable."), HTTPStatus.BAD_GATEWAY)
+            return
         if path == "/api/status":
             try:
                 # Remote VM updates finish their guest-side capture on the
@@ -9434,6 +10023,29 @@ class StatusHandler(BaseHTTPRequestHandler):
             return
         if len(parts) == 3 and parts[:2] == ["api", "update-node"]:
             self.action_update_node(parts[2])
+            return
+        if parts == ["api", "arcane", "config"]:
+            try:
+                self.handle_arcane_config_save(payload)
+            except (OSError, ValueError, arcane_mod.ArcaneConfigError) as error:
+                self.send_json(error_payload("ARCANE_CONFIG_REJECTED", str(error) or "Arcane configuration was rejected."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if parts == ["api", "arcane", "test"]:
+            try:
+                self.handle_arcane_test(payload)
+            except (OSError, ValueError, arcane_mod.ArcaneConfigError, arcane_mod.ArcaneAPIError) as error:
+                code = getattr(error, "code", "ARCANE_TEST_FAILED")
+                self.send_json(error_payload(code, str(error) or "Arcane connection test failed."), HTTPStatus.BAD_GATEWAY)
+            return
+        if len(parts) == 4 and parts[:3] == ["api", "arcane", "check"]:
+            try:
+                self.handle_arcane_check_target(parts[3])
+            except (OSError, ValueError, arcane_mod.ArcaneConfigError, arcane_mod.ArcaneAPIError) as error:
+                code = getattr(error, "code", "ARCANE_CHECK_FAILED")
+                self.send_json(error_payload(code, str(error) or "Arcane check failed."), HTTPStatus.BAD_GATEWAY)
+            return
+        if len(parts) == 4 and parts[:3] == ["api", "arcane", "update"]:
+            self.action_arcane_update(parts[3], payload)
             return
         if parts == ["api", "updater-update"]:
             self.action_updater_update(payload)
@@ -9800,7 +10412,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         if re.search(r"windows", os_hint, re.IGNORECASE):
             self.send_json(error_payload("REPAIR_UNSUPPORTED", "APT/dpkg repair actions are only supported on Debian/Ubuntu Linux systems."), HTTPStatus.UNPROCESSABLE_ENTITY)
             return
-        if target.get("check_status") == "offline":
+        if kind in {"host", "external"} and target.get("check_status") == "offline":
             self.send_json(error_payload("TARGET_OFFLINE", "The target is currently offline."), HTTPStatus.CONFLICT)
             return
         try:
@@ -9863,6 +10475,214 @@ class StatusHandler(BaseHTTPRequestHandler):
             "type": "repair",
             "state": "running",
             "message": f"{REPAIR_ACTIONS[action]} started.",
+        }, HTTPStatus.ACCEPTED)
+
+    def _arcane_config_path(self):
+        path = getattr(self.server, "arcane_config_file", None)
+        if path is None:
+            env_path = os.environ.get("UU_ARCANE_CONFIG_FILE", "").strip()
+            path = Path(env_path) if env_path else (getattr(self.server, "config_file", DEFAULT_CONFIG_FILE).parent / "arcane.conf")
+        return Path(path)
+
+    def _arcane_status_targets(self):
+        try:
+            with self.server.status_file.open(encoding="utf-8") as source:
+                data = json.load(source)
+            return data.get("targets") if isinstance(data, dict) and isinstance(data.get("targets"), list) else []
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return []
+
+    def handle_arcane_config_get(self):
+        cfg = arcane_mod.load_config(self._arcane_config_path())
+        view = arcane_mod.public_config_view(cfg)
+        resources = proxmox_inventory_snapshot() or []
+        status_targets = self._arcane_status_targets()
+        available_targets = []
+        seen = set()
+        for res in resources:
+            if not isinstance(res, dict):
+                continue
+            rtype = str(res.get("type") or "")
+            if rtype in {"lxc", "qemu"} and not res.get("template") and res.get("vmid") is not None:
+                tid = str(res["vmid"])
+                if tid not in seen:
+                    seen.add(tid)
+                    available_targets.append({
+                        "id": tid,
+                        "name": str(res.get("name") or tid),
+                        "type": "lxc" if rtype == "lxc" else "vm",
+                        "node": str(res.get("node") or ""),
+                    })
+            elif rtype == "node" and res.get("node"):
+                tid = f"host:{res['node']}"
+                if tid not in seen:
+                    seen.add(tid)
+                    available_targets.append({
+                        "id": tid,
+                        "name": str(res["node"]),
+                        "type": "host",
+                        "node": str(res["node"]),
+                    })
+        for rec in status_targets:
+            if not isinstance(rec, dict):
+                continue
+            tid = str(rec.get("id") or "")
+            if tid and tid not in seen:
+                seen.add(tid)
+                available_targets.append({
+                    "id": tid,
+                    "name": str(rec.get("name") or tid),
+                    "type": str(rec.get("type") or "unknown"),
+                    "node": str(rec.get("node") or ""),
+                })
+        view["available_targets"] = available_targets
+        self.send_json(view)
+
+    def handle_arcane_config_save(self, payload):
+        if not isinstance(payload, dict):
+            raise arcane_mod.ArcaneConfigError("Invalid Arcane configuration payload.")
+        saved = arcane_mod.save_config(self._arcane_config_path(), payload)
+        view = arcane_mod.public_config_view(saved)
+        view["message"] = "Arcane configuration saved (mode 0600)."
+        self.send_json(view)
+
+    def handle_arcane_test(self, payload):
+        cfg = arcane_mod.load_config(self._arcane_config_path())
+        test_url = str((payload or {}).get("url") or cfg.get("url") or "").strip()
+        test_key = str((payload or {}).get("api_key") or "").strip() or str(cfg.get("api_key") or "")
+        verify_tls = (
+            arcane_mod._parse_bool(payload.get("verify_tls"), True)
+            if isinstance(payload, dict) and "verify_tls" in payload
+            else bool(cfg.get("verify_tls", True))
+        )
+        client = arcane_mod.ArcaneClient(test_url, test_key, verify_tls=verify_tls)
+        agents = client.list_agents(force=True)
+        try:
+            permissions = client.get_permissions(force=True)
+        except arcane_mod.ArcaneAPIError:
+            permissions = []
+        resources = proxmox_inventory_snapshot() or []
+        suggestions = arcane_mod.suggest_agent_mappings(agents, resources, self._arcane_status_targets())
+        self.send_json({
+            "ok": True,
+            "url": client.base_url,
+            "agents_count": len(agents),
+            "agents": suggestions,
+            "permissions": permissions,
+            "message": f"Connected to Arcane Manager ({len(agents)} agent{'s' if len(agents) != 1 else ''} discovered).",
+        })
+
+    def handle_arcane_summary_get(self, force=False):
+        cfg = arcane_mod.load_config(self._arcane_config_path())
+        if not cfg.get("enabled"):
+            self.send_json({"enabled": False, "configured": False, "targets": {}, "totals": {}})
+            return
+        if not cfg.get("url") or not cfg.get("api_key"):
+            self.send_json({
+                "enabled": True,
+                "configured": False,
+                "targets": {},
+                "totals": {},
+                "error": "Arcane Manager URL and API key must be configured in Settings.",
+            })
+            return
+        client = arcane_mod.ArcaneClient.from_config(cfg)
+        summary = client.summarize_mapped_targets(cfg, force=force)
+        # Keep status.json docker blocks fresh for API v1 / Home Assistant & notifications
+        for tid, info in summary.get("targets", {}).items():
+            try:
+                arcane_mod.record_docker_status(self.server.status_file, tid, info)
+            except OSError:
+                pass
+        self.send_json(summary)
+
+    def handle_arcane_check_target(self, target_id):
+        cfg = arcane_mod.load_config(self._arcane_config_path())
+        if not cfg.get("enabled"):
+            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
+            return
+        canonical = str(target_id).removeprefix("guest:")
+        agent_id = (cfg.get("mappings") or {}).get(canonical)
+        if not agent_id:
+            self.send_json(error_payload("ARCANE_NOT_MAPPED", "That target is not mapped to an Arcane agent."), HTTPStatus.NOT_FOUND)
+            return
+        session = self.current_session()
+        initiator = session.get("user", "webui") if isinstance(session, dict) else "webui"
+        client = arcane_mod.ArcaneClient.from_config(cfg)
+        client.request("POST", f"/api/agents/{agent_id}/images/updates/check", {}, initiator=initiator)
+        agents = {str(a.get("id")): a for a in client.list_agents(force=True)}
+        summary = client.summarize_agent(agent_id, agents.get(agent_id), force=True)
+        arcane_mod.record_docker_status(self.server.status_file, canonical, summary)
+        self.send_json({
+            "target": canonical,
+            "docker": summary,
+            "message": f"Docker image check completed ({summary['updates_available']} update(s) available).",
+        })
+
+    def action_arcane_update(self, target_id, payload):
+        try:
+            cfg = arcane_mod.load_config(self._arcane_config_path())
+        except arcane_mod.ArcaneConfigError as error:
+            self.send_json(error_payload("ARCANE_CONFIG_INVALID", str(error)), HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        if not cfg.get("enabled"):
+            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
+            return
+        canonical = str(target_id).removeprefix("guest:")
+        agent_id = (cfg.get("mappings") or {}).get(canonical)
+        if not agent_id:
+            self.send_json(error_payload("ARCANE_NOT_MAPPED", "That target is not mapped to an Arcane agent."), HTTPStatus.NOT_FOUND)
+            return
+        target = self.reboot_target_record(canonical) or {"id": canonical, "type": "lxc", "node": ""}
+        kind = str(target.get("type") or "lxc")
+        if kind not in {"host", "lxc", "vm", "external"}:
+            kind = "external"
+        session = self.current_session()
+        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
+        with_guest_os = "true" if isinstance(payload, dict) and payload.get("with_guest_os") is True else "false"
+        raw_backup = payload.get("project_backup") if isinstance(payload, dict) else None
+        project_backup = "true" if raw_backup is True else "false" if raw_backup is False else "auto"
+
+        conn = {"host": "", "user": "root", "port": 22, "identity_file": ""}
+        local_target = True
+        try:
+            if kind in {"lxc", "vm"}:
+                catalog, _ = self.internal_ssh_catalog()
+                local_node = socket.gethostname().split(".", 1)[0]
+                owner_node = str(target.get("node") or "")
+                node_config = next((item for item in catalog if item.get("kind") == "node" and item.get("id") == owner_node), None)
+                if owner_node and owner_node.casefold() != local_node.casefold() and node_config and node_config.get("host"):
+                    conn = node_config
+                    local_target = bool(node_config.get("local"))
+            result = self.run_command([
+                str(self.server.job_runner), "start-arcane-update", canonical, kind,
+                str(conn.get("host", "")), str(conn.get("user", "root")),
+                str(conn.get("port", 22)), str(conn.get("identity_file", "")),
+                "true" if local_target else "false", initiator, with_guest_os, project_backup,
+                str(getattr(self.server, "update_script", DEFAULT_UPDATE_SCRIPT)),
+            ], timeout=15, extra_env={
+                "UU_ARCANE_CONFIG_FILE": str(self._arcane_config_path()),
+                "UU_STATUS_MODEL_FILE": str(self.server.status_file),
+                "UU_UPDATE_CONFIG_FILE": str(self.server.config_file),
+            })
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self.send_json(error_payload("ARCANE_START_FAILED", str(error) or "Could not start Arcane update job."), HTTPStatus.BAD_GATEWAY)
+            return
+        output = f"{result.stdout}\n{result.stderr}"
+        job_match = re.search(r"^Job:\s*(\S+)", output, re.MULTILINE)
+        if result.returncode == 3:
+            self.send_json(error_payload("JOB_ALREADY_RUNNING", "A job is already running for this target."), HTTPStatus.CONFLICT)
+            return
+        if result.returncode or not job_match or not JOB_RE.fullmatch(job_match.group(1)):
+            self.send_json(error_payload("ARCANE_START_FAILED", "The Arcane update job could not be started."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        self.send_json({
+            "target": canonical,
+            "agent_id": agent_id,
+            "job": job_match.group(1),
+            "type": "arcane",
+            "state": "running",
+            "message": f"Arcane Docker update started for {canonical}.",
         }, HTTPStatus.ACCEPTED)
 
     def do_PUT(self):  # noqa: N802
@@ -9958,6 +10778,7 @@ def parse_args():
     parser.add_argument("--scheduler-unit-dir", type=Path, default=DEFAULT_SCHEDULER_UNIT_DIR)
     parser.add_argument("--auth-file", type=Path, default=DEFAULT_AUTH_FILE)
     parser.add_argument("--api-token-file", type=Path, default=DEFAULT_API_TOKEN_FILE)
+    parser.add_argument("--arcane-config-file", type=Path, default=None)
     parser.add_argument("--migrate-scheduler", action="store_true",
                         help="safely refresh existing generated scheduler units and exit")
     parser.add_argument("--bind", default=DEFAULT_BIND, help="bind address (default: localhost)")
@@ -10002,6 +10823,12 @@ def main():
     token_file = os.environ.get("UU_STATUS_API_TOKEN_FILE", "").strip()
     server.api_token_file = args.api_token_file if not token_file else Path(token_file)
     server.status_api_token_file = server.api_token_file
+    arcane_env = os.environ.get("UU_ARCANE_CONFIG_FILE", "").strip()
+    server.arcane_config_file = (
+        args.arcane_config_file
+        if args.arcane_config_file is not None
+        else Path(arcane_env) if arcane_env else (args.config_file.parent / "arcane.conf")
+    )
     try:
         server.status_api_max_age_seconds = int(os.environ.get("UU_STATUS_API_MAX_AGE_SECONDS", "86400"))
         if not 60 <= server.status_api_max_age_seconds <= 604800:

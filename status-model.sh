@@ -882,6 +882,8 @@ with open(record_file, encoding="utf-8") as records:
             record["package_mutation_in_progress"] = existing_record["package_mutation_in_progress"]
         if isinstance(existing_record, dict) and "package_mutation_operation_id" in existing_record:
             record["package_mutation_operation_id"] = existing_record["package_mutation_operation_id"]
+        if isinstance(existing_record, dict) and isinstance(existing_record.get("docker"), dict) and "docker" not in record:
+            record["docker"] = existing_record["docker"]
         if existing_invalidated_at and record.get("package_data_invalidated") is True:
             record["package_data_invalidated_at"] = existing_invalidated_at
         incoming_generation = imported_package_check_generation
@@ -3734,6 +3736,43 @@ if skipped:
     lines.extend(["", "Skipped:"])
     for target in skipped:
         lines.extend([f"💤 {target_name(target)}", f"   {check_skip_message(target)}"])
+
+docker_notes = []
+docker_has_warnings = False
+docker_has_updates = False
+for target in targets:
+    docker = target.get("docker")
+    if not isinstance(docker, dict):
+        continue
+    d_updates = docker.get("updates_available") if isinstance(docker.get("updates_available"), int) else 0
+    cves = docker.get("cve_counts") if isinstance(docker.get("cve_counts"), dict) else {}
+    crit = cves.get("critical") if isinstance(cves.get("critical"), int) else 0
+    high = cves.get("high") if isinstance(cves.get("high"), int) else 0
+    gate = docker.get("security_gate") if isinstance(docker.get("security_gate"), dict) else {}
+    last_upd = docker.get("last_update") if isinstance(docker.get("last_update"), dict) else {}
+    blocked = bool(gate.get("blocked") or last_upd.get("blocked_by_security_gate"))
+    parts = []
+    if d_updates > 0:
+        parts.append(f"{d_updates} image update{'s' if d_updates != 1 else ''}")
+        docker_has_updates = True
+    if crit > 0:
+        parts.append(f"{crit} critical CVE{'s' if crit != 1 else ''}")
+        docker_has_warnings = True
+    if high > 0:
+        parts.append(f"{high} high CVE{'s' if high != 1 else ''}")
+        docker_has_warnings = True
+    if blocked:
+        parts.append("redeploy blocked by security gate")
+        docker_has_warnings = True
+    if parts:
+        docker_notes.append(f"🐳 {target_name(target)}: {', '.join(parts)}")
+if docker_notes:
+    lines.extend(["", "Docker (Arcane):"])
+    lines.extend(docker_notes)
+    if docker_has_warnings and state in ("current", "empty", "updates"):
+        state = "issues" if state in ("current", "empty") else state
+    elif docker_has_updates and state in ("current", "empty"):
+        state = "updates"
 
 print(f"STATE={state}")
 print("\n".join(lines))

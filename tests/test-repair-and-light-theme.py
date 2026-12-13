@@ -169,4 +169,142 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "Refusing to remove." in runner_src
     assert "exit 75" in runner_src
 
+    # 5e. Stopped LXC container 108 is auto-started, repaired, and shut back down
+    lxc_state_file = tmp_path / "lxc_108_state"
+    lxc_state_file.write_text("stopped", encoding="utf-8")
+    lxc_events = tmp_path / "lxc_events.log"
+    pct_stub.write_text(
+        textwrap.dedent(f"""\
+            #!/usr/bin/env bash
+            state_file={str(lxc_state_file)!r}
+            events={str(lxc_events)!r}
+            case "$1" in
+              status)
+                echo "status: $(cat "$state_file")"
+                exit 0
+                ;;
+              start)
+                echo "start $2" >> "$events"
+                echo "running" > "$state_file"
+                exit 0
+                ;;
+              shutdown)
+                echo "shutdown $2" >> "$events"
+                echo "stopped" > "$state_file"
+                exit 0
+                ;;
+              exec)
+                ct="$2"
+                shift 2
+                [[ "$1" == "--" ]] && shift
+                if [[ "$1" == "true" ]]; then
+                  echo "ready-probe $ct" >> "$events"
+                  [[ "$(cat "$state_file")" == "running" ]]
+                  exit $?
+                fi
+                echo "exec $ct" >> "$events"
+                cat >/dev/null
+                exit 0
+                ;;
+            esac
+            exit 1
+        """),
+        encoding="utf-8",
+    )
+    pct_stub.chmod(0o755)
+    env["UU_REPAIR_START_WAIT"] = "5"
+
+    stopped_lxc_unit = "ultimate-updater-repair-108-20261212-120000-000-4"
+    (jobs_dir / f"{stopped_lxc_unit}.state").write_text(
+        f"schema_version=1\nunit={stopped_lxc_unit}\ntarget=108\nstate=running\nstarted_at=2026-12-12T12:00:00Z\ntype=repair\n",
+        encoding="utf-8",
+    )
+    stopped_lxc_res = subprocess.run(
+        ["bash", str(RUNNER_PATH), "run-repair", stopped_lxc_unit, "108", "lxc", "full-repair", "", "root", "22", "", "true"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert stopped_lxc_res.returncode == 0, stopped_lxc_res.stderr + stopped_lxc_res.stdout
+    lxc_seq = lxc_events.read_text(encoding="utf-8").splitlines()
+    assert lxc_seq == ["start 108", "ready-probe 108", "exec 108", "shutdown 108"], lxc_seq
+    assert lxc_state_file.read_text(encoding="utf-8").strip() == "stopped"
+
+    # 5f. Already-running LXC container is NOT shut down after repair
+    lxc_state_file.write_text("running", encoding="utf-8")
+    lxc_events.write_text("", encoding="utf-8")
+    running_lxc_unit = "ultimate-updater-repair-108-20261212-120001-000-5"
+    (jobs_dir / f"{running_lxc_unit}.state").write_text(
+        f"schema_version=1\nunit={running_lxc_unit}\ntarget=108\nstate=running\nstarted_at=2026-12-12T12:00:01Z\ntype=repair\n",
+        encoding="utf-8",
+    )
+    running_lxc_res = subprocess.run(
+        ["bash", str(RUNNER_PATH), "run-repair", running_lxc_unit, "108", "lxc", "dpkg-configure", "", "root", "22", "", "true"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert running_lxc_res.returncode == 0, running_lxc_res.stderr + running_lxc_res.stdout
+    assert lxc_events.read_text(encoding="utf-8").splitlines() == ["exec 108"]
+    assert lxc_state_file.read_text(encoding="utf-8").strip() == "running"
+
+    # 5g. Stopped VM 108 is auto-started, waited for QGA ping, repaired via qm guest exec, and shut back down
+    vm_state_file = tmp_path / "vm_108_state"
+    vm_state_file.write_text("stopped", encoding="utf-8")
+    vm_events = tmp_path / "vm_events.log"
+    qm_stub = bin_dir / "qm"
+    qm_stub.write_text(
+        textwrap.dedent(f"""\
+            #!/usr/bin/env bash
+            state_file={str(vm_state_file)!r}
+            events={str(vm_events)!r}
+            case "$1" in
+              status)
+                echo "status: $(cat "$state_file")"
+                exit 0
+                ;;
+              start)
+                echo "start $2" >> "$events"
+                echo "running" > "$state_file"
+                exit 0
+                ;;
+              agent)
+                echo "agent-ping $2" >> "$events"
+                [[ "$(cat "$state_file")" == "running" ]]
+                exit $?
+                ;;
+              guest)
+                if [[ "$2" == "exec" ]]; then
+                  echo "guest-exec $3" >> "$events"
+                  printf '%s\\n' '{{"exitcode": 0, "out-data": "repaired ok\\n", "err-data": ""}}'
+                  exit 0
+                fi
+                ;;
+              shutdown)
+                echo "shutdown $2" >> "$events"
+                echo "stopped" > "$state_file"
+                exit 0
+                ;;
+            esac
+            exit 1
+        """),
+        encoding="utf-8",
+    )
+    qm_stub.chmod(0o755)
+
+    stopped_vm_unit = "ultimate-updater-repair-108-20261212-120002-000-6"
+    (jobs_dir / f"{stopped_vm_unit}.state").write_text(
+        f"schema_version=1\nunit={stopped_vm_unit}\ntarget=108\nstate=running\nstarted_at=2026-12-12T12:00:02Z\ntype=repair\n",
+        encoding="utf-8",
+    )
+    stopped_vm_res = subprocess.run(
+        ["bash", str(RUNNER_PATH), "run-repair", stopped_vm_unit, "108", "vm", "full-repair", "", "root", "22", "", "true"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert stopped_vm_res.returncode == 0, stopped_vm_res.stderr + stopped_vm_res.stdout
+    vm_seq = vm_events.read_text(encoding="utf-8").splitlines()
+    assert vm_seq == ["start 108", "agent-ping 108", "guest-exec 108", "shutdown 108"], vm_seq
+    assert vm_state_file.read_text(encoding="utf-8").strip() == "stopped"
+    assert "repaired ok" in stopped_vm_res.stdout
+
+    # 5h. Stopped VM/LXC targets are allowed in server-side action_repair (not rejected as TARGET_OFFLINE)
+    assert 'if kind in {"host", "external"} and target.get("check_status") == "offline":' in server_src
+    assert "This guest is currently stopped; the repair job will start it automatically and shut it back down when finished." in page
+
 print("repair actions and PorkMox Light theme tests: PASS")

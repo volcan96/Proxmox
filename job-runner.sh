@@ -12,6 +12,7 @@ JOB_PREFIX="ultimate-updater-update-"
 CHECK_PREFIX="ultimate-updater-check-"
 REBOOT_PREFIX="ultimate-updater-reboot-"
 REPAIR_PREFIX="ultimate-updater-repair-"
+ARCANE_PREFIX="ultimate-updater-arcane-update-"
 CHECK_WARNING_RC="${UU_CHECK_WARNING_RC:-10}"
 UPDATE_WARNING_RC="${UU_UPDATE_WARNING_RC:-10}"
 UPDATE_UNSUPPORTED_RC="${UU_UPDATE_UNSUPPORTED_RC:-21}"
@@ -21,6 +22,8 @@ CHECK_CLI="${UU_CHECK_CLI:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/ultimate-upd
 STATUS_MODEL_SCRIPT="${UU_STATUS_MODEL_SCRIPT:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status-model.sh}"
 STATUS_MODEL_FILE="${UU_STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}"
 UPDATE_CONFIG_FILE="${UU_UPDATE_CONFIG_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/update.conf}"
+ARCANE_CONFIG_FILE="${UU_ARCANE_CONFIG_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/arcane.conf}"
+ARCANE_CLIENT="${UU_ARCANE_CLIENT:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/web-ui/arcane_client.py}"
 CLUSTER_TARGET_FILE="${UU_CLUSTER_TARGET_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/cluster-target.sh}"
 INTERACTIVE_RUNTIME_DIR="${UU_INTERACTIVE_RUNTIME_DIR:-/run/ultimate-updater/jobs}"
 PTY_BRIDGE="${UU_PTY_BRIDGE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/job-pty-bridge.py}"
@@ -240,7 +243,7 @@ cancel_marker() {
 
 prepare_interactive_runtime() {
   local unit="$1" directory
-  [[ "$unit" =~ ^ultimate-updater-(update|check|reboot|repair)-[A-Za-z0-9_.-]+$ ]] || return 2
+  [[ "$unit" =~ ^ultimate-updater-(update|check|reboot|repair|arcane-update)-[A-Za-z0-9_.-]+$ ]] || return 2
   mkdir -p "$INTERACTIVE_RUNTIME_DIR" || return 1
   chmod 0700 "$INTERACTIVE_RUNTIME_DIR" || return 1
   directory=$(interactive_job_dir "$unit")
@@ -252,7 +255,7 @@ prepare_interactive_runtime() {
 
 cleanup_interactive_runtime() {
   local unit="$1" directory
-  [[ "$unit" =~ ^ultimate-updater-(update|check|reboot|repair)-[A-Za-z0-9_.-]+$ ]] || return 2
+  [[ "$unit" =~ ^ultimate-updater-(update|check|reboot|repair|arcane-update)-[A-Za-z0-9_.-]+$ ]] || return 2
   directory=$(interactive_job_dir "$unit")
   [[ -d "$directory" ]] || return 0
   rm -f -- "$directory/control.sock" 2>/dev/null || true
@@ -437,7 +440,7 @@ ensure_state_dir() {
 }
 
 valid_unit() {
-  [[ "$1" =~ ^ultimate-updater-(update|check|reboot|repair)-[A-Za-z0-9_.-]+$ ]]
+  [[ "$1" =~ ^ultimate-updater-(update|check|reboot|repair|arcane-update)-[A-Za-z0-9_.-]+$ ]]
 }
 
 valid_remote_value() {
@@ -2354,7 +2357,9 @@ run_repair_job() {
       exit_code=$?
     fi
   elif [[ "$kind" == lxc ]]; then
-    remote_shell="if ! pct status $target 2>/dev/null | grep -q 'status: running'; then echo 'LXC container $target is not running; start it before running package repair.' >&2; exit 1; fi; pct exec $target -- bash -s"
+    local lxc_wait="${UU_REPAIR_START_WAIT:-60}"
+    [[ "$lxc_wait" =~ ^[1-9][0-9]*$ ]] || lxc_wait=60
+    remote_shell="set -u; status=\$(pct status $target </dev/null 2>&1 || true); started=false; cleanup() { if [[ \"\$started\" == true ]]; then echo 'Shutting down LXC container $target (started by repair job)...'; pct shutdown $target --timeout 60 </dev/null || pct stop $target </dev/null || echo 'Warning: could not restore LXC container $target to stopped state.' >&2; fi; }; if printf '%s\n' \"\$status\" | grep -q 'status: running'; then :; elif printf '%s\n' \"\$status\" | grep -q 'status: stopped'; then echo 'LXC container $target is stopped; starting it temporarily for package repair...'; if ! pct start $target </dev/null; then echo 'Failed to start LXC container $target for repair.' >&2; exit 1; fi; started=true; ready=false; waited=0; step=2; (( $lxc_wait <= 10 )) && step=1; while (( waited < $lxc_wait )); do if pct exec $target -- true </dev/null >/dev/null 2>&1; then ready=true; break; fi; sleep \"\$step\"; waited=\$((waited + step)); done; if [[ \"\$ready\" != true ]]; then echo 'LXC container $target started, but did not become ready within ${lxc_wait}s.' >&2; cleanup; exit 1; fi; else echo \"LXC container $target is not running (\$status); cannot run package repair.\" >&2; exit 1; fi; rc=0; pct exec $target -- bash -s || rc=\$?; cleanup; exit \$rc"
     if [[ "$local_target" == true ]]; then
       bash -c "$remote_shell" <<< "$repair_script"
       exit_code=$?
@@ -2366,8 +2371,10 @@ run_repair_job() {
       exit_code=$?
     fi
   elif [[ "$kind" == vm ]]; then
+    local vm_wait="${UU_REPAIR_START_WAIT:-180}"
+    [[ "$vm_wait" =~ ^[1-9][0-9]*$ ]] || vm_wait=180
     script_b64=$(printf '%s' "$repair_script" | base64 -w0 2>/dev/null || printf '%s' "$repair_script" | base64 | tr -d '\n')
-    qga_cmd="if ! qm status $target 2>/dev/null | grep -q 'status: running'; then echo 'VM $target is not running; start it before running package repair.' >&2; exit 1; fi; out=\$(qm guest exec $target --timeout 300 -- bash -c 'printf %s $script_b64 | base64 -d | bash' 2>&1) || { printf '%s\n' \"\$out\" >&2; exit 1; }; python3 -c 'import json,sys; d=json.loads(sys.argv[1]); out=d.get(\"out-data\",\"\"); err=d.get(\"err-data\",\"\"); out and sys.stdout.write(out); err and sys.stderr.write(err); sys.exit(int(d.get(\"exitcode\", 1)))' \"\$out\""
+    qga_cmd="set -u; status=\$(qm status $target </dev/null 2>&1 || true); started=false; cleanup() { if [[ \"\$started\" == true ]]; then echo 'Shutting down VM $target (started by repair job)...'; qm shutdown $target --timeout 90 </dev/null || qm stop $target </dev/null || echo 'Warning: could not restore VM $target to stopped state.' >&2; fi; }; if printf '%s\n' \"\$status\" | grep -q 'status: running'; then :; elif printf '%s\n' \"\$status\" | grep -q 'status: stopped'; then echo 'VM $target is stopped; starting it temporarily for package repair...'; if ! qm start $target </dev/null; then echo 'Failed to start VM $target for repair.' >&2; exit 1; fi; started=true; echo 'Waiting for QEMU Guest Agent on VM $target...'; ready=false; waited=0; step=3; (( $vm_wait <= 10 )) && step=1; while (( waited < $vm_wait )); do if qm agent $target ping </dev/null >/dev/null 2>&1; then ready=true; break; fi; sleep \"\$step\"; waited=\$((waited + step)); done; if [[ \"\$ready\" != true ]]; then echo 'VM $target started, but QEMU Guest Agent did not become ready within ${vm_wait}s. Ensure qemu-guest-agent is installed and enabled in Proxmox VM Options.' >&2; cleanup; exit 1; fi; else echo \"VM $target is not running (\$status); cannot run package repair.\" >&2; exit 1; fi; rc=0; out=\$(qm guest exec $target --timeout 300 -- bash -c 'printf %s $script_b64 | base64 -d | bash' </dev/null 2>&1) || rc=\$?; if [[ \$rc -ne 0 ]]; then printf '%s\n' \"\$out\" >&2; cleanup; exit \$rc; fi; python3 -c 'import json,sys; d=json.loads(sys.argv[1]); out=d.get(\"out-data\",\"\"); err=d.get(\"err-data\",\"\"); out and sys.stdout.write(out); err and sys.stderr.write(err); sys.exit(int(d.get(\"exitcode\", 1)))' \"\$out\" || rc=\$?; cleanup; exit \$rc"
     if [[ "$local_target" == true ]]; then
       bash -c "$qga_cmd"
       exit_code=$?
@@ -2400,6 +2407,171 @@ run_repair_job() {
     UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" completed "$started" "$(now)" 0 "$label completed" || return 1
   else
     UU_JOB_TYPE=repair UU_JOB_SOURCE="repair:$action" write_state "$unit" "$target" failed "$started" "$(now)" "$exit_code" "$label failed" || return 1
+  fi
+  return "$exit_code"
+}
+
+configured_snapshot_enabled() {
+  local value=""
+  [[ -r "$UPDATE_CONFIG_FILE" ]] || return 1
+  value=$(awk -F'=' '/^[[:space:]]*SNAPSHOT=/{v=$2; gsub(/[[:space:]"\x27]/,"",v); print tolower(v)}' "$UPDATE_CONFIG_FILE" 2>/dev/null | tail -n 1)
+  [[ "$value" == true ]]
+}
+
+arcane_take_proxmox_snapshot() {
+  local target="$1" kind="$2" host="$3" user="$4" port="$5" identity="$6" local_target="$7"
+  local snap_name snap_cmd
+  local -a command
+  [[ "$kind" == lxc || "$kind" == vm ]] || return 0
+  [[ "$target" =~ ^[0-9]+$ ]] || return 0
+  configured_snapshot_enabled || return 0
+  snap_name="porkmox-arcane-$(date -u '+%Y%m%d%H%M%S')"
+  printf '[Arcane] Creating Proxmox snapshot %s for %s %s...\n' "$snap_name" "$kind" "$target"
+  if [[ "$local_target" == true ]]; then
+    if [[ "$kind" == lxc ]]; then
+      command=(pct snapshot "$target" "$snap_name" --description "PorkMox Arcane pre-update snapshot")
+    else
+      command=(qm snapshot "$target" "$snap_name" --description "PorkMox Arcane pre-update snapshot")
+    fi
+    if ! "${command[@]}"; then
+      printf '[Arcane] Warning: Proxmox snapshot failed or unsupported by storage; continuing without snapshot.\n' >&2
+    fi
+  else
+    if [[ "$kind" == lxc ]]; then
+      snap_cmd="pct snapshot $target $snap_name --description 'PorkMox Arcane pre-update snapshot'"
+    else
+      snap_cmd="qm snapshot $target $snap_name --description 'PorkMox Arcane pre-update snapshot'"
+    fi
+    command=(ssh -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+    [[ -n "$identity" ]] && command+=( -o IdentitiesOnly=yes -i "$identity" )
+    command+=( -p "$port" "$user@$host" "$snap_cmd" )
+    if ! "${command[@]}"; then
+      printf '[Arcane] Warning: Remote Proxmox snapshot failed or unsupported by storage; continuing without snapshot.\n' >&2
+    fi
+  fi
+}
+
+start_arcane_update_job() {
+  local target="$1" kind="$2" host="$3" user="$4" port="$5" identity="$6" local_target="$7"
+  local initiator="${8:-webui}" with_guest_os="${9:-false}" project_backup="${10:-auto}" update_script="${11:-}"
+  local unit timestamp conflict
+  local -a systemd_env=(
+    "--setenv=UU_JOB_STATE_DIR=$JOB_STATE_DIR"
+    "--setenv=UU_JOB_TYPE=arcane"
+    "--setenv=UU_ARCANE_CONFIG_FILE=$ARCANE_CONFIG_FILE"
+    "--setenv=UU_ARCANE_CLIENT=$ARCANE_CLIENT"
+    "--setenv=UU_STATUS_MODEL_FILE=$STATUS_MODEL_FILE"
+    "--setenv=UU_UPDATE_CONFIG_FILE=$UPDATE_CONFIG_FILE"
+  )
+  valid_target "$target" || { printf 'Unsupported Arcane target: %s\n' "$target" >&2; return 2; }
+  [[ "$kind" == host || "$kind" == lxc || "$kind" == vm || "$kind" == external ]] || { printf 'Unsupported Arcane target type.\n' >&2; return 2; }
+  [[ "$local_target" == true || "$local_target" == false ]] || return 2
+  [[ "$with_guest_os" == true || "$with_guest_os" == false ]] || return 2
+  [[ "$project_backup" == auto || "$project_backup" == true || "$project_backup" == false ]] || return 2
+  [[ "$initiator" =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] || initiator="webui"
+  [[ -z "$identity" || ( "$identity" == /* && "$identity" != *$'\n'* && "$identity" != *$'\r'* ) ]] || return 2
+  [[ "$local_target" == true || -z "$host" || ( "$host" != *[!A-Za-z0-9_.:-]* && "$user" =~ ^[A-Za-z0-9._-]+$ && "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ) ]] || return 2
+  command -v systemd-run >/dev/null 2>&1 || { printf 'systemd-run is required to start Arcane jobs.\n' >&2; return 5; }
+  [[ "$EUID" -eq 0 ]] || { printf 'Starting Arcane jobs requires root.\n' >&2; return 2; }
+  ensure_state_dir || return 1
+  acquire_start_lock || { printf 'Could not acquire the job start lock.\n' >&2; return 1; }
+  if conflict=$(running_job_conflict "$target"); then
+    printf 'A job is already running for target %s.\n' "$target" >&2
+    return 3
+  fi
+  append_apprise_runtime_env systemd_env || return $?
+  timestamp=$(date -u '+%Y%m%d-%H%M%S-%N')
+  unit="${ARCANE_PREFIX}$(safe_unit_target "$target")-$timestamp-$BASHPID"
+  prepare_systemd_log_filters
+  UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" running "$(now)" '' '' || return 1
+  if ! systemd-run --no-block --unit="$unit" --description="Ultimate Updater Arcane Docker update for $target" \
+      "${systemd_env[@]}" "${SYSTEMD_LOG_FILTER_ARGS[@]}" --property=Type=oneshot --property=StandardOutput=journal \
+      --property=StandardError=journal "$RUNNER_PATH" run-arcane-update "$unit" "$target" "$kind" "$host" "$user" "$port" "$identity" "$local_target" "$initiator" "$with_guest_os" "$project_backup" "$update_script"; then
+    UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" failed "$(state_value "$(state_file "$unit")" started_at)" "$(now)" 1 "systemd-run failed" || true
+    return 1
+  fi
+  printf 'Arcane update job started\nTarget: %s\nJob: %s\nStatus: ultimate-updater status\nLogs: journalctl -u %s\n' \
+    "$target" "$unit" "$unit"
+}
+
+run_arcane_update_job() {
+  local unit="$1" target="$2" kind="$3" host="$4" user="$5" port="$6" identity="$7" local_target="$8"
+  local initiator="${9:-webui}" with_guest_os="${10:-false}" project_backup="${11:-auto}" update_script="${12:-}"
+  local file started exit_code=0 guest_rc=0 client_script
+  valid_unit "$unit" || return 2
+  valid_target "$target" || return 2
+  [[ "$kind" == host || "$kind" == lxc || "$kind" == vm || "$kind" == external ]] || return 2
+  [[ "$local_target" == true || "$local_target" == false ]] || return 2
+  [[ "$with_guest_os" == true || "$with_guest_os" == false ]] || return 2
+  [[ "$project_backup" == auto || "$project_backup" == true || "$project_backup" == false ]] || return 2
+  [[ "$initiator" =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] || initiator="webui"
+  [[ -z "$identity" || ( "$identity" == /* && "$identity" != *$'\n'* && "$identity" != *$'\r'* ) ]] || return 2
+  [[ "$local_target" == true || -z "$host" || ( "$host" != *[!A-Za-z0-9_.:-]* && "$user" =~ ^[A-Za-z0-9._-]+$ && "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ) ]] || return 2
+  file=$(state_file "$unit")
+  started=$(state_value "$file" started_at)
+  client_script="$ARCANE_CLIENT"
+  if [[ ! -r "$client_script" ]]; then
+    client_script="${UU_LOCAL_FILES:-/etc/ultimate-updater}/web-ui/arcane_client.py"
+  fi
+  if [[ ! -r "$client_script" ]]; then
+    UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" failed "$started" "$(now)" 1 "Arcane client helper not found" || true
+    return 1
+  fi
+  exec 9>"$JOB_STATE_DIR/$target.lock" || { UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" failed "$started" "$(now)" 1 "could not open target lock"; return 1; }
+  if ! flock -n 9; then
+    UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" failed "$started" "$(now)" 75 "target already locked"
+    return 75
+  fi
+  write_job_progress "$unit" 10 100 "Preparing Arcane Docker update for $target…"
+  printf 'Target: %s (%s)\nAction: Arcane Docker update\nInitiator: %s\n\n' "$target" "$kind" "$initiator"
+
+  # 1. Optional Proxmox snapshot before mutating guest or Docker stacks
+  if [[ "$kind" == lxc || "$kind" == vm ]]; then
+    write_job_progress "$unit" 20 100 "Creating Proxmox snapshot for $target…"
+    arcane_take_proxmox_snapshot "$target" "$kind" "$host" "$user" "$port" "$identity" "$local_target"
+  fi
+
+  # 2. Optional coordinated guest OS update first
+  if [[ "$with_guest_os" == true && -n "$update_script" && -x "$update_script" ]]; then
+    write_job_progress "$unit" 35 100 "Running guest OS update on $target…"
+    printf '[Arcane] Running guest OS update on %s prior to Docker update...\n' "$target"
+    UU_ARCANE_IN_PROGRESS=true UU_JOB_UNIT="$unit" bash "$update_script" -s -c "$UPDATE_CONFIG_FILE" --target "$target" </dev/null
+    guest_rc=$?
+    if [[ "$guest_rc" -ne 0 && "$guest_rc" -ne "$UPDATE_WARNING_RC" ]]; then
+      printf '[Arcane] Guest OS update failed (exit %s); aborting Docker update.\n' "$guest_rc" >&2
+      UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" failed "$started" "$(now)" "$guest_rc" "Guest OS update failed before Docker update" || true
+      return "$guest_rc"
+    fi
+  fi
+
+  if cancel_requested "$unit"; then
+    UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." || return 1
+    return 130
+  fi
+
+  # 3. Execute Arcane check -> optional project backup -> update -> CVE security gate -> status.json write
+  write_job_progress "$unit" 60 100 "Updating Docker containers via Arcane on $target…"
+  python3 "$client_script" --config "$ARCANE_CONFIG_FILE" run-update "$target" \
+    --status-file "$STATUS_MODEL_FILE" \
+    --initiator "$initiator" \
+    --job-unit "$unit" \
+    --project-backup "$project_backup"
+  exit_code=$?
+
+  if cancel_requested "$unit"; then
+    UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." || return 1
+    return 130
+  fi
+  if [[ "$exit_code" -eq 0 ]]; then
+    complete_job_progress "$unit" "Arcane Docker update completed"
+    UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" completed "$started" "$(now)" 0 "Arcane Docker update completed" || return 1
+  elif [[ "$exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
+    complete_job_progress "$unit" "Arcane update completed with warnings"
+    UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" completed_with_warnings "$started" "$(now)" "$exit_code" "Arcane security gate warning" || return 1
+    send_update_notification "$STATUS_MODEL_FILE" "$started" "$target" "target" || true
+    return 0
+  else
+    UU_JOB_TYPE=arcane UU_JOB_SOURCE="arcane:$initiator" write_state "$unit" "$target" failed "$started" "$(now)" "$exit_code" "Arcane Docker update failed" || return 1
   fi
   return "$exit_code"
 }
@@ -2921,6 +3093,14 @@ case "${1:-}" in
   run-repair)
     [[ $# -eq 10 ]] || { usage >&2; exit 2; }
     run_repair_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}"
+    ;;
+  start-arcane-update)
+    [[ $# -ge 8 && $# -le 12 ]] || { usage >&2; exit 2; }
+    start_arcane_update_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "${9:-webui}" "${10:-false}" "${11:-auto}" "${12:-}"
+    ;;
+  run-arcane-update)
+    [[ $# -ge 9 && $# -le 13 ]] || { usage >&2; exit 2; }
+    run_arcane_update_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10:-webui}" "${11:-false}" "${12:-auto}" "${13:-}"
     ;;
   attach)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }

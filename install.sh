@@ -801,6 +801,9 @@ INSTALL () {
     if [[ -f "$TEMP_FILES/web-ui/api_tokens.py" ]]; then
       install -m 0750 "$TEMP_FILES/web-ui/api_tokens.py" "$LOCAL_FILES/web-ui/api_tokens.py"
     fi
+    if [[ -f "$TEMP_FILES/web-ui/arcane_client.py" ]]; then
+      install -m 0750 "$TEMP_FILES/web-ui/arcane_client.py" "$LOCAL_FILES/web-ui/arcane_client.py"
+    fi
     if [[ -f "$TEMP_FILES/web-ui/pam_auth.py" ]]; then
       install -m 0640 "$TEMP_FILES/web-ui/pam_auth.py" "$LOCAL_FILES/web-ui/pam_auth.py"
     fi
@@ -1070,6 +1073,9 @@ UPDATE () {
     fi
     if [[ -f "$TEMP_FILES/web-ui/api_tokens.py" ]]; then
       install -m 0750 "$TEMP_FILES/web-ui/api_tokens.py" "$LOCAL_FILES/web-ui/api_tokens.py"
+    fi
+    if [[ -f "$TEMP_FILES/web-ui/arcane_client.py" ]]; then
+      install -m 0750 "$TEMP_FILES/web-ui/arcane_client.py" "$LOCAL_FILES/web-ui/arcane_client.py"
     fi
     if [[ -f "$TEMP_FILES/web-ui/assets/ultimate-updater-header.png" || -f "$TEMP_FILES/web-ui/assets/ultimate-updater-icon.png" || -f "$TEMP_FILES/web-ui/assets/favicon.png" ]]; then
       mkdir -p "$LOCAL_FILES/web-ui/assets"

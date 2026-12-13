@@ -1111,6 +1111,127 @@ console.log('PENDING_PACKAGES_UI_TEST_OK');
     assert "PENDING_PACKAGES_UI_TEST_OK" in res.stdout
 
 
+def test_node_update_exit_code_and_job_diagnostics_and_copy_log() -> None:
+    """Verify:
+    1. update.sh UPDATE_FINAL_RC returns 0 (not warning 10) when a multi-target node run
+       updates one target (pending>0) and checks already-up-to-date targets (pending=0),
+       while still returning 10 for pure no-op runs and real warnings (UPDATE_WARNING_REAL=true).
+    2. web-ui/server.py extract_job_diagnostic() surfaces clear error summaries and fix hints
+       for stopped VMs, APT/dpkg errors, locks, clock skew, QGA failures, and clean exit-10 node runs.
+    3. Jobs section and live terminal modal include the Copy log button alongside Download full log.
+    """
+    # 1. Test RECORD_UPDATE_RESULT + UPDATE_FINAL_RC directly from update.sh
+    script = f"""
+set -euo pipefail
+UPDATE_WARNING_RC=10
+declare -A UPDATE_PENDING_BEFORE=([host:beelink2]=1 [117]=0 [130]=0 [131]=2)
+CAPTURE_UPDATE_PENDING_BEFORE() {{ :; }}
+STATUS_MODEL_UPDATE_RESULT() {{ return 0; }}
+eval "$(awk '/^RECORD_UPDATE_RESULT\\(\\) \\{{/ {{p=1}} p {{print}} /^\\}}$/ && p {{exit}}' {str(ROOT / 'update.sh')!r})"
+eval "$(awk '/^UPDATE_FINAL_RC\\(\\) \\{{/ {{p=1}} p {{print}} /^\\}}$/ && p {{exit}}' {str(ROOT / 'update.sh')!r})"
+
+# Case A: host updated (pending=1), then LXC had 0 updates -> should be rc=0
+UPDATE_FAILURE=false; UPDATE_WARNING=false; UPDATE_WARNING_REAL=false; UPDATE_POSITIVE_MUTATION=false; SAFETY_FAILURE=false
+RECORD_UPDATE_RESULT host:beelink2 success 0
+RECORD_UPDATE_RESULT 117 success 0
+rc_a=0; UPDATE_FINAL_RC 0 || rc_a=$?
+
+# Case B: all targets had 0 updates (pure no-op) -> should be rc=10
+UPDATE_FAILURE=false; UPDATE_WARNING=false; UPDATE_WARNING_REAL=false; UPDATE_POSITIVE_MUTATION=false; SAFETY_FAILURE=false
+RECORD_UPDATE_RESULT 117 success 0
+RECORD_UPDATE_RESULT 130 success 0
+rc_b=0; UPDATE_FINAL_RC 0 || rc_b=$?
+
+# Case C: host updated (pending=1), then another target hit a real warning -> should be rc=10
+UPDATE_FAILURE=false; UPDATE_WARNING=false; UPDATE_WARNING_REAL=false; UPDATE_POSITIVE_MUTATION=false; SAFETY_FAILURE=false
+RECORD_UPDATE_RESULT host:beelink2 success 0
+RECORD_UPDATE_RESULT 117 completed_with_warnings 0
+rc_c=0; UPDATE_FINAL_RC 0 || rc_c=$?
+
+# Case D: host updated (pending=1), then another target failed -> should be rc=1
+UPDATE_FAILURE=false; UPDATE_WARNING=false; UPDATE_WARNING_REAL=false; UPDATE_POSITIVE_MUTATION=false; SAFETY_FAILURE=false
+RECORD_UPDATE_RESULT host:beelink2 success 0
+UPDATE_FAILURE=true
+RECORD_UPDATE_RESULT 131 failed 100
+rc_d=0; UPDATE_FINAL_RC 0 || rc_d=$?
+
+printf '%s|%s|%s|%s\\n' "$rc_a" "$rc_b" "$rc_c" "$rc_d"
+"""
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert res.stdout.strip() == "0|10|10|1", f"Unexpected UPDATE_FINAL_RC matrix: {res.stdout!r}"
+
+    # 2. Test extract_job_diagnostic() across failure & warning categories
+    mod = load_web_module()
+
+    stopped_vm_log = (
+        "Target: 108 (vm)\n"
+        "Action: Full APT/dpkg repair (full-repair)\n"
+        "VM 108 is not running; start it before running package repair.\n"
+        "ultimate-updater-repair-108-1.service: Main process exited, code=exited, status=1/FAILURE\n"
+    )
+    d_stopped = mod.extract_job_diagnostic(
+        {"unit": "ultimate-updater-repair-108-1", "target": "108", "type": "repair", "state": "failed", "exit_code": 1},
+        log_text=stopped_vm_log,
+    )
+    assert d_stopped and "VM 108 is not running" in d_stopped["summary"], d_stopped
+    assert d_stopped["repair_action"] == "full-repair" and d_stopped["repair_target_id"] == "108"
+    assert "started automatically" in d_stopped["fix_hint"]
+
+    noop_node_log = (
+        "+ UPDATE_FINAL_RC 0\n"
+        "Updating Host : 192.168.1.107 | (beelink2)\n"
+        "Updating LXC 117 : pbs\n"
+        "LXC 117 is up to date\n"
+    )
+    d_noop = mod.extract_job_diagnostic(
+        {"unit": "ultimate-updater-update-node-beelink2-1-2", "target": "node-beelink2", "type": "update", "state": "completed_with_warnings", "exit_code": 10},
+        log_text=noop_node_log,
+    )
+    assert d_noop and d_noop["severity"] == "info", d_noop
+    assert "No action is required" in d_noop["fix_hint"]
+    assert any("beelink2" in item for item in d_noop["details"]), d_noop
+
+    # Non-debug clean exit-10 log should also classify cleanly as info
+    d_noop_nondebug = mod.extract_job_diagnostic(
+        {"unit": "ultimate-updater-update-node-beelink3-1-2", "target": "node-beelink3", "type": "update", "state": "completed_with_warnings", "exit_code": 10},
+        log_text="Updating Host : 192.168.1.64 | (beelink3)\nHost is up to date\n",
+    )
+    assert d_noop_nondebug and d_noop_nondebug["severity"] == "info", d_noop_nondebug
+
+    d_dpkg = mod.extract_job_diagnostic(
+        {"unit": "ultimate-updater-update-105-1", "target": "105", "type": "update", "state": "failed", "exit_code": 100},
+        log_text="E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.\n",
+    )
+    assert d_dpkg and d_dpkg["repair_action"] == "full-repair", d_dpkg
+    assert "dpkg" in d_dpkg["summary"].lower()
+
+    d_lock = mod.extract_job_diagnostic(
+        {"unit": "ultimate-updater-update-105-2", "target": "105", "type": "update", "state": "failed", "exit_code": 100},
+        log_text="E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1234\n",
+    )
+    assert d_lock and d_lock["repair_action"] == "clear-apt-locks", d_lock
+
+    d_qga = mod.extract_job_diagnostic(
+        {"unit": "ultimate-updater-repair-108-2", "target": "108", "type": "repair", "state": "failed", "exit_code": 1},
+        log_text="VM 108 started, but QEMU Guest Agent did not become ready within 180s.\n",
+    )
+    assert d_qga and "QEMU Guest Agent" in d_qga["summary"], d_qga
+
+    # 3. Verify UI Copy log & job diagnostics markup/functions
+    page = mod.PAGE
+    for token in [
+        "async function copyTextToClipboard(",
+        "async function copyJobLog(",
+        'id="interactive-terminal-copy"',
+        "className='job-copy'",
+        "job-diagnostic",
+        "dashboard-job-fix",
+        "skipped:'No updates needed'",
+        "Open Repair",
+    ]:
+        assert token in page, f"Missing expected jobs diagnostic / copy log token: {token}"
+
+
 if __name__ == "__main__":
     test_job_runner_remote_log_local_and_parent_fallback()
     test_job_runner_rate_limit_property_enabled_even_in_debug()
@@ -1123,5 +1244,6 @@ if __name__ == "__main__":
     test_tui_ascii_welcome_banner_is_pink()
     test_reboot_clears_reboot_required_and_reconciles()
     test_post_update_reboot_race_generation_and_pending_packages()
+    test_node_update_exit_code_and_job_diagnostics_and_copy_log()
     print("work-needed dashboard & remote log regression tests: PASS")
 

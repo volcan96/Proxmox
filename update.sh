@@ -19,6 +19,7 @@ SAFETY_FAILURE=false
 UPDATE_FAILURE=false
 UPDATE_WARNING=false
 UPDATE_WARNING_REAL=false
+UPDATE_POSITIVE_MUTATION=false
 UPDATE_WARNING_RC=10
 UPDATE_RESULT_RECORDED=false
 UPDATE_RESULT_TARGET=""
@@ -394,6 +395,8 @@ RECORD_UPDATE_RESULT() {
   fi
   if [[ "$status" == success && "$pending" == 0 ]]; then
     UPDATE_WARNING=true
+  elif [[ "$status" == success && "$pending" =~ ^[1-9][0-9]*$ ]]; then
+    UPDATE_POSITIVE_MUTATION=true
   elif [[ "$status" == skipped || "$status" == unsupported ]]; then
     UPDATE_WARNING=true
   elif [[ "$status" == completed_with_warnings ]]; then
@@ -418,6 +421,36 @@ RECORD_UPDATE_RESULT() {
   fi
   UPDATE_RESULT_RECORDED=true
   UPDATE_RESULT_TARGET="$target"
+  if [[ "$status" == success ]] && declare -F ARCANE_RUN_AFTER_GUEST_UPDATE >/dev/null 2>&1; then
+    ARCANE_RUN_AFTER_GUEST_UPDATE "$target"
+  fi
+  return 0
+}
+
+ARCANE_RUN_AFTER_GUEST_UPDATE() {
+  local target="$1" arcane_conf arcane_client status_file rc=0
+  [[ "${UU_ARCANE_IN_PROGRESS:-false}" != true ]] || return 0
+  arcane_conf="${UU_ARCANE_CONFIG_FILE:-${LOCAL_FILES:-/etc/ultimate-updater}/arcane.conf}"
+  [[ -r "$arcane_conf" ]] || return 0
+  grep -Eq '^[[:space:]]*USE_ARCANE=("true"|true)[[:space:]]*$' "$arcane_conf" 2>/dev/null || return 0
+  arcane_client="${UU_ARCANE_CLIENT:-${LOCAL_FILES:-/etc/ultimate-updater}/web-ui/arcane_client.py}"
+  [[ -r "$arcane_client" ]] || arcane_client="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/web-ui/arcane_client.py"
+  [[ -r "$arcane_client" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  status_file="${STATUS_MODEL_FILE:-${LOCAL_FILES:-/etc/ultimate-updater}/status.json}"
+  UU_ARCANE_IN_PROGRESS=true python3 "$arcane_client" --config "$arcane_conf" run-update "$target" \
+    --only-if-with-guest \
+    --status-file "$status_file" \
+    --initiator "${UU_JOB_SOURCE:-updater}" \
+    --job-unit "${UU_JOB_UNIT:-}"
+  rc=$?
+  if [[ "$rc" -eq "${UPDATE_WARNING_RC:-10}" ]]; then
+    UPDATE_WARNING=true
+    UPDATE_WARNING_REAL=true
+  elif [[ "$rc" -ne 0 ]]; then
+    UPDATE_FAILURE=true
+    printf '[Arcane] Coordinated Docker update failed for %s (exit %s).\n' "$target" "$rc" >&2
+  fi
   return 0
 }
 
@@ -2747,15 +2780,25 @@ UPDATE_HOST () {
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
     if [[ -n "$remote_workspace" ]]; then
       remote_finished_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+      local remote_message=""
       if [[ "$REMOTE_UPDATE_STATUS" -eq 0 ]]; then
         remote_state=completed
+        remote_message="Node update completed"
       elif [[ "$REMOTE_UPDATE_STATUS" -eq "${UPDATE_WARNING_RC:-10}" ]]; then
-        remote_state=completed_with_warnings
+        if [[ -n "$remote_local_log" && -f "$remote_local_log" ]] &&
+          grep -Eq 'UPDATE_WARNING_REAL=true|completed_with_warnings|Post-update status refresh failed' "$remote_local_log" 2>/dev/null; then
+          remote_state=completed_with_warnings
+          remote_message="Node update completed with warnings"
+        else
+          remote_state=skipped
+          remote_message="No package updates were needed"
+        fi
       else
         remote_state=failed
+        remote_message="Node update failed (exit $REMOTE_UPDATE_STATUS)"
       fi
       printf -v remote_finalize_command \
-        'set -e; [[ -s %q/status.json ]] || exit 86; cp -- %q/status.json %q/status.json; printf %q %q > %q/post-update-status.rc; { printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; } > %q/%q.state' \
+        'set -e; [[ -s %q/status.json ]] || exit 86; cp -- %q/status.json %q/status.json; printf %q %q > %q/post-update-status.rc; { printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; } > %q/%q.state' \
         "$LOCAL_FILES" "$LOCAL_FILES" "$remote_workspace" \
         '%s\n' "$REMOTE_UPDATE_STATUS" "$remote_workspace" \
         '%s\n' schema_version=1 \
@@ -2766,6 +2809,7 @@ UPDATE_HOST () {
         '%s\n' "finished_at=$remote_finished_at" \
         '%s\n' "exit_code=$REMOTE_UPDATE_STATUS" \
         '%s\n' type=update \
+        '%s\n' "message=$remote_message" \
         '%s\n' source=remote \
         '%s\n' interactive=false \
         "$remote_state_dir" "$remote_job_unit"
@@ -4168,7 +4212,9 @@ UPDATE_FINAL_RC() {
     return 1
   fi
   if [[ "${UPDATE_WARNING:-false}" == true ]]; then
-    return "$warning_rc"
+    if [[ "${UPDATE_WARNING_REAL:-false}" == true || "${UPDATE_POSITIVE_MUTATION:-false}" != true ]]; then
+      return "$warning_rc"
+    fi
   fi
   return 0
 }
