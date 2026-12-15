@@ -210,8 +210,16 @@ def start_mock_arcane_server(state: MockArcaneState):
             elif path in ("/api/agents", "/api/environments"):
                 if state.enroll_forbid:
                     self._send(403, {"error": "forbidden: missing agents:create"})
+                elif state.enroll_endpoint_mode == "deployment-snippet":
+                    self._send(201, {"data": {"id": "agent-109", "name": body_json.get("name") or "docker-new"}})
                 else:
                     self._send(201, {"data": {"id": "agent-109", "name": body_json.get("name") or "docker-new", "enrollmentToken": state.issued_token}})
+            elif path.endswith("/deployment"):
+                self._send(200, {
+                    "data": {
+                        "dockerCompose": f"services:\n  arcane-agent:\n    environment:\n      - ARCANE_AGENT=true\n      - ARCANE_AGENT_TOKEN={state.issued_token}\n"
+                    }
+                })
             else:
                 self._send(404, {"error": f"not found: {path}"})
 
@@ -330,6 +338,8 @@ def test_strict_route_allowlist():
     assert arcane.is_allowed_request("POST", "/api/enrollment-tokens")
     assert arcane.is_allowed_request("GET", "/api/enrollment-tokens/et-1/token")
     assert arcane.is_allowed_request("POST", "/api/agents")
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-109/deployment")
+    assert arcane.is_allowed_request("GET", "/api/openapi.json")
 
     # Blocked dangerous / non-allowlisted routes
     for method, path in (
@@ -838,6 +848,13 @@ def test_phase4_agent_enrollment_and_redaction():
         assert tok2["token"] == state.issued_token
         assert tok2["agent_id"] == "agent-109"
         assert tok2["endpoint"] == "/api/agents"
+
+        # 2b. Two-step Arcane v3.x pairing: POST /api/agents -> POST /api/agents/{id}/deployment snippet
+        state.enroll_endpoint_mode = "deployment-snippet"
+        tok_dep = client.create_enrollment_token("docker-new", manager_url=base_url, initiator="admin")
+        assert tok_dep["token"] == state.issued_token
+        assert tok_dep["agent_id"] == "agent-109"
+        assert tok_dep["endpoint"] == "/api/agents/agent-109/deployment"
 
         # 3. Permission denied (403) surfaces actionable ARCANE_ENROLL_PERMISSION_DENIED error
         state.enroll_endpoint_mode = "enrollment-tokens"

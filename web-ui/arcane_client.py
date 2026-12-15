@@ -81,6 +81,7 @@ PHASE_PERMISSIONS = {
     "phase4_enrollment": [
         "agents:create",
         "enrollment-tokens:create",
+        "environments:pair",
     ],
 }
 
@@ -93,6 +94,7 @@ _AGENT_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
 ALLOWED_GET_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}$"),
     re.compile(r"^/api/roles/permissions$"),
+    re.compile(r"^/api/openapi\.json$"),
     re.compile(r"^/api/enrollment-tokens$"),
     re.compile(r"^/api/enrollment-tokens/(?P<tid>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/token$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/containers$"),
@@ -112,6 +114,10 @@ ALLOWED_GET_PATTERNS = (
 ALLOWED_POST_PATTERNS = (
     re.compile(r"^/api/enrollment-tokens$"),
     re.compile(rf"^/api/{_AGENT_SEG}$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/deployment$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/pair$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/token$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/enrollment-token$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check-all$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check-batch$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check$"),
@@ -1036,8 +1042,9 @@ class ArcaneClient:
     ) -> dict[str, Any]:
         """Request a single-use Arcane agent enrollment token from Arcane Manager.
 
-        Probes Arcane v3.x ``POST /api/enrollment-tokens`` first, falling back to
-        ``POST /api/agents`` and legacy ``POST /api/environments`` if needed.
+        Supports Arcane v3.x ``POST /api/enrollment-tokens`` (with Huma-strict minimal
+        payloads), ``POST /api/agents`` + ``POST /api/agents/{id}/deployment`` snippet
+        pairing, and legacy ``/api/environments`` fallback.
         """
         clean_name = validate_agent_name(name)
         log = log_fn or (lambda _msg: None)
@@ -1046,27 +1053,57 @@ class ArcaneClient:
         except ArcaneAPIError:
             pass
 
-        def _extract_token(obj: Any) -> str:
+        def _extract_token(obj: Any, depth: int = 0) -> str:
+            if depth > 6 or obj is None:
+                return ""
+            if isinstance(obj, str):
+                m = re.search(r"(arc_etkn_[A-Za-z0-9._:+/=-]{8,1000})", obj)
+                if m:
+                    return m.group(1)
+                m_env = re.search(r"ARCANE_AGENT_TOKEN\s*[:=]\s*['\"]?([A-Za-z0-9][A-Za-z0-9._:+/=-]{7,1023})['\"]?", obj)
+                if m_env:
+                    return m_env.group(1)
+                return ""
+            if isinstance(obj, list):
+                for item in obj:
+                    found = _extract_token(item, depth + 1)
+                    if found:
+                        return found
+                return ""
             if not isinstance(obj, dict):
                 return ""
-            candidates = [obj]
-            for nested_key in ("data", "enrollment", "enrollmentToken", "agent", "environment"):
-                nested = obj.get(nested_key)
-                if isinstance(nested, dict):
-                    candidates.append(nested)
-                    if isinstance(nested.get("data"), dict):
-                        candidates.append(nested["data"])
-            for cand in candidates:
-                for key in ("token", "enrollmentToken", "enrollment_token", "agentToken", "agent_token", "accessToken", "secret"):
-                    val = cand.get(key)
-                    if isinstance(val, str) and ENROLLMENT_TOKEN_RE.fullmatch(val.strip()):
-                        return val.strip()
+            for key in (
+                "token", "enrollmentToken", "enrollment_token", "agentToken",
+                "agent_token", "accessToken", "apiKey", "api_key", "secret",
+            ):
+                val = obj.get(key)
+                if isinstance(val, str) and ENROLLMENT_TOKEN_RE.fullmatch(val.strip()):
+                    return val.strip()
+            for nested_key in (
+                "data", "enrollment", "enrollmentToken", "agent", "environment",
+                "deployment", "snippet", "snippets", "dockerCompose", "dockerRun",
+                "compose", "command", "commands",
+            ):
+                if nested_key in obj:
+                    found = _extract_token(obj[nested_key], depth + 1)
+                    if found:
+                        return found
+            for val in obj.values():
+                if isinstance(val, (dict, list, str)):
+                    found = _extract_token(val, depth + 1)
+                    if found:
+                        return found
             return ""
 
         def _extract_agent_id(obj: Any) -> str:
             if not isinstance(obj, dict):
                 return ""
-            for cand in (obj.get("data") if isinstance(obj.get("data"), dict) else None, obj):
+            for cand in (
+                obj.get("data") if isinstance(obj.get("data"), dict) else None,
+                obj.get("agent") if isinstance(obj.get("agent"), dict) else None,
+                obj.get("environment") if isinstance(obj.get("environment"), dict) else None,
+                obj,
+            ):
                 if not isinstance(cand, dict):
                     continue
                 for key in ("agentId", "agent_id", "environmentId", "environment_id", "id"):
@@ -1077,80 +1114,163 @@ class ArcaneClient:
                             return text
             return ""
 
-        last_error: ArcaneAPIError | None = None
+        def _discover_openapi_enroll_paths() -> list[str]:
+            try:
+                spec = self.request("GET", "/api/openapi.json", use_cache=True)
+            except ArcaneAPIError:
+                return []
+            if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+                return []
+            hints: list[str] = []
+            for p, ops in spec["paths"].items():
+                if not isinstance(ops, dict):
+                    continue
+                low = str(p).lower()
+                if any(k in low for k in ("enroll", "deploy", "pair", "agent", "token")):
+                    for m in ("post", "get"):
+                        if m in ops:
+                            hints.append(f"{m.upper()} {p}")
+            return hints[:12]
+
+        attempt_errors: list[tuple[str, ArcaneAPIError]] = []
         token = ""
         created_agent_id = ""
         endpoint_used = ""
 
-        # 1. Arcane v3.x dedicated enrollment-tokens endpoint
-        try:
-            payload = self.request(
-                "POST",
-                "/api/enrollment-tokens",
-                {
-                    "name": clean_name,
-                    "description": f"Enrolled by PorkMox ({initiator})",
-                    "maxUses": 1,
-                },
-                initiator=initiator,
-            )
-            token = _extract_token(payload)
-            if not token:
-                tid = _extract_agent_id(payload)
-                if tid:
-                    try:
-                        secret_payload = self.request("GET", f"/api/enrollment-tokens/{quote(tid, safe='')}/token", use_cache=False)
-                        token = _extract_token(secret_payload)
-                    except ArcaneAPIError:
-                        pass
-            if token:
-                endpoint_used = "/api/enrollment-tokens"
-                log("[Arcane] Generated single-use enrollment token via /api/enrollment-tokens.")
-        except ArcaneAPIError as error:
-            last_error = error
-            if error.code == "ARCANE_AUTH_FAILED":
-                raise ArcaneAPIError(
-                    "Arcane rejected creating an enrollment token (your API key needs 'enrollment-tokens:create' or 'agents:create' permission). "
-                    "Add that permission in Arcane, OR paste a token from Arcane (Agents -> Add Agent) into the Manual Token field.",
-                    status_code=error.status_code,
-                    code="ARCANE_ENROLL_PERMISSION_DENIED",
-                ) from error
-            if error.status_code not in (400, 404, 405, 422):
+        # 1. Arcane v3.x dedicated enrollment-tokens endpoint (try Huma-strict minimal bodies)
+        et_bodies: tuple[dict[str, Any], ...] = (
+            {"name": clean_name, "maxUses": 1},
+            {"name": clean_name},
+            {},
+        )
+        for et_body in et_bodies:
+            try:
+                payload = self.request(
+                    "POST",
+                    "/api/enrollment-tokens",
+                    et_body,
+                    initiator=initiator,
+                )
+                token = _extract_token(payload)
+                if not token:
+                    tid = _extract_agent_id(payload)
+                    if tid:
+                        try:
+                            secret_payload = self.request(
+                                "GET",
+                                f"/api/enrollment-tokens/{quote(tid, safe='')}/token",
+                                use_cache=False,
+                            )
+                            token = _extract_token(secret_payload)
+                        except ArcaneAPIError as err:
+                            attempt_errors.append((f"GET /api/enrollment-tokens/{tid}/token", err))
+                if token:
+                    endpoint_used = "/api/enrollment-tokens"
+                    log("[Arcane] Generated single-use enrollment token via /api/enrollment-tokens.")
+                    break
+            except ArcaneAPIError as error:
+                attempt_errors.append(("POST /api/enrollment-tokens", error))
+                if error.code == "ARCANE_AUTH_FAILED":
+                    raise ArcaneAPIError(
+                        "Arcane rejected creating an enrollment token (your API key needs 'enrollment-tokens:create', 'agents:create', or 'environments:pair' permission). "
+                        "Add that permission in Arcane, OR paste a token from Arcane (Agents -> Add Agent) into the Manual Token field.",
+                        status_code=error.status_code,
+                        code="ARCANE_ENROLL_PERMISSION_DENIED",
+                    ) from error
+                if error.status_code in (404, 405):
+                    break
+                if error.status_code in (400, 422):
+                    continue
                 raise
 
-        # 2. Fallback: POST /api/agents (or /api/environments on legacy Arcane)
+        # 2. Arcane v3.x agent creation + deployment snippet pairing:
+        #    POST /api/agents -> POST /api/agents/{id}/deployment (or /pair, /token)
         if not token:
-            for create_path in (f"/api/{self._resource_prefix}", "/api/agents", "/api/environments"):
-                if create_path == endpoint_used:
-                    continue
-                body: dict[str, Any] = {"name": clean_name, "enabled": True}
-                try:
-                    payload = self.request("POST", create_path, body, initiator=initiator)
-                    token = _extract_token(payload)
-                    created_agent_id = _extract_agent_id(payload)
-                    if token:
-                        endpoint_used = create_path
-                        log(f"[Arcane] Created agent & enrollment token via {create_path}.")
-                        break
-                except ArcaneAPIError as error:
-                    last_error = error
-                    if error.code == "ARCANE_AUTH_FAILED":
-                        raise ArcaneAPIError(
-                            "Arcane rejected creating a new agent (your API key needs 'agents:create' or 'enrollment-tokens:create' permission). "
-                            "Add that permission in Arcane, OR paste a token from Arcane (Agents -> Add Agent) into the Manual Token field.",
-                            status_code=error.status_code,
-                            code="ARCANE_ENROLL_PERMISSION_DENIED",
-                        ) from error
-                    if error.status_code in (400, 404, 405, 422):
-                        continue
-                    raise
+            primary_prefix = self._resource_prefix or "agents"
+            prefixes = [primary_prefix]
+            if primary_prefix != "agents":
+                prefixes.append("agents")
+            for pref in prefixes:
+                create_path = f"/api/{pref}"
+                agent_bodies: tuple[dict[str, Any], ...] = (
+                    {"name": clean_name, "isEdge": True, "enabled": True},
+                    {"name": clean_name, "enabled": True},
+                    {"name": clean_name},
+                )
+                for agent_body in agent_bodies:
+                    try:
+                        payload = self.request("POST", create_path, agent_body, initiator=initiator)
+                        token = _extract_token(payload)
+                        created_agent_id = _extract_agent_id(payload) or created_agent_id
+                        if token:
+                            endpoint_used = create_path
+                            log(f"[Arcane] Created agent & enrollment token via {create_path}.")
+                            break
+                        if created_agent_id:
+                            log(f"[Arcane] Registered agent '{clean_name}' (ID: {created_agent_id}); requesting deployment pairing token...")
+                            for pair_suffix in ("deployment", "pair", "enrollment-token", "token"):
+                                pair_path = f"/api/{pref}/{quote(created_agent_id, safe='')}/{pair_suffix}"
+                                for pair_body in ({}, {"managerUrl": manager_url} if manager_url else {}):
+                                    try:
+                                        pair_payload = self.request("POST", pair_path, pair_body, initiator=initiator)
+                                        token = _extract_token(pair_payload)
+                                        if token:
+                                            endpoint_used = pair_path
+                                            log(f"[Arcane] Generated pairing token via {pair_path}.")
+                                            break
+                                    except ArcaneAPIError as pair_err:
+                                        attempt_errors.append((f"POST {pair_path}", pair_err))
+                                        if pair_err.code == "ARCANE_AUTH_FAILED":
+                                            raise ArcaneAPIError(
+                                                "Arcane created the agent record, but rejected generating its deployment token "
+                                                "(your API key needs 'environments:pair' or 'agents:create' permission). "
+                                                "Copy the pairing token from Arcane UI (Agents -> Add Agent) into the Manual Token field.",
+                                                status_code=pair_err.status_code,
+                                                code="ARCANE_ENROLL_PERMISSION_DENIED",
+                                            ) from pair_err
+                                        if pair_err.status_code in (404, 405):
+                                            break
+                                        if pair_err.status_code in (400, 422):
+                                            continue
+                                        break
+                                if token:
+                                    break
+                            break
+                    except ArcaneAPIError as error:
+                        attempt_errors.append((f"POST {create_path}", error))
+                        if error.code == "ARCANE_AUTH_FAILED":
+                            raise ArcaneAPIError(
+                                "Arcane rejected creating a new agent (your API key needs 'agents:create', 'enrollment-tokens:create', or 'environments:pair' permission). "
+                                "Add that permission in Arcane, OR paste a token from Arcane (Agents -> Add Agent) into the Manual Token field.",
+                                status_code=error.status_code,
+                                code="ARCANE_ENROLL_PERMISSION_DENIED",
+                            ) from error
+                        if error.status_code in (404, 405):
+                            break
+                        if error.status_code in (400, 422):
+                            continue
+                        raise
+                if token:
+                    break
 
         if not token:
-            detail = f" ({last_error})" if last_error else ""
+            # Prefer non-404 errors (like Huma 400/422 validation messages) over generic 404s
+            best_err = next((e for _, e in attempt_errors if e.status_code not in (404, 405)), None)
+            if best_err is None and attempt_errors:
+                best_err = attempt_errors[0][1]
+            best_path = next((p for p, e in attempt_errors if e is best_err), "") if best_err else ""
+            detail_parts: list[str] = []
+            if best_err is not None:
+                detail_parts.append(f"{best_path}: {best_err}" if best_path else str(best_err))
+            openapi_hints = _discover_openapi_enroll_paths()
+            if openapi_hints:
+                log(f"[Arcane] OpenAPI enrollment-related endpoints: {', '.join(openapi_hints)}")
+                detail_parts.append(f"Available API paths: {', '.join(openapi_hints[:5])}")
+            detail = f" ({'; '.join(detail_parts)})" if detail_parts else ""
             raise ArcaneAPIError(
                 f"Arcane Manager did not return an enrollment token automatically{detail}. "
                 "Create one in Arcane UI (Agents -> Add Agent) and paste it into the Manual Token field.",
-                status_code=getattr(last_error, "status_code", None),
+                status_code=getattr(best_err, "status_code", None),
                 code="ARCANE_ENROLL_TOKEN_UNAVAILABLE",
             )
 
