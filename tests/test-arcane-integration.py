@@ -866,6 +866,23 @@ def test_phase4_agent_enrollment_and_redaction():
         assert "umask 077" in artifacts["install_script"]
         assert "chmod 600" in artifacts["install_script"]
 
+        assert arcane.validate_enrollment_token("arc_etkn_eyJ1cmwiOiJodHRwOi8vMTkyLjE2OC4xLjEyNDozNTUyIn0=+/abc123")
+        assert arcane._is_local_or_lan_host("192.168.1.124")
+        assert arcane._is_local_or_lan_host("127.0.0.1")
+        assert not arcane._is_local_or_lan_host("arcane.example.com")
+
+        # Verify LAN requests bypass HTTP_PROXY even when http_proxy points to a closed port
+        prev_proxy = os.environ.get("http_proxy")
+        os.environ["http_proxy"] = "http://127.0.0.1:1"
+        try:
+            lan_client = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
+            assert len(lan_client.list_agents(force=True)) >= 2
+        finally:
+            if prev_proxy is None:
+                os.environ.pop("http_proxy", None)
+            else:
+                os.environ["http_proxy"] = prev_proxy
+
         for bad_name in ("bad;rm -rf /", "$(whoami)", "../evil", ""):
             try:
                 arcane.validate_agent_name(bad_name)

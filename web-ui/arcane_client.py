@@ -17,9 +17,11 @@ from http.client import HTTPException
 import json
 import os
 from pathlib import Path
+import ipaddress
 import re
 import secrets
 import shlex
+import socket
 import ssl
 import stat
 import subprocess
@@ -30,7 +32,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener, HTTPSHandler, HTTPHandler
+from urllib.request import HTTPRedirectHandler, OpenerDirector, ProxyHandler, Request, build_opener, HTTPSHandler, HTTPHandler
 
 
 DEFAULT_ARCANE_CONFIG_FILE = Path("/etc/ultimate-updater/arcane.conf")
@@ -44,7 +46,7 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 TARGET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-ENROLLMENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,255}$")
+ENROLLMENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/=-]{7,1023}$")
 PROJECT_OR_IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,191}$")
 SEVERITY_ORDER = ("none", "unknown", "low", "medium", "high", "critical")
 BLOCK_ON_VALUES = frozenset({"none", "critical", "high"})
@@ -768,6 +770,20 @@ def suggest_agent_mappings(
     return suggestions
 
 
+def _is_local_or_lan_host(host: str) -> bool:
+    """Return True for private/loopback/link-local IPs or single-label/local LAN names."""
+    clean = str(host or "").strip().strip("[]").lower()
+    if not clean:
+        return False
+    if clean in {"localhost", "localhost.localdomain"} or "." not in clean or clean.endswith((".local", ".lan", ".internal", ".home", ".arpa")):
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        return False
+
+
 class ArcaneClient:
     """Allowlisted HTTP client for Arcane Manager (v3.x /api/agents & v1/v2 /api/environments)."""
 
@@ -797,11 +813,15 @@ class ArcaneClient:
             self._opener = opener
         else:
             ssl_ctx = ssl.create_default_context() if self.verify_tls else ssl._create_unverified_context()
-            self._opener = build_opener(
+            handlers: list[Any] = []
+            if _is_local_or_lan_host(parsed.hostname or ""):
+                handlers.append(ProxyHandler({}))
+            handlers.extend([
                 HTTPHandler(),
                 HTTPSHandler(context=ssl_ctx),
                 _SameOriginRedirectHandler(self._origin),
-            )
+            ])
+            self._opener = build_opener(*handlers)
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], **kwargs) -> "ArcaneClient":
@@ -950,9 +970,10 @@ class ArcaneClient:
                         f"Arcane listens on port 3552 by default — set Port to 3552 (or use http://{host_only}:3552).",
                         code="ARCANE_UNREACHABLE",
                     ) from error
+                local_host = socket.gethostname()
                 raise ArcaneAPIError(
-                    f"Could not reach Arcane Manager at {self.base_url} (port {parsed_url.port}: connection refused). "
-                    f"Verify Arcane is running and port {parsed_url.port} is reachable from the PorkMox host.",
+                    f"Could not reach Arcane Manager at {self.base_url} from PorkMox host '{local_host}' (port {parsed_url.port}: connection refused). "
+                    f"Verify Arcane is running and port {parsed_url.port} is reachable from '{local_host}'.",
                     code="ARCANE_UNREACHABLE",
                 ) from error
             raise ArcaneAPIError(
@@ -1103,8 +1124,6 @@ class ArcaneClient:
                 if create_path == endpoint_used:
                     continue
                 body: dict[str, Any] = {"name": clean_name, "enabled": True}
-                if manager_url:
-                    body["apiUrl"] = manager_url
                 try:
                     payload = self.request("POST", create_path, body, initiator=initiator)
                     token = _extract_token(payload)
