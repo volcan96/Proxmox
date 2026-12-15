@@ -74,9 +74,11 @@ PHASE_PERMISSIONS = {
         "updater:run",
     ],
     "phase3_security": [
+        "vulnerabilities:list",
         "vulnerabilities:read",
         "vulnerabilities:scan",
         "vulnerabilities:patch",
+        "images:patch",
     ],
     "phase4_enrollment": [
         "agents:create",
@@ -108,6 +110,9 @@ ALLOWED_GET_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/status$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/history$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/vulnerabilities/summaries$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/summary$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/overview$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/scanner$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/all$"),
 )
 
@@ -123,6 +128,7 @@ ALLOWED_POST_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check-all$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/vulnerabilities/summaries$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/run$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/backups$"),
@@ -624,7 +630,11 @@ def summarize_vulnerabilities(payload: Any) -> dict[str, Any]:
     severities: list[str] = []
 
     def add_counts(obj: dict[str, Any]) -> None:
-        summary = obj.get("summary") if isinstance(obj.get("summary"), dict) else obj
+        summary = obj
+        for wrap in ("summary", "counts", "severityCounts", "severity_counts", "bySeverity"):
+            if isinstance(obj.get(wrap), dict):
+                summary = obj[wrap]
+                break
         matched = False
         for key in ("critical", "high", "medium", "low", "unknown"):
             for variant in (key, key.upper(), key.capitalize(), f"{key}Count", f"{key}_count"):
@@ -813,6 +823,7 @@ class ArcaneClient:
         self.timeout = max(2.0, min(60.0, float(timeout)))
         self.cache_ttl = max(MIN_CACHE_TTL_SECONDS, min(MAX_CACHE_TTL_SECONDS, float(cache_ttl)))
         self._resource_prefix = "agents"
+        self._vuln_summary_suffix: str | None = None
         parsed = urlsplit(self.base_url)
         self._origin = (parsed.scheme.lower(), parsed.netloc.lower())
         if opener is not None:
@@ -1409,6 +1420,86 @@ class ArcaneClient:
             upd_payload = self.request("GET", self._agent_path(aid, "image-updates/summary"), use_cache=False)
         return summarize_image_updates(upd_payload)
 
+    def fetch_agent_vulnerabilities(
+        self,
+        agent_id: str,
+        *,
+        use_cache: bool = False,
+        initiator: str = "porkmox",
+        job_unit: str = "",
+    ) -> Any:
+        """Fetch an agent's vulnerability summary across Arcane v3.x API variants.
+
+        Arcane v3.3+ exposes ``GET /vulnerabilities/summary`` & ``GET /vulnerabilities/overview``
+        and serves ``/images/vulnerabilities/summaries`` as ``POST`` (returning HTTP 405 on GET).
+        """
+        aid = validate_agent_id(agent_id)
+        last_error: ArcaneAPIError | None = None
+        base_suffixes = (
+            "vulnerabilities/summary",
+            "vulnerabilities/overview",
+            "images/vulnerabilities/summaries",
+            "vulnerabilities/all",
+        )
+        ordered_suffixes = (
+            (self._vuln_summary_suffix,) + tuple(s for s in base_suffixes if s != self._vuln_summary_suffix)
+            if self._vuln_summary_suffix in base_suffixes
+            else base_suffixes
+        )
+        for suffix in ordered_suffixes:
+            try:
+                res = self.request("GET", self._agent_path(aid, suffix), use_cache=use_cache)
+                self._vuln_summary_suffix = suffix
+                return res
+            except ArcaneAPIError as error:
+                last_error = error
+                if error.code == "ARCANE_AUTH_FAILED":
+                    raise
+                if error.status_code == 503:
+                    raise ArcaneAPIError(
+                        f"Arcane agent {aid} is currently unreachable or offline (HTTP 503 from Arcane Manager). "
+                        "Verify that the arcane-agent container and Docker daemon are running on that host.",
+                        status_code=503,
+                        code="ARCANE_AGENT_UNAVAILABLE",
+                    ) from error
+                if error.status_code in (400, 404, 405, 422):
+                    continue
+                raise
+
+        # Fallback: Arcane v3.x batch POST /images/vulnerabilities/summaries
+        try:
+            images = _extract_list(
+                self.request("GET", self._agent_path(aid, "images"), use_cache=use_cache),
+                ("images", "items"),
+            )
+            image_ids = [
+                str(img.get("id") or img.get("imageId") or "").strip()
+                for img in images[:100]
+                if isinstance(img, dict) and str(img.get("id") or img.get("imageId") or "").strip()
+            ]
+            if image_ids:
+                return self.request(
+                    "POST",
+                    self._agent_path(aid, "images/vulnerabilities/summaries"),
+                    {"imageIds": image_ids},
+                    initiator=initiator,
+                    job_unit=job_unit,
+                )
+            return []
+        except ArcaneAPIError as error:
+            if error.code == "ARCANE_AUTH_FAILED":
+                raise
+            if error.status_code == 503:
+                raise ArcaneAPIError(
+                    f"Arcane agent {aid} is currently unreachable or offline (HTTP 503 from Arcane Manager). "
+                    "Verify that the arcane-agent container and Docker daemon are running on that host.",
+                    status_code=503,
+                    code="ARCANE_AGENT_UNAVAILABLE",
+                ) from error
+            if last_error is not None:
+                raise last_error
+            raise
+
     def scan_agent_vulnerabilities(
         self,
         agent_id: str,
@@ -1439,13 +1530,20 @@ class ArcaneClient:
         except ArcaneAPIError as error:
             if error.code == "ARCANE_AUTH_FAILED":
                 raise
+            if error.status_code == 503:
+                raise ArcaneAPIError(
+                    f"Arcane agent {aid} is currently unreachable or offline (HTTP 503 from Arcane Manager). "
+                    "Verify that the arcane-agent container and Docker daemon are running on that host.",
+                    status_code=503,
+                    code="ARCANE_AGENT_UNAVAILABLE",
+                ) from error
             if error.status_code not in (400, 404, 405, 422):
                 log(f"[Arcane] Bulk scan endpoint unavailable ({error}); falling back to per-image scans.")
         if not bulk_done:
             scanned = self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
             log(f"[Arcane] Scanned {scanned} image(s) on agent {aid}.")
         vuln = summarize_vulnerabilities(
-            self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+            self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
         )
         return {
             "agent_id": aid,
@@ -1480,9 +1578,11 @@ class ArcaneClient:
         before_vuln = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "total": 0, "worst": "none"}
         raw_vuln_payload: Any = {}
         try:
-            raw_vuln_payload = self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+            raw_vuln_payload = self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
             before_vuln = summarize_vulnerabilities(raw_vuln_payload)
         except ArcaneAPIError as error:
+            if error.code == "ARCANE_AGENT_UNAVAILABLE":
+                raise
             log(f"[Arcane] Pre-patch vulnerability summary unavailable: {error}")
 
         patched = 0
@@ -1574,7 +1674,7 @@ class ArcaneClient:
         after_vuln = before_vuln
         try:
             after_vuln = summarize_vulnerabilities(
-                self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+                self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
             )
         except ArcaneAPIError:
             pass
@@ -1686,7 +1786,7 @@ class ArcaneClient:
                     errors.append(str(error))
 
             try:
-                vuln_payload = self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=not force)
+                vuln_payload = self.fetch_agent_vulnerabilities(aid, use_cache=not force)
                 vuln_summary = summarize_vulnerabilities(vuln_payload)
             except ArcaneAPIError as error:
                 errors.append(str(error))
@@ -1917,7 +2017,7 @@ class ArcaneClient:
         baseline_vuln = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "worst": "none", "total": 0}
         try:
             baseline_vuln = summarize_vulnerabilities(
-                self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+                self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
             )
         except ArcaneAPIError as error:
             log(f"[Arcane] Baseline vulnerability summary unavailable (continuing): {error}")
@@ -1937,7 +2037,7 @@ class ArcaneClient:
             log(f"[Arcane] Running pre-redeploy Trivy vulnerability scan (policy: block on {threshold})...")
             self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
             pre_vuln = summarize_vulnerabilities(
-                self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+                self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
             )
             result["worst_cve"] = pre_vuln["worst"]
             result["cve_counts"] = pre_vuln["counts"]
@@ -2000,7 +2100,7 @@ class ArcaneClient:
             self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
         try:
             post_vuln = summarize_vulnerabilities(
-                self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+                self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
             )
         except ArcaneAPIError as error:
             log(f"[Arcane] Post-update vulnerability summary unavailable: {error}")
@@ -2043,6 +2143,13 @@ class ArcaneClient:
                 ("images", "items"),
             )
         except ArcaneAPIError as error:
+            if error.status_code == 503:
+                raise ArcaneAPIError(
+                    f"Arcane agent {agent_id} is currently unreachable or offline (HTTP 503 from Arcane Manager). "
+                    "Verify that the arcane-agent container and Docker daemon are running on that host.",
+                    status_code=503,
+                    code="ARCANE_AGENT_UNAVAILABLE",
+                ) from error
             log_fn(f"[Arcane] Could not list images for Trivy scan: {error}")
             return 0
         for img in images[:50]:

@@ -55,6 +55,8 @@ class MockArcaneState:
         self.enroll_endpoint_mode = "enrollment-tokens"
         self.enroll_forbid = False
         self.issued_token = "arc_etkn_supersecret_enroll_987654321"
+        self.vuln_summaries_post_only = False
+        self.images_503 = False
 
 
 def start_mock_arcane_server(state: MockArcaneState):
@@ -124,25 +126,45 @@ def start_mock_arcane_server(state: MockArcaneState):
             elif path == f"{prefix}/0/images/updates/summary":
                 self._send(200, {"data": {"updatesAvailable": 0}})
             elif path == f"{prefix}/agent-105/images/vulnerabilities/summaries":
-                self._send(200, {
-                    "data": [
-                        {
-                            "imageId": "sha256:abc123",
-                            "critical": state.critical_cves,
-                            "high": state.high_cves,
-                            "medium": 1,
-                            "low": 2,
+                if state.vuln_summaries_post_only:
+                    self._send(405, {"error": "method not allowed"})
+                else:
+                    self._send(200, {
+                        "data": [
+                            {
+                                "imageId": "sha256:abc123",
+                                "critical": state.critical_cves,
+                                "high": state.high_cves,
+                                "medium": 1,
+                                "low": 2,
+                            }
+                        ]
+                    })
+            elif path == f"{prefix}/agent-105/vulnerabilities/summary":
+                if state.vuln_summaries_post_only:
+                    self._send(404, {"error": "not found"})
+                else:
+                    self._send(200, {
+                        "data": {
+                            "summary": {
+                                "critical": state.critical_cves,
+                                "high": state.high_cves,
+                                "medium": 1,
+                                "low": 2,
+                            }
                         }
-                    ]
-                })
-            elif path == f"{prefix}/0/images/vulnerabilities/summaries":
+                    })
+            elif path in (f"{prefix}/0/images/vulnerabilities/summaries", f"{prefix}/0/vulnerabilities/summary"):
                 self._send(200, {"data": []})
             elif path == f"{prefix}/agent-105/projects":
                 self._send(200, {"data": [{"id": "proj-media", "name": "media-stack"}]})
             elif path == f"{prefix}/0/projects":
                 self._send(200, {"data": []})
             elif path in (f"{prefix}/agent-105/images", f"{prefix}/0/images"):
-                self._send(200, {"data": [{"id": "sha256:abc123", "repoTags": ["ghcr.io/demo/app:latest"]}]})
+                if state.images_503 and path.startswith(f"{prefix}/agent-105/"):
+                    self._send(503, {"error": "agent offline"})
+                else:
+                    self._send(200, {"data": [{"id": "sha256:abc123", "repoTags": ["ghcr.io/demo/app:latest"]}]})
             elif path in (f"{prefix}/agent-105/updater/status", f"{prefix}/0/updater/status"):
                 self._send(200, {"data": {"running": False, "state": "completed", "updated": 2}})
             elif path == f"{prefix}/agent-109/containers":
@@ -192,6 +214,18 @@ def start_mock_arcane_server(state: MockArcaneState):
             elif path.endswith("/vulnerabilities/scan-all") or path.endswith("/vulnerabilities/scan"):
                 state.scan_calls.append(path)
                 self._send(200, {"data": {"scanned": True}})
+            elif path.endswith("/images/vulnerabilities/summaries"):
+                self._send(200, {
+                    "data": [
+                        {
+                            "imageId": "sha256:abc123",
+                            "critical": state.critical_cves,
+                            "high": state.high_cves,
+                            "medium": 1,
+                            "low": 2,
+                        }
+                    ]
+                })
             elif path.endswith("/vulnerabilities/patch") or path.endswith("/patch"):
                 state.patch_calls.append(path)
                 self._send(200, {"data": {"patched": True}})
@@ -784,9 +818,24 @@ def test_http400_check_fallback_scan_patch_and_job_manager():
         assert summary["totals"]["agents_online"] == 2
         assert summary["totals"]["mapped_targets"] == 1
 
-        # 4. Scan and patch helpers work
+        # 4. Scan and patch helpers work (including HTTP 405 GET -> POST fallback & HTTP 503 offline guidance)
         scan_res = client.scan_agent_vulnerabilities("agent-105", initiator="admin")
         assert scan_res["bulk"] is True
+        state.vuln_summaries_post_only = True
+        state.critical_cves = 2
+        post_vuln = arcane.summarize_vulnerabilities(client.fetch_agent_vulnerabilities("agent-105", use_cache=False))
+        assert post_vuln["counts"]["critical"] == 2
+        state.images_503 = True
+        try:
+            client.fetch_agent_vulnerabilities("agent-105", use_cache=False)
+            raise AssertionError("Expected ARCANE_AGENT_UNAVAILABLE on HTTP 503")
+        except arcane.ArcaneAPIError as err:
+            assert err.code == "ARCANE_AGENT_UNAVAILABLE"
+            assert "offline" in str(err).lower()
+        finally:
+            state.images_503 = False
+            state.vuln_summaries_post_only = False
+            state.critical_cves = 0
         patch_res = client.patch_agent_vulnerabilities("agent-105", initiator="admin")
         assert patch_res["bulk_patched"] is True
         assert patch_res["status"] == "success"
