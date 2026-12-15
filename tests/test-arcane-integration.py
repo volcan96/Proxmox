@@ -59,6 +59,7 @@ class MockArcaneState:
         self.images_503 = False
         self.check_action_mode = ""  # "", "body:all", "query:full-check", "503"
         self.openapi_spec: dict | None = None
+        self.deleted_agents: list[str] = []
 
 
 def start_mock_arcane_server(state: MockArcaneState):
@@ -287,6 +288,20 @@ def start_mock_arcane_server(state: MockArcaneState):
             else:
                 self._send(404, {"error": f"not found: {path}"})
 
+        def do_DELETE(self):  # noqa: N802
+            if not self._check_auth():
+                return
+            path = urlsplit(self.path).path
+            state.calls.append(("DELETE", path, dict(self.headers)))
+            prefix = "/api/environments" if state.legacy_environments_only else "/api/agents"
+            if path.startswith(f"{prefix}/"):
+                aid = path[len(f"{prefix}/"):]
+                state.deleted_agents.append(aid)
+                state.extra_agents = [a for a in state.extra_agents if str(a.get("id") or "") != aid]
+                self._send(200, {"data": {"deleted": True, "id": aid}})
+                return
+            self._send(404, {"error": f"not found: {path}"})
+
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -406,6 +421,8 @@ def test_strict_route_allowlist():
     assert arcane.is_allowed_request("POST", "/api/agents")
     assert arcane.is_allowed_request("POST", "/api/agents/agent-109/deployment")
     assert arcane.is_allowed_request("GET", "/api/openapi.json")
+    assert arcane.is_allowed_request("DELETE", "/api/agents/agent-105")
+    assert arcane.is_allowed_request("DELETE", "/api/environments/agent-105")
 
     # Blocked dangerous / non-allowlisted routes
     for method, path in (
@@ -414,7 +431,12 @@ def test_strict_route_allowlist():
         ("GET", "/api/agents/agent-105/terminal"),
         ("GET", "/api/users"),
         ("POST", "/api/api-keys"),
-        ("DELETE", "/api/agents/agent-105"),
+        ("DELETE", "/api/agents/0"),
+        ("DELETE", "/api/environments/0"),
+        ("DELETE", "/api/agents/agent-105/containers/c1"),
+        ("DELETE", "/api/users"),
+        ("DELETE", "/api/api-keys/1"),
+        ("DELETE", "/api/agents/agent-105?force=1"),
         ("GET", "/api/agents/../users"),
         ("GET", "/api/agents?all=1"),
         ("GET", "/api/agents/agent-105/images/updates/check?action=all"),
@@ -1182,6 +1204,61 @@ def test_arcane_v33_action_update_check_openapi_and_503():
         srv.server_close()
 
 
+def test_remove_offline_arcane_agent():
+    state = MockArcaneState()
+    state.extra_agents = [
+        {"id": "stale-dup-1", "name": "docker-arr", "hostname": "docker-arr", "status": "offline"},
+    ]
+    srv, base_url = start_mock_arcane_server(state)
+    try:
+        arcane.invalidate_cache()
+        client = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
+        with tempfile.TemporaryDirectory() as tmp:
+            conf_file = Path(tmp) / "arcane.conf"
+            arcane.save_config(conf_file, {
+                "enabled": True,
+                "url": base_url,
+                "api_key": state.expected_key,
+                "verify_tls": True,
+                "mappings": [
+                    {"target_id": "105", "agent_id": "agent-105", "update_with_guest": True},
+                    {"target_id": "106", "agent_id": "stale-dup-1", "project_backup": True},
+                ],
+            })
+
+            # 1. Local agent "0" is strictly protected
+            try:
+                client.delete_offline_agent("0", config_path=conf_file, initiator="admin")
+                raise AssertionError("Must refuse deleting local agent 0")
+            except arcane.ArcaneAPIError as err:
+                assert err.code == "ARCANE_LOCAL_AGENT_PROTECTED"
+
+            # 2. Online remote agent is refused (409)
+            try:
+                client.delete_offline_agent("agent-105", config_path=conf_file, initiator="admin")
+                raise AssertionError("Must refuse deleting online agent")
+            except arcane.ArcaneAPIError as err:
+                assert err.code == "ARCANE_AGENT_ONLINE"
+                assert err.status_code == 409
+
+            # 3. Offline remote agent is deleted cleanly + PorkMox mapping cleaned up
+            res = client.delete_offline_agent("stale-dup-1", config_path=conf_file, initiator="admin")
+            assert res["ok"] is True
+            assert res["removed_from_arcane"] is True
+            assert res["removed_mappings"] == ["106"]
+            assert "stale-dup-1" in state.deleted_agents
+
+            reloaded = arcane.load_config(conf_file)
+            assert reloaded["mappings"] == {"105": "agent-105"}
+            assert reloaded["target_options"]["105"]["update_with_guest"] is True
+            assert "106" not in reloaded["target_options"]
+            assert "arcane-remove-offline" in server_mod.PAGE
+            assert "data-ag-remove" in server_mod.PAGE
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -1192,4 +1269,5 @@ if __name__ == "__main__":
     test_http400_check_fallback_scan_patch_and_job_manager()
     test_phase4_agent_enrollment_and_redaction()
     test_arcane_v33_action_update_check_openapi_and_503()
+    test_remove_offline_arcane_agent()
     print("OK: all Arcane integration tests passed")

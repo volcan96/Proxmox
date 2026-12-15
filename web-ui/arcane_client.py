@@ -82,6 +82,7 @@ PHASE_PERMISSIONS = {
     ],
     "phase4_enrollment": [
         "agents:create",
+        "agents:delete",
         "enrollment-tokens:create",
         "environments:pair",
     ],
@@ -147,6 +148,13 @@ ALLOWED_POST_PATTERNS = (
 ALLOWED_POST_QUERY_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check\?{_CHECK_ACTION_QS}$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check\?{_CHECK_ACTION_QS}$"),
+)
+
+# Strictly limited to removing a non-local remote agent (never local agent "0",
+# containers, volumes, users, or API keys).
+_REMOTE_AGENT_ID = r"(?!0$)[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
+ALLOWED_DELETE_PATTERNS = (
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_REMOTE_AGENT_ID})$"),
 )
 
 
@@ -569,6 +577,8 @@ def is_allowed_request(method: str, path: str) -> bool:
         return any(pattern.fullmatch(path) for pattern in ALLOWED_GET_PATTERNS)
     if upper == "POST":
         return any(pattern.fullmatch(path) for pattern in ALLOWED_POST_PATTERNS)
+    if upper == "DELETE":
+        return any(pattern.fullmatch(path) for pattern in ALLOWED_DELETE_PATTERNS)
     return False
 
 
@@ -1012,13 +1022,14 @@ class ArcaneClient:
             "User-Agent": "PorkMox-Updater/ArcaneClient",
         }
         encoded_body = None
-        if upper == "POST":
-            headers["Content-Type"] = "application/json"
+        if upper in ("POST", "DELETE"):
             headers["X-Arcane-Update-Initiator"] = "porkmox"
             if initiator:
                 headers["X-Arcane-Update-Initiator-User"] = re.sub(r"[\r\n]+", "", str(initiator))[:80]
             if job_unit:
                 headers["X-Arcane-Update-Initiator-Job"] = re.sub(r"[\r\n]+", "", str(job_unit))[:128]
+        if upper == "POST":
+            headers["Content-Type"] = "application/json"
             encoded_body = json.dumps(body if body is not None else {}).encode("utf-8")
 
         req = Request(f"{self.base_url}{path}", data=encoded_body, headers=headers, method=upper)
@@ -1428,6 +1439,125 @@ class ArcaneClient:
             "agent_name": clean_name,
             "endpoint": endpoint_used,
             "manager_url": manager_url or self.base_url,
+        }
+
+    def delete_offline_agent(
+        self,
+        agent_id: str,
+        *,
+        config_path: Path | str | None = None,
+        initiator: str = "porkmox",
+    ) -> dict[str, Any]:
+        """Remove a stale/offline remote agent from Arcane Manager and clean up PorkMox mappings.
+
+        Refuses to delete the local Arcane Manager agent (``0``) or any agent that is
+        currently online and reachable.
+        """
+        aid = validate_agent_id(agent_id)
+        if aid == "0":
+            raise ArcaneAPIError(
+                "The local Arcane Manager agent (0) cannot be removed.",
+                status_code=400,
+                code="ARCANE_LOCAL_AGENT_PROTECTED",
+            )
+
+        agents = self.list_agents(force=True)
+        matched = next(
+            (item for item in agents if isinstance(item, dict) and str(item.get("id") or "").strip() == aid),
+            None,
+        )
+        agent_name = str((matched or {}).get("name") or (matched or {}).get("hostname") or aid)
+
+        if matched is not None:
+            raw_status = str(matched.get("status") or ("online" if matched.get("online") else "offline")).strip().lower()
+            if raw_status in {"online", "connected", "healthy", "up", "active"}:
+                # Confirm whether the agent is genuinely reachable before refusing
+                still_reachable = True
+                try:
+                    self.request("GET", self._agent_path(aid, "system/health"), use_cache=False)
+                except ArcaneAPIError as probe_err:
+                    if probe_err.code == "ARCANE_AGENT_UNAVAILABLE" or probe_err.status_code == 503:
+                        still_reachable = False
+                    elif probe_err.status_code in (404, 405):
+                        try:
+                            self.request("GET", self._agent_path(aid, "images"), use_cache=False)
+                        except ArcaneAPIError as img_err:
+                            if img_err.code == "ARCANE_AGENT_UNAVAILABLE" or img_err.status_code == 503:
+                                still_reachable = False
+                if still_reachable:
+                    raise ArcaneAPIError(
+                        f"Refused to remove agent '{agent_name}' ({aid}) because it is currently online. "
+                        "Stop or disconnect the arcane-agent container on that host first.",
+                        status_code=409,
+                        code="ARCANE_AGENT_ONLINE",
+                    )
+
+        removed_from_arcane = False
+        if matched is not None:
+            prefixes = [self._resource_prefix]
+            other = "environments" if self._resource_prefix == "agents" else "agents"
+            prefixes.append(other)
+            last_err: ArcaneAPIError | None = None
+            for prefix in prefixes:
+                del_path = f"/api/{prefix}/{aid}"
+                try:
+                    self.request("DELETE", del_path, initiator=initiator)
+                    removed_from_arcane = True
+                    last_err = None
+                    break
+                except ArcaneAPIError as error:
+                    last_err = error
+                    if error.code == "ARCANE_AUTH_FAILED":
+                        raise ArcaneAPIError(
+                            f"{error} Ensure your Arcane API key includes the 'agents:delete' permission.",
+                            status_code=error.status_code,
+                            code="ARCANE_AUTH_FAILED",
+                        ) from error
+                    if error.status_code in (404, 405):
+                        continue
+                    raise
+            if not removed_from_arcane and last_err is not None and last_err.status_code != 404:
+                raise last_err
+
+        removed_mappings: list[str] = []
+        if config_path is not None:
+            conf_path = Path(config_path)
+            if conf_path.exists():
+                cfg = load_config(conf_path)
+                mappings = dict(cfg.get("mappings") or {})
+                target_options = dict(cfg.get("target_options") or {})
+                remaining_entries: list[dict[str, Any]] = []
+                for tid, mapped_aid in sorted(mappings.items()):
+                    if str(mapped_aid).strip() == aid:
+                        removed_mappings.append(tid)
+                        continue
+                    opts = dict(target_options.get(tid) or {})
+                    entry: dict[str, Any] = {"target_id": tid, "agent_id": mapped_aid}
+                    if "update_with_guest" in opts:
+                        entry["update_with_guest"] = bool(opts["update_with_guest"])
+                    if "project_backup" in opts:
+                        entry["project_backup"] = bool(opts["project_backup"])
+                    if opts.get("agent_name"):
+                        entry["agent_name"] = str(opts["agent_name"])
+                    remaining_entries.append(entry)
+                if removed_mappings:
+                    save_config(conf_path, {"mappings": remaining_entries})
+
+        invalidate_cache()
+        parts: list[str] = []
+        if removed_from_arcane:
+            parts.append(f"Removed offline agent '{agent_name}' ({aid}) from Arcane Manager")
+        else:
+            parts.append(f"Agent '{agent_name}' ({aid}) was already absent from Arcane Manager")
+        if removed_mappings:
+            parts.append(f"cleaned up {len(removed_mappings)} PorkMox mapping(s)")
+        return {
+            "ok": True,
+            "agent_id": aid,
+            "agent_name": agent_name,
+            "removed_from_arcane": removed_from_arcane,
+            "removed_mappings": removed_mappings,
+            "message": "; ".join(parts) + ".",
         }
 
     def _raise_if_agent_unavailable(self, aid: str, error: ArcaneAPIError) -> None:
