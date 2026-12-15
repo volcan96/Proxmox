@@ -1208,6 +1208,7 @@ def test_remove_offline_arcane_agent():
     state = MockArcaneState()
     state.extra_agents = [
         {"id": "stale-dup-1", "name": "docker-arr", "hostname": "docker-arr", "status": "offline"},
+        {"id": "stale-pending-2", "name": "docker-arr", "hostname": "docker-arr", "status": "pending"},
     ]
     srv, base_url = start_mock_arcane_server(state)
     try:
@@ -1226,22 +1227,29 @@ def test_remove_offline_arcane_agent():
                 ],
             })
 
-            # 1. Local agent "0" is strictly protected
-            try:
-                client.delete_offline_agent("0", config_path=conf_file, initiator="admin")
-                raise AssertionError("Must refuse deleting local agent 0")
-            except arcane.ArcaneAPIError as err:
-                assert err.code == "ARCANE_LOCAL_AGENT_PROTECTED"
+            # 1. Local agent "0" is strictly protected even with allow_online=True
+            for allow_online in (False, True):
+                try:
+                    client.delete_offline_agent("0", allow_online=allow_online, config_path=conf_file, initiator="admin")
+                    raise AssertionError("Must refuse deleting local agent 0")
+                except arcane.ArcaneAPIError as err:
+                    assert err.code == "ARCANE_LOCAL_AGENT_PROTECTED"
 
-            # 2. Online remote agent is refused (409)
+            # 2. Online remote agent is refused (409) by default (allow_online=False)
             try:
                 client.delete_offline_agent("agent-105", config_path=conf_file, initiator="admin")
-                raise AssertionError("Must refuse deleting online agent")
+                raise AssertionError("Must refuse deleting online agent when allow_online=False")
             except arcane.ArcaneAPIError as err:
                 assert err.code == "ARCANE_AGENT_ONLINE"
                 assert err.status_code == 409
 
-            # 3. Offline remote agent is deleted cleanly + PorkMox mapping cleaned up
+            # 3. Pending remote agent is deleted cleanly even with allow_online=False
+            res_pending = client.delete_offline_agent("stale-pending-2", config_path=conf_file, initiator="admin")
+            assert res_pending["ok"] is True
+            assert res_pending["removed_from_arcane"] is True
+            assert "stale-pending-2" in state.deleted_agents
+
+            # 4. Offline remote agent is deleted cleanly + PorkMox mapping cleaned up
             res = client.delete_offline_agent("stale-dup-1", config_path=conf_file, initiator="admin")
             assert res["ok"] is True
             assert res["removed_from_arcane"] is True
@@ -1252,8 +1260,23 @@ def test_remove_offline_arcane_agent():
             assert reloaded["mappings"] == {"105": "agent-105"}
             assert reloaded["target_options"]["105"]["update_with_guest"] is True
             assert "106" not in reloaded["target_options"]
-            assert "arcane-remove-offline" in server_mod.PAGE
+
+            # 5. Online remote agent IS deleted when allow_online=True (explicit user confirmation)
+            res_online = client.delete_offline_agent("agent-105", allow_online=True, config_path=conf_file, initiator="admin")
+            assert res_online["ok"] is True
+            assert res_online["removed_from_arcane"] is True
+            assert res_online["removed_mappings"] == ["105"]
+            assert "agent-105" in state.deleted_agents
+            assert arcane.load_config(conf_file)["mappings"] == {}
+
+            # 6. UI has always-visible toolbar Remove agent button + card remove + clean card/container layout classes
+            assert 'id="arcane-bulk-remove" class="danger"' in server_mod.PAGE
+            assert 'id="arcane-bulk-remove" class="danger" hidden' not in server_mod.PAGE
             assert "data-ag-remove" in server_mod.PAGE
+            assert "arcane-agent-card-top" in server_mod.PAGE
+            assert "arcane-pve-chip" in server_mod.PAGE
+            assert "arcane-id-chip" in server_mod.PAGE
+            assert "arcane-container-info" in server_mod.PAGE
     finally:
         srv.shutdown()
         srv.server_close()

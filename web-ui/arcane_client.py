@@ -1445,13 +1445,15 @@ class ArcaneClient:
         self,
         agent_id: str,
         *,
+        allow_online: bool = False,
         config_path: Path | str | None = None,
         initiator: str = "porkmox",
     ) -> dict[str, Any]:
-        """Remove a stale/offline remote agent from Arcane Manager and clean up PorkMox mappings.
+        """Remove a remote agent from Arcane Manager and clean up PorkMox mappings.
 
-        Refuses to delete the local Arcane Manager agent (``0``) or any agent that is
-        currently online and reachable.
+        Refuses to delete the local Arcane Manager agent (``0``). By default also
+        refuses to delete an agent that is currently online unless ``allow_online=True``
+        is explicitly supplied after user confirmation.
         """
         aid = validate_agent_id(agent_id)
         if aid == "0":
@@ -1468,7 +1470,7 @@ class ArcaneClient:
         )
         agent_name = str((matched or {}).get("name") or (matched or {}).get("hostname") or aid)
 
-        if matched is not None:
+        if matched is not None and not allow_online:
             raw_status = str(matched.get("status") or ("online" if matched.get("online") else "offline")).strip().lower()
             if raw_status in {"online", "connected", "healthy", "up", "active"}:
                 # Confirm whether the agent is genuinely reachable before refusing
@@ -1487,7 +1489,7 @@ class ArcaneClient:
                 if still_reachable:
                     raise ArcaneAPIError(
                         f"Refused to remove agent '{agent_name}' ({aid}) because it is currently online. "
-                        "Stop or disconnect the arcane-agent container on that host first.",
+                        "Pass allow_online=true after confirming or stop the arcane-agent container first.",
                         status_code=409,
                         code="ARCANE_AGENT_ONLINE",
                     )
@@ -1546,7 +1548,7 @@ class ArcaneClient:
         invalidate_cache()
         parts: list[str] = []
         if removed_from_arcane:
-            parts.append(f"Removed offline agent '{agent_name}' ({aid}) from Arcane Manager")
+            parts.append(f"Removed Arcane agent '{agent_name}' ({aid}) from Arcane Manager")
         else:
             parts.append(f"Agent '{agent_name}' ({aid}) was already absent from Arcane Manager")
         if removed_mappings:
@@ -2593,9 +2595,10 @@ class ArcaneClient:
             agents_list.append(snap)
 
             st = str(snap.get("status") or "").lower()
-            if st == "online":
+            is_online = st in {"online", "connected", "healthy", "up", "active"}
+            if is_online:
                 online_count += 1
-            elif st == "offline":
+            else:
                 offline_count += 1
             c_run = int(snap.get("containers_running") or 0)
             c_tot = int(snap.get("containers_total") or 0)
@@ -2607,7 +2610,7 @@ class ArcaneClient:
             total_updates += upd
             total_critical += crit
             total_high += high
-            if st == "offline" or upd > 0 or crit > 0 or high > 0 or snap.get("error"):
+            if (not is_online) or upd > 0 or crit > 0 or high > 0 or snap.get("error"):
                 attention_count += 1
 
         agents_list.sort(key=lambda item: (
