@@ -57,6 +57,8 @@ class MockArcaneState:
         self.issued_token = "arc_etkn_supersecret_enroll_987654321"
         self.vuln_summaries_post_only = False
         self.images_503 = False
+        self.check_action_mode = ""  # "", "body:all", "query:full-check", "503"
+        self.openapi_spec: dict | None = None
 
 
 def start_mock_arcane_server(state: MockArcaneState):
@@ -107,6 +109,8 @@ def start_mock_arcane_server(state: MockArcaneState):
                 })
             elif path == "/api/roles/permissions":
                 self._send(200, {"data": ["agents:read", "updater:run", "vulnerabilities:scan"]})
+            elif path == "/api/openapi.json" and state.openapi_spec is not None:
+                self._send(200, state.openapi_spec)
             elif path == f"{prefix}/agent-105/containers":
                 self._send(200, {
                     "data": [
@@ -187,24 +191,47 @@ def start_mock_arcane_server(state: MockArcaneState):
                 body_json = json.loads(raw_body.decode("utf-8")) if raw_body else {}
             except Exception:
                 body_json = {}
-            path = urlsplit(self.path).path
-            state.calls.append(("POST", path, dict(self.headers)))
+            parsed_req = urlsplit(self.path)
+            path = parsed_req.path
+            query = parsed_req.query
+            state.calls.append(("POST", self.path, dict(self.headers)))
             if path.endswith("/images/updates/check-all"):
-                state.check_payloads.append((path, body_json))
-                if state.disable_check_all:
+                state.check_payloads.append((self.path, body_json))
+                if state.check_action_mode == "503":
+                    self._send(503, {"error": "agent offline"})
+                elif state.disable_check_all or state.check_action_mode:
                     self._send(404, {"error": "check-all disabled in test"})
                 else:
                     self._send(200, {"data": {"checked": True, "updatesAvailable": state.updates_available}})
             elif path.endswith("/images/updates/check-batch"):
-                state.check_payloads.append((path, body_json))
+                state.check_payloads.append((self.path, body_json))
+                if state.check_action_mode:
+                    self._send(404, {"error": "check-batch disabled in test"})
+                    return
                 refs = body_json.get("imageRefs") if isinstance(body_json, dict) else None
                 if isinstance(refs, list) and refs:
                     self._send(200, {"data": {"checked": len(refs)}})
                 else:
                     self._send(400, {"error": "imageRefs is required"})
             elif path.endswith("/images/updates/check"):
-                state.check_payloads.append((path, body_json))
-                if state.strict_check_requires_image_ref and not (isinstance(body_json, dict) and body_json.get("imageRef")):
+                state.check_payloads.append((self.path, body_json))
+                if state.check_action_mode == "503":
+                    self._send(503, {"error": "agent offline"})
+                elif state.check_action_mode.startswith("body:"):
+                    expected_act = state.check_action_mode.split(":", 1)[1]
+                    got_act = str(body_json.get("action") or "") if isinstance(body_json, dict) else ""
+                    if got_act == expected_act:
+                        self._send(200, {"data": {"checked": True, "updatesAvailable": state.updates_available}})
+                    else:
+                        self._send(400, {"error": f"invalid action: {got_act}"})
+                elif state.check_action_mode.startswith("query:"):
+                    expected_act = state.check_action_mode.split(":", 1)[1]
+                    got_act = query.split("action=", 1)[1].split("&", 1)[0] if "action=" in query else ""
+                    if got_act == expected_act:
+                        self._send(200, {"data": {"checked": True, "updatesAvailable": state.updates_available}})
+                    else:
+                        self._send(400, {"error": f"invalid action: {got_act}"})
+                elif state.strict_check_requires_image_ref and not (isinstance(body_json, dict) and body_json.get("imageRef")):
                     self._send(400, {"error": "imageRef is required"})
                 else:
                     self._send(200, {"data": {"checked": True, "updatesAvailable": state.updates_available}})
@@ -366,6 +393,8 @@ def test_strict_route_allowlist():
     assert arcane.is_allowed_request("GET", "/api/agents/agent-105/containers")
     assert arcane.is_allowed_request("GET", "/api/agents/0/images/vulnerabilities/summaries")
     assert arcane.is_allowed_request("POST", "/api/agents/agent-105/images/updates/check")
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/images/updates/check?action=all")
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/images/updates/check/sha256%3Aabc")
     assert arcane.is_allowed_request("POST", "/api/agents/agent-105/updater/run")
     assert arcane.is_allowed_request("POST", "/api/agents/agent-105/projects/proj-1/backups")
     assert arcane.is_allowed_request("POST", "/api/agents/agent-105/images/sha256%3Aabc/vulnerabilities/scan")
@@ -385,6 +414,9 @@ def test_strict_route_allowlist():
         ("DELETE", "/api/agents/agent-105"),
         ("GET", "/api/agents/../users"),
         ("GET", "/api/agents?all=1"),
+        ("GET", "/api/agents/agent-105/images/updates/check?action=all"),
+        ("POST", "/api/agents/agent-105/images/updates/check?foo=bar"),
+        ("POST", "/api/agents/agent-105/images/updates/check?action=all&x=1"),
         ("POST", "/api/agents/agent-105/containers"),
     ):
         assert not arcane.is_allowed_request(method, path), f"Must reject {method} {path}"
@@ -1069,6 +1101,67 @@ def test_phase4_agent_enrollment_and_redaction():
         srv.server_close()
 
 
+def test_arcane_v33_action_update_check_openapi_and_503():
+    state = MockArcaneState()
+    state.check_action_mode = "body:all"
+    srv, base_url = start_mock_arcane_server(state)
+    try:
+        # 1. Arcane v3.3.x returning `invalid action: ` when action is missing -> resolved via {"action": "all"} and cached
+        arcane.invalidate_cache()
+        client = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
+        res1 = client.check_agent_updates("agent-105", initiator="admin")
+        assert res1["available"] == 2
+        assert any(
+            p.endswith("/images/updates/check") and body.get("action") == "all"
+            for p, body in state.check_payloads
+        )
+        # Second agent reuses cached strategy in exactly 1 POST request (zero wasted 400/404s)
+        state.check_payloads.clear()
+        res2 = client.check_agent_updates("0", initiator="admin")
+        assert res2["available"] == 0
+        assert len(state.check_payloads) == 1
+        assert state.check_payloads[0][0].endswith("/0/images/updates/check")
+        assert state.check_payloads[0][1] == {"action": "all"}
+
+        # 2. OpenAPI-discovered query-param action selector (?action=full-check)
+        arcane.invalidate_cache()
+        state.check_payloads.clear()
+        state.check_action_mode = "query:full-check"
+        state.openapi_spec = {
+            "openapi": "3.1.0",
+            "paths": {
+                "/api/agents/{id}/images/updates/check": {
+                    "post": {
+                        "parameters": [
+                            {
+                                "name": "action",
+                                "in": "query",
+                                "schema": {"type": "string", "enum": ["full-check", "single"]},
+                            }
+                        ],
+                    }
+                }
+            },
+        }
+        client2 = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
+        res3 = client2.check_agent_updates("agent-105", initiator="admin")
+        assert res3["available"] == 2
+        assert state.check_payloads[0][0].endswith("/images/updates/check?action=full-check")
+
+        # 3. HTTP 503 offline agent surfaces clean ARCANE_AGENT_UNAVAILABLE error
+        state.check_action_mode = "503"
+        client3 = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
+        try:
+            client3.check_agent_updates("agent-105", initiator="admin")
+            raise AssertionError("Expected ARCANE_AGENT_UNAVAILABLE on HTTP 503")
+        except arcane.ArcaneAPIError as err:
+            assert err.code == "ARCANE_AGENT_UNAVAILABLE"
+            assert "offline" in str(err).lower()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -1078,4 +1171,5 @@ if __name__ == "__main__":
     test_server_api_v1_diagnostics_and_ui_js()
     test_http400_check_fallback_scan_patch_and_job_manager()
     test_phase4_agent_enrollment_and_redaction()
+    test_arcane_v33_action_update_check_openapi_and_503()
     print("OK: all Arcane integration tests passed")

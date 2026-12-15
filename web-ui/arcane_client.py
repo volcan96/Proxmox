@@ -116,6 +116,8 @@ ALLOWED_GET_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/all$"),
 )
 
+_CHECK_ACTION_QS = r"action=[A-Za-z][A-Za-z0-9_-]{0,31}"
+
 ALLOWED_POST_PATTERNS = (
     re.compile(r"^/api/enrollment-tokens$"),
     re.compile(rf"^/api/{_AGENT_SEG}$"),
@@ -126,9 +128,12 @@ ALLOWED_POST_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check-all$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check-batch$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check-all$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/vulnerabilities/summaries$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/run$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/backups$"),
@@ -137,6 +142,11 @@ ALLOWED_POST_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/patch$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})/vulnerabilities/patch$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})/patch$"),
+)
+
+ALLOWED_POST_QUERY_PATTERNS = (
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check\?{_CHECK_ACTION_QS}$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check\?{_CHECK_ACTION_QS}$"),
 )
 
 
@@ -548,9 +558,13 @@ def is_allowed_request(method: str, path: str) -> bool:
     """Enforce the strict server-side allowlist of Arcane methods and paths."""
     if not isinstance(method, str) or not isinstance(path, str):
         return False
-    if "?" in path or "#" in path or ".." in path or "\\" in path or "\n" in path or "\r" in path:
+    if "#" in path or ".." in path or "\\" in path or "\n" in path or "\r" in path:
         return False
     upper = method.upper()
+    if "?" in path:
+        if upper == "POST":
+            return any(pattern.fullmatch(path) for pattern in ALLOWED_POST_QUERY_PATTERNS)
+        return False
     if upper == "GET":
         return any(pattern.fullmatch(path) for pattern in ALLOWED_GET_PATTERNS)
     if upper == "POST":
@@ -824,6 +838,8 @@ class ArcaneClient:
         self.cache_ttl = max(MIN_CACHE_TTL_SECONDS, min(MAX_CACHE_TTL_SECONDS, float(cache_ttl)))
         self._resource_prefix = "agents"
         self._vuln_summary_suffix: str | None = None
+        self._update_check_strategy: dict[str, Any] | None = None
+        self._openapi_update_check: dict[str, Any] | None = None
         parsed = urlsplit(self.base_url)
         self._origin = (parsed.scheme.lower(), parsed.netloc.lower())
         if opener is not None:
@@ -1293,6 +1309,143 @@ class ArcaneClient:
             "manager_url": manager_url or self.base_url,
         }
 
+    def _raise_if_agent_unavailable(self, aid: str, error: ArcaneAPIError) -> None:
+        if error.status_code == 503:
+            raise ArcaneAPIError(
+                f"Arcane agent {aid} is currently unreachable or offline (HTTP 503 from Arcane Manager). "
+                "Verify that the arcane-agent container and Docker daemon are running on that host.",
+                status_code=503,
+                code="ARCANE_AGENT_UNAVAILABLE",
+            ) from error
+
+    def _inspect_openapi_update_check(self) -> dict[str, Any]:
+        """Inspect cached ``/api/openapi.json`` (if exposed) for image update check contracts."""
+        if self._openapi_update_check is not None:
+            return self._openapi_update_check
+        info: dict[str, Any] = {
+            "query_actions": [],
+            "body_actions": [],
+            "body_props": [],
+            "bulk_suffixes": [],
+            "summary": "",
+        }
+        try:
+            spec = self.request("GET", "/api/openapi.json", use_cache=True)
+        except ArcaneAPIError:
+            self._openapi_update_check = info
+            return info
+        if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+            self._openapi_update_check = info
+            return info
+
+        components = spec.get("components") if isinstance(spec.get("components"), dict) else {}
+        schemas = components.get("schemas") if isinstance(components.get("schemas"), dict) else {}
+
+        def _resolve(node: Any, depth: int = 0) -> dict[str, Any]:
+            if depth > 6 or not isinstance(node, dict):
+                return {}
+            out: dict[str, Any] = {}
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+                target = schemas.get(ref.split("/")[-1])
+                if isinstance(target, dict):
+                    out.update(_resolve(target, depth + 1))
+            for k, v in node.items():
+                if k != "$ref":
+                    out[k] = v
+            merged_props: dict[str, Any] = {}
+            if isinstance(out.get("properties"), dict):
+                merged_props.update(out["properties"])
+            for combiner in ("allOf", "oneOf", "anyOf"):
+                items = out.get(combiner)
+                if isinstance(items, list):
+                    for item in items:
+                        sub = _resolve(item, depth + 1)
+                        if isinstance(sub.get("properties"), dict):
+                            merged_props.update(sub["properties"])
+            if merged_props:
+                out["properties"] = merged_props
+            return out
+
+        def _extract_action_vals(schema_node: Any) -> list[str]:
+            resolved = _resolve(schema_node)
+            vals: list[str] = []
+
+            def _add(raw: Any) -> None:
+                text = str(raw or "").strip()
+                if text and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", text) and text not in vals:
+                    vals.append(text)
+
+            for raw in resolved.get("enum") or []:
+                _add(raw)
+            if resolved.get("const") is not None:
+                _add(resolved.get("const"))
+            for combiner in ("oneOf", "anyOf"):
+                items = resolved.get(combiner)
+                if isinstance(items, list):
+                    for item in items:
+                        for v in _extract_action_vals(item):
+                            _add(v)
+            for ex in resolved.get("examples") or []:
+                _add(ex)
+            if resolved.get("default") is not None:
+                _add(resolved.get("default"))
+            return vals
+
+        summary_parts: list[str] = []
+        for raw_path, ops in spec["paths"].items():
+            if not isinstance(ops, dict):
+                continue
+            path_str = str(raw_path)
+            low = path_str.lower()
+            if not any(tok in low for tok in ("updates/check", "image-updates/check", "updater/check")):
+                continue
+            post_op = ops.get("post")
+            if not isinstance(post_op, dict):
+                continue
+            m_suffix = re.match(r"^/api/(?:agents|environments)/\{[^}]+\}/(.+)$", path_str)
+            if m_suffix:
+                suffix = m_suffix.group(1)
+                if "{" not in suffix and suffix not in info["bulk_suffixes"]:
+                    info["bulk_suffixes"].append(suffix)
+            op_notes: list[str] = []
+            for param in post_op.get("parameters") or []:
+                if not isinstance(param, dict):
+                    continue
+                if param.get("in") == "query" and str(param.get("name") or "").lower() == "action":
+                    q_vals = _extract_action_vals(param.get("schema") or {})
+                    for v in q_vals:
+                        if v not in info["query_actions"]:
+                            info["query_actions"].append(v)
+                    op_notes.append(f"query action={q_vals}" if q_vals else "query action")
+            req_body = post_op.get("requestBody")
+            if isinstance(req_body, dict):
+                content = req_body.get("content")
+                if isinstance(content, dict):
+                    app_json = content.get("application/json") or next(iter(content.values()), None)
+                    if isinstance(app_json, dict) and isinstance(app_json.get("schema"), dict):
+                        body_schema = _resolve(app_json["schema"])
+                        props = body_schema.get("properties")
+                        if isinstance(props, dict):
+                            for prop_name, prop_schema in props.items():
+                                pname = str(prop_name)
+                                if pname not in info["body_props"]:
+                                    info["body_props"].append(pname)
+                                if pname.lower() == "action":
+                                    b_vals = _extract_action_vals(prop_schema)
+                                    for v in b_vals:
+                                        if v not in info["body_actions"]:
+                                            info["body_actions"].append(v)
+                            op_notes.append(f"body props={sorted(str(k) for k in props.keys())[:8]}")
+                            if info["body_actions"]:
+                                op_notes.append(f"body action={info['body_actions']}")
+            note_str = f" ({'; '.join(op_notes)})" if op_notes else ""
+            summary_parts.append(f"POST {path_str}{note_str}")
+
+        info["summary"] = "; ".join(summary_parts[:4])
+        self._openapi_update_check = info
+        return info
+
     def check_agent_updates(
         self,
         agent_id: str,
@@ -1303,11 +1456,12 @@ class ArcaneClient:
     ) -> dict[str, Any]:
         """Trigger an image update check across all images on an Arcane agent.
 
-        Arcane v3.x uses ``POST /images/updates/check-all`` for bulk checks while
-        ``POST /images/updates/check`` requires ``{"imageRef": "..."}`` (returning
-        HTTP 400 when called with ``{}``). This method probes ``check-all`` first
-        and gracefully falls back to ``check-batch`` / per-image ``check`` or
-        legacy ``image-updates/check-all``.
+        Supports Arcane v3.3+ action-based ``POST /images/updates/check`` (both
+        JSON body ``{"action": ...}`` and query ``?action=...`` discovered from
+        ``/api/openapi.json`` or probed automatically), v3.0–v3.2 ``check-all``
+        / ``check-batch`` / per-image ``check`` endpoints, and legacy
+        ``image-updates/check*`` routes. Caches the winning strategy across
+        agents and converts HTTP 503 into ``ARCANE_AGENT_UNAVAILABLE``.
         """
         aid = validate_agent_id(agent_id)
         log = log_fn or (lambda _msg: None)
@@ -1318,48 +1472,61 @@ class ArcaneClient:
 
         checked_ok = False
         last_error: ArcaneAPIError | None = None
+        last_check_payload: Any = None
 
-        # 1. Preferred Arcane v3.x bulk check endpoint
-        for bulk_suffix in ("images/updates/check-all", "images/updates/check", "image-updates/check-all"):
+        def _try_post(suffix: str, body: dict[str, Any]) -> tuple[bool, Any, ArcaneAPIError | None]:
+            path = self._agent_path(aid, suffix)
+            if not is_allowed_request("POST", path):
+                return False, None, None
             try:
-                self.request(
+                res = self.request(
                     "POST",
-                    self._agent_path(aid, bulk_suffix),
-                    {},
+                    path,
+                    body,
                     initiator=initiator,
                     job_unit=job_unit,
                 )
-                checked_ok = True
-                log(f"[Arcane] Triggered bulk image update check ({bulk_suffix}) on agent {aid}.")
-                break
+                return True, res, None
             except ArcaneAPIError as error:
-                last_error = error
                 if error.code == "ARCANE_AUTH_FAILED":
                     raise
+                self._raise_if_agent_unavailable(aid, error)
                 if error.status_code in (400, 404, 405, 422):
-                    continue
+                    return False, None, error
                 raise
 
-        # 2. Fallback when /check requires imageRef or check-batch expects imageRefs
-        if not checked_ok:
-            images = _extract_list(
-                self.request("GET", self._agent_path(aid, "images"), use_cache=False),
-                ("images", "items"),
-            )
+        def _list_agent_image_entries() -> tuple[list[str], list[str], list[tuple[str, str]]]:
+            try:
+                images_payload = self.request("GET", self._agent_path(aid, "images"), use_cache=False)
+            except ArcaneAPIError as error:
+                if error.code == "ARCANE_AUTH_FAILED":
+                    raise
+                self._raise_if_agent_unavailable(aid, error)
+                raise
+            images = _extract_list(images_payload, ("images", "items"))
             refs: list[str] = []
             seen_refs: set[str] = set()
+            image_ids: list[str] = []
+            seen_ids: set[str] = set()
+            entries: list[tuple[str, str]] = []
             for img in images:
                 if not isinstance(img, dict):
                     continue
+                img_id = str(img.get("id") or img.get("imageId") or img.get("Id") or "").strip()
+                if img_id and img_id not in seen_ids:
+                    seen_ids.add(img_id)
+                    image_ids.append(img_id)
                 repo_tags = img.get("repoTags") or img.get("RepoTags") or img.get("tags") or []
                 if isinstance(repo_tags, str):
                     repo_tags = [repo_tags]
+                img_refs: list[str] = []
                 for tag in repo_tags:
                     ref = str(tag or "").strip()
                     if not ref or "<none>" in ref or ref in seen_refs:
                         continue
                     seen_refs.add(ref)
                     refs.append(ref)
+                    img_refs.append(ref)
                 if not repo_tags:
                     repo = str(img.get("repository") or img.get("repo") or "").strip()
                     tag = str(img.get("tag") or "").strip()
@@ -1368,56 +1535,322 @@ class ArcaneClient:
                         if ref not in seen_refs:
                             seen_refs.add(ref)
                             refs.append(ref)
+                            img_refs.append(ref)
+                if img_refs:
+                    for ref in img_refs:
+                        entries.append((ref, img_id))
+                elif img_id:
+                    entries.append(("", img_id))
+            return refs, image_ids, entries
 
-            if refs:
-                batch_ok = False
-                try:
-                    self.request(
-                        "POST",
-                        self._agent_path(aid, "images/updates/check-batch"),
-                        {"imageRefs": refs[:100]},
-                        initiator=initiator,
-                        job_unit=job_unit,
-                    )
-                    batch_ok = True
+        def _format_strategy_label(suffix: str, body: dict[str, Any]) -> str:
+            action = body.get("action") if isinstance(body, dict) else None
+            return f"{suffix} [action={action}]" if action else suffix
+
+        def _run_per_image_mode(
+            mode: dict[str, Any],
+            entries: list[tuple[str, str]],
+        ) -> tuple[int, int, ArcaneAPIError | None, Any]:
+            checked_count = 0
+            attempted = 0
+            first_err: ArcaneAPIError | None = None
+            last_res: Any = None
+            kind = mode["per_kind"]
+            suffix_base = mode.get("suffix", "images/updates/check")
+            action_val = mode.get("action")
+            field_name = mode.get("field", "imageRef")
+            for ref, img_id in entries[:60]:
+                target_val = img_id if kind in ("path_id", "body_id") else ref
+                if not target_val:
+                    continue
+                attempted += 1
+                if kind == "path_id":
+                    suffix = f"{suffix_base}/{quote(img_id, safe='')}"
+                    body: dict[str, Any] = {}
+                else:
+                    suffix = suffix_base
+                    body = {field_name: target_val}
+                    if action_val:
+                        body["action"] = action_val
+                ok, res, err = _try_post(suffix, body)
+                if ok:
+                    checked_count += 1
+                    last_res = res
+                elif err is not None:
+                    if first_err is None:
+                        first_err = err
+                    # If the very first probe fails with invalid action/404/405, abort immediately
+                    # so we don't spam dozens of identical errors per agent.
+                    if checked_count == 0 and err.status_code in (400, 404, 405, 422):
+                        break
+                    label = ref or img_id
+                    log(f"[Arcane] Skipped image check for {label}: {err}")
+            return checked_count, attempted, first_err, last_res
+
+        # 0. Fast path: reuse cached winning strategy across multi-agent runs
+        cached_entries: tuple[list[str], list[str], list[tuple[str, str]]] | None = None
+        if self._update_check_strategy is not None:
+            strat = self._update_check_strategy
+            if strat["kind"] == "bulk":
+                ok, res, err = _try_post(strat["suffix"], dict(strat["body"]))
+                if ok:
                     checked_ok = True
-                    log(f"[Arcane] Checked {min(len(refs), 100)} image(s) via check-batch on agent {aid}.")
-                except ArcaneAPIError as error:
-                    last_error = error
-                    if error.code == "ARCANE_AUTH_FAILED":
-                        raise
-
-                if not batch_ok:
-                    checked_count = 0
-                    for ref in refs[:60]:
-                        try:
-                            self.request(
-                                "POST",
-                                self._agent_path(aid, "images/updates/check"),
-                                {"imageRef": ref},
-                                initiator=initiator,
-                                job_unit=job_unit,
-                            )
-                            checked_count += 1
-                        except ArcaneAPIError as error:
-                            last_error = error
-                            if error.code == "ARCANE_AUTH_FAILED":
-                                raise
-                            log(f"[Arcane] Skipped image check for {ref}: {error}")
-                    if checked_count > 0:
+                    last_check_payload = res
+                    log(
+                        f"[Arcane] Triggered bulk image update check "
+                        f"({_format_strategy_label(strat['suffix'], strat['body'])}) on agent {aid}."
+                    )
+                else:
+                    last_error = err or last_error
+                    self._update_check_strategy = None
+            elif strat["kind"] == "batch":
+                cached_entries = _list_agent_image_entries()
+                refs, image_ids, _entries = cached_entries
+                values = image_ids[:100] if strat["list_key"] in ("imageIds", "ids") else refs[:100]
+                if not values:
+                    checked_ok = True
+                    log(f"[Arcane] No tagged images found on agent {aid}; nothing to check.")
+                else:
+                    body = dict(strat.get("extra_body") or {})
+                    body[strat["list_key"]] = values
+                    ok, res, err = _try_post(strat["suffix"], body)
+                    if ok:
                         checked_ok = True
-                        log(f"[Arcane] Checked {checked_count}/{min(len(refs), 60)} image(s) on agent {aid}.")
-            else:
+                        last_check_payload = res
+                        log(f"[Arcane] Checked {len(values)} image(s) via {_format_strategy_label(strat['suffix'], body)} on agent {aid}.")
+                    else:
+                        last_error = err or last_error
+                        self._update_check_strategy = None
+            elif strat["kind"] == "per_image":
+                cached_entries = _list_agent_image_entries()
+                _refs, _ids, entries = cached_entries
+                if not entries:
+                    checked_ok = True
+                    log(f"[Arcane] No tagged images found on agent {aid}; nothing to check.")
+                else:
+                    count, attempted, err, res = _run_per_image_mode(strat, entries)
+                    if count > 0:
+                        checked_ok = True
+                        last_check_payload = res
+                        log(f"[Arcane] Checked {count}/{attempted} image(s) on agent {aid}.")
+                    else:
+                        last_error = err or last_error
+                        self._update_check_strategy = None
+
+        openapi = self._inspect_openapi_update_check() if not checked_ok else {}
+
+        # 1. Bulk check discovery (OpenAPI-guided first, then standard Arcane v3.x & legacy routes)
+        if not checked_ok:
+            bulk_candidates: list[tuple[str, dict[str, Any]]] = []
+            seen_bulk: set[tuple[str, str]] = set()
+
+            def _add_bulk(suffix: str, body: dict[str, Any]) -> None:
+                key = (suffix, json.dumps(body, sort_keys=True))
+                if key not in seen_bulk:
+                    seen_bulk.add(key)
+                    bulk_candidates.append((suffix, body))
+
+            def _is_bulk_action(name: str) -> bool:
+                low = name.lower()
+                return any(tok in low for tok in ("all", "bulk", "full", "scan", "sync", "refresh"))
+
+            def _is_batch_action(name: str) -> bool:
+                low = name.lower()
+                return any(tok in low for tok in ("batch", "multi", "refs", "ids", "list"))
+
+            def _is_single_action(name: str) -> bool:
+                low = name.lower()
+                return low in ("single", "image", "ref", "image-ref", "image_ref", "imageref", "id", "image-id", "image_id", "imageid", "check", "one")
+
+            for act in openapi.get("query_actions") or []:
+                if _is_bulk_action(act):
+                    _add_bulk(f"images/updates/check?action={act}", {})
+            for act in openapi.get("body_actions") or []:
+                if _is_bulk_action(act):
+                    _add_bulk("images/updates/check", {"action": act})
+            for act in openapi.get("query_actions") or []:
+                if not _is_batch_action(act) and not _is_single_action(act):
+                    _add_bulk(f"images/updates/check?action={act}", {})
+            for act in openapi.get("body_actions") or []:
+                if not _is_batch_action(act) and not _is_single_action(act):
+                    _add_bulk("images/updates/check", {"action": act})
+            for suffix in openapi.get("bulk_suffixes") or []:
+                if suffix != "images/updates/check":
+                    _add_bulk(suffix, {})
+
+            # Standard built-in bulk endpoints & Arcane v3.3.x action selectors
+            _add_bulk("images/updates/check-all", {})
+            for act in ("all", "check-all", "check_all", "checkAll"):
+                _add_bulk("images/updates/check", {"action": act})
+            for act in ("all", "check-all", "check_all", "checkAll"):
+                _add_bulk(f"images/updates/check?action={act}", {})
+            _add_bulk("images/updates/check", {})
+            _add_bulk("image-updates/check-all", {})
+            _add_bulk("updater/check", {})
+
+            for bulk_suffix, bulk_body in bulk_candidates:
+                ok, res, err = _try_post(bulk_suffix, bulk_body)
+                if ok:
+                    checked_ok = True
+                    last_check_payload = res
+                    self._update_check_strategy = {
+                        "kind": "bulk",
+                        "suffix": bulk_suffix,
+                        "body": dict(bulk_body),
+                    }
+                    log(
+                        f"[Arcane] Triggered bulk image update check "
+                        f"({_format_strategy_label(bulk_suffix, bulk_body)}) on agent {aid}."
+                    )
+                    break
+                if err is not None:
+                    last_error = err
+
+        # 2. Batch and per-image fallbacks when bulk check isn't supported
+        if not checked_ok:
+            if cached_entries is None:
+                cached_entries = _list_agent_image_entries()
+            refs, image_ids, entries = cached_entries
+
+            if not entries:
                 checked_ok = True
                 log(f"[Arcane] No tagged images found on agent {aid}; nothing to check.")
+            else:
+                body_props = set(openapi.get("body_props") or [])
+                ref_list_keys = [k for k in ("imageRefs", "refs", "images") if k in body_props] or ["imageRefs"]
+                id_list_keys = [k for k in ("imageIds", "ids") if k in body_props] or ["imageIds"]
+                single_ref_keys = [k for k in ("imageRef", "ref", "image") if k in body_props] or ["imageRef"]
+                single_id_keys = [k for k in ("imageId", "id") if k in body_props] or ["imageId"]
+
+                batch_candidates: list[tuple[str, dict[str, Any], str]] = []
+                seen_batch: set[tuple[str, str, str]] = set()
+
+                def _add_batch(suffix: str, extra_body: dict[str, Any], list_key: str) -> None:
+                    key = (suffix, json.dumps(extra_body, sort_keys=True), list_key)
+                    if key not in seen_batch:
+                        seen_batch.add(key)
+                        batch_candidates.append((suffix, extra_body, list_key))
+
+                if refs:
+                    _add_batch("images/updates/check-batch", {}, "imageRefs")
+                    for act in openapi.get("query_actions") or []:
+                        if any(tok in act.lower() for tok in ("batch", "multi", "refs", "list")):
+                            for lk in ref_list_keys:
+                                _add_batch(f"images/updates/check?action={act}", {}, lk)
+                    for act in openapi.get("body_actions") or []:
+                        if any(tok in act.lower() for tok in ("batch", "multi", "refs", "list")):
+                            for lk in ref_list_keys:
+                                _add_batch("images/updates/check", {"action": act}, lk)
+                    for act in ("batch", "check-batch"):
+                        _add_batch("images/updates/check", {"action": act}, "imageRefs")
+                        _add_batch(f"images/updates/check?action={act}", {}, "imageRefs")
+                if image_ids:
+                    for act in openapi.get("query_actions") or []:
+                        if any(tok in act.lower() for tok in ("batch", "multi", "ids", "list")):
+                            for lk in id_list_keys:
+                                _add_batch(f"images/updates/check?action={act}", {}, lk)
+                    for act in openapi.get("body_actions") or []:
+                        if any(tok in act.lower() for tok in ("batch", "multi", "ids", "list")):
+                            for lk in id_list_keys:
+                                _add_batch("images/updates/check", {"action": act}, lk)
+                    _add_batch("images/updates/check", {"action": "batch"}, "imageIds")
+                    _add_batch("images/updates/check?action=batch", {}, "imageIds")
+
+                for suffix, extra_body, list_key in batch_candidates:
+                    values = image_ids[:100] if list_key in ("imageIds", "ids") else refs[:100]
+                    if not values:
+                        continue
+                    body = dict(extra_body)
+                    body[list_key] = values
+                    ok, res, err = _try_post(suffix, body)
+                    if ok:
+                        checked_ok = True
+                        last_check_payload = res
+                        self._update_check_strategy = {
+                            "kind": "batch",
+                            "suffix": suffix,
+                            "extra_body": dict(extra_body),
+                            "list_key": list_key,
+                        }
+                        log(f"[Arcane] Checked {len(values)} image(s) via {_format_strategy_label(suffix, body)} on agent {aid}.")
+                        break
+                    if err is not None:
+                        last_error = err
+
+                # Per-image probe: find a working contract on image #1, then apply to the rest
+                if not checked_ok:
+                    per_modes: list[dict[str, Any]] = []
+                    seen_modes: set[tuple[Any, ...]] = set()
+
+                    def _add_mode(mode: dict[str, Any]) -> None:
+                        sig = (mode["per_kind"], mode.get("suffix"), mode.get("action"), mode.get("field"))
+                        if sig not in seen_modes:
+                            seen_modes.add(sig)
+                            per_modes.append(mode)
+
+                    for act in openapi.get("query_actions") or []:
+                        low = act.lower()
+                        if low in ("id", "image-id", "image_id", "imageid"):
+                            for fk in single_id_keys:
+                                _add_mode({"kind": "per_image", "per_kind": "body_id", "suffix": f"images/updates/check?action={act}", "field": fk})
+                        else:
+                            for fk in single_ref_keys:
+                                _add_mode({"kind": "per_image", "per_kind": "body_ref", "suffix": f"images/updates/check?action={act}", "field": fk})
+                    for act in openapi.get("body_actions") or []:
+                        low = act.lower()
+                        if low in ("id", "image-id", "image_id", "imageid"):
+                            for fk in single_id_keys:
+                                _add_mode({"kind": "per_image", "per_kind": "body_id", "suffix": "images/updates/check", "action": act, "field": fk})
+                        else:
+                            for fk in single_ref_keys:
+                                _add_mode({"kind": "per_image", "per_kind": "body_ref", "suffix": "images/updates/check", "action": act, "field": fk})
+
+                    for act in ("single", "image", "ref", "check"):
+                        _add_mode({"kind": "per_image", "per_kind": "body_ref", "suffix": "images/updates/check", "action": act, "field": "imageRef"})
+                        _add_mode({"kind": "per_image", "per_kind": "body_ref", "suffix": f"images/updates/check?action={act}", "field": "imageRef"})
+                    if image_ids:
+                        _add_mode({"kind": "per_image", "per_kind": "path_id", "suffix": "images/updates/check"})
+                        _add_mode({"kind": "per_image", "per_kind": "path_id", "suffix": "image-updates/check"})
+                        _add_mode({"kind": "per_image", "per_kind": "body_id", "suffix": "images/updates/check", "action": "id", "field": "imageId"})
+                        _add_mode({"kind": "per_image", "per_kind": "body_id", "suffix": "images/updates/check?action=id", "field": "imageId"})
+                    _add_mode({"kind": "per_image", "per_kind": "body_ref", "suffix": "images/updates/check", "field": "imageRef"})
+
+                    for mode in per_modes:
+                        count, attempted, err, res = _run_per_image_mode(mode, entries)
+                        if count > 0:
+                            checked_ok = True
+                            last_check_payload = res
+                            self._update_check_strategy = mode
+                            log(f"[Arcane] Checked {count}/{attempted} image(s) on agent {aid}.")
+                            break
+                        if err is not None:
+                            last_error = err
 
         if not checked_ok and last_error is not None:
+            schema_summary = openapi.get("summary") or ""
+            if schema_summary:
+                log(f"[Arcane] OpenAPI image update check schema: {schema_summary}")
+                raise ArcaneAPIError(
+                    f"{last_error} (OpenAPI schema: {schema_summary})",
+                    status_code=last_error.status_code,
+                    code=last_error.code,
+                ) from last_error
             raise last_error
 
-        try:
-            upd_payload = self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=False)
-        except ArcaneAPIError:
-            upd_payload = self.request("GET", self._agent_path(aid, "image-updates/summary"), use_cache=False)
+        upd_payload: Any = None
+        for sum_suffix in ("images/updates/summary", "image-updates/summary"):
+            try:
+                upd_payload = self.request("GET", self._agent_path(aid, sum_suffix), use_cache=False)
+                break
+            except ArcaneAPIError as error:
+                if error.code == "ARCANE_AUTH_FAILED":
+                    raise
+                self._raise_if_agent_unavailable(aid, error)
+                if error.status_code in (404, 405):
+                    continue
+                raise
+        if upd_payload is None:
+            upd_payload = last_check_payload if isinstance(last_check_payload, dict) else {}
         return summarize_image_updates(upd_payload)
 
     def fetch_agent_vulnerabilities(
