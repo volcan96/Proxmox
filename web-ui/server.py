@@ -3700,6 +3700,7 @@ ARCANE_STYLES = """<style>
 .arcane-perms-box code{font-size:.7rem;word-break:break-word}
 .arcane-page-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;align-items:start}
 .arcane-header-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arcane-mapping-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}
 .arcane-toolbar{display:flex;flex-direction:column;gap:12px;margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
 .arcane-toolbar-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .arcane-filter-group{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1 1 320px}
@@ -3790,7 +3791,7 @@ ARCANE_PAGE_HTML = (
     '<span class="hint">Check, update, scan, patch, and onboard Docker containers across all Arcane agents directly from PorkMox.</span>'
     '</div><div class="arcane-header-controls">'
     '<span id="arcane-header-pill" class="pill neutral">Disabled</span>'
-    '<button type="button" class="primary" id="arcane-add-agent-btn">+ Add Container / Agent</button>'
+    '<button type="button" class="primary" id="arcane-add-agent-btn" data-arcane-open-add>+ Add Container / Agent</button>'
     '<button type="button" id="arcane-toggle-settings">Connection &amp; Settings</button>'
     '<button type="button" id="arcane-refresh-summary">Refresh Docker status</button>'
     '</div></div>'
@@ -3822,7 +3823,7 @@ ARCANE_PAGE_HTML = (
     '<p class="hint">All Arcane agents appear automatically on the dashboard below. Map Proxmox VMIDs here if you also want Docker badges on the main Overview page and coordinated OS + Docker snapshots.</p>'
     '<div id="arcane-suggestions" class="arcane-suggestions" hidden></div>'
     '<div id="arcane-mappings-list" class="arcane-mapping-list"></div>'
-    '<button type="button" id="arcane-add-mapping">+ Add mapping</button></div>'
+    '<div class="arcane-mapping-actions"><button type="button" id="arcane-add-mapping">+ Add mapping</button><button type="button" class="primary" id="arcane-mapping-add-agent-btn" data-arcane-open-add>+ Add Container / Agent</button></div></div>'
     '<div class="form-actions"><button type="button" id="arcane-test-btn">Test &amp; Discover Agents</button><button type="submit" class="primary" id="arcane-save-btn">Save Arcane settings</button></div>'
     '</form>'
     '<div id="arcane-message" class="management-message" role="status"></div>'
@@ -3876,7 +3877,7 @@ ARCANE_PAGE_HTML = (
     '<section class="management-panel" id="arcane-agents-overview">'
     '<div class="section-title"><div><h2 id="arcane-agents-heading">Arcane Agents</h2>'
     '<span class="hint">Select one or more agents for bulk actions, or run check, update, scan, and patch directly per agent.</span>'
-    '</div></div>'
+    '</div><button type="button" class="primary" id="arcane-agents-add-btn" data-arcane-open-add>+ Add Container / Agent</button></div>'
     '<div id="arcane-agents-list" class="arcane-agents-list"><p class="empty">Enable Arcane and save your Manager URL &amp; API key to load your Docker agents.</p></div>'
     '</section>'
     '<section id="arcane-jobs" class="jobs">'
@@ -3955,8 +3956,8 @@ ARCANE_JS = """
     function setArcaneAddTab(tab){const isAuto=tab!=='manual';document.getElementById('arcane-add-tab-auto')?.classList.toggle('active',isAuto);document.getElementById('arcane-add-tab-manual')?.classList.toggle('active',!isAuto);const autoForm=document.getElementById('arcane-enroll-form'),manForm=document.getElementById('arcane-manual-form');if(autoForm)autoForm.hidden=!isAuto;if(manForm)manForm.hidden=isAuto}
     function populateArcaneEnrollTargets(){const sel=document.getElementById('arcane-enroll-target');if(!sel)return;const mappedSet=new Set((arcaneConfigCache?.mappings||[]).map(m=>String(m.target_id)));const list=[];const seen=new Set();const add=(id,name,type,node,osText)=>{const sid=String(id||'');if(!sid||seen.has(sid))return;if(/windows/i.test(String(osText||'')))return;seen.add(sid);list.push({id:sid,name:String(name||sid),type:String(type||'lxc'),node:String(node||''),mapped:mappedSet.has(sid)})};(arcaneConfigCache?.available_targets||[]).forEach(t=>add(t.id,t.name,t.type,t.node,''));(currentStatus?.targets||[]).forEach(t=>add(t.id,t.name,t.type,t.node,`${t.os||''} ${t.os_display||''} ${t.updater||''}`));list.sort((a,b)=>(Number(a.mapped)-Number(b.mapped))||a.type.localeCompare(b.type)||a.name.localeCompare(b.name));const prev=sel.value;sel.replaceChildren();const defOpt=document.createElement('option');defOpt.value='';defOpt.textContent=list.length?'Select a Proxmox container, VM, host, or external server…':'No Linux targets found in inventory';sel.appendChild(defOpt);list.forEach(t=>{const opt=document.createElement('option');opt.value=t.id;opt.dataset.name=t.name;opt.textContent=`${t.id} · ${t.name} (${t.type.toUpperCase()}${t.node&&t.type!=='host'?` on ${t.node}`:''})${t.mapped?' [already mapped]':''}`;sel.appendChild(opt)});if(prev&&list.some(t=>t.id===prev))sel.value=prev}
     function closeArcaneAddModal(){document.getElementById('arcane-add-modal')?.classList.remove('open')}
-    function openArcaneAddModal(){if(!arcaneConfigCache?.enabled||!arcaneConfigCache?.configured){arcaneSettingsOpen=true;syncArcaneSettingsVisibility();notice('Enable and save your Arcane Manager connection first.',true);document.getElementById('arcane-panel')?.scrollIntoView({behavior:'smooth',block:'nearest'});return}populateArcaneEnrollTargets();const effUrl=arcaneConfigCache?.effective_url||arcaneSummary?.url||arcaneConfigCache?.url||'';const urlA=document.getElementById('arcane-enroll-url'),urlM=document.getElementById('arcane-manual-url');if(urlA&&!urlA.value)urlA.value=effUrl;if(urlM&&!urlM.value)urlM.value=effUrl;const m1=document.getElementById('arcane-enroll-message'),m2=document.getElementById('arcane-manual-message');if(m1){m1.className='management-message';m1.textContent=''}if(m2){m2.className='management-message';m2.textContent=''}const tokA=document.getElementById('arcane-enroll-token');if(tokA)tokA.value='';const outBox=document.getElementById('arcane-manual-output');if(outBox)outBox.hidden=true;setArcaneAddTab('auto');document.getElementById('arcane-add-modal')?.classList.add('open')}
-    document.getElementById('arcane-add-agent-btn')?.addEventListener('click',openArcaneAddModal);
+    async function openArcaneAddModal(){if(!arcaneConfigCache&&window.__uu_authenticated){await loadArcaneSettings()}const ready=Boolean((arcaneConfigCache?.enabled||arcaneSummary?.enabled)&&(arcaneConfigCache?.configured||arcaneSummary?.configured));if(!ready){arcaneSettingsOpen=true;syncArcaneSettingsVisibility();notice('Enable and save your Arcane Manager connection first.',true);document.getElementById('arcane-panel')?.scrollIntoView({behavior:'smooth',block:'nearest'});return}populateArcaneEnrollTargets();const effUrl=arcaneConfigCache?.effective_url||arcaneSummary?.url||arcaneConfigCache?.url||'';const urlA=document.getElementById('arcane-enroll-url'),urlM=document.getElementById('arcane-manual-url');if(urlA&&!urlA.value)urlA.value=effUrl;if(urlM&&!urlM.value)urlM.value=effUrl;const m1=document.getElementById('arcane-enroll-message'),m2=document.getElementById('arcane-manual-message');if(m1){m1.className='management-message';m1.textContent=''}if(m2){m2.className='management-message';m2.textContent=''}const tokA=document.getElementById('arcane-enroll-token');if(tokA)tokA.value='';const outBox=document.getElementById('arcane-manual-output');if(outBox)outBox.hidden=true;setArcaneAddTab('auto');document.getElementById('arcane-add-modal')?.classList.add('open')}
+    document.querySelectorAll('[data-arcane-open-add]').forEach(btn=>btn.addEventListener('click',openArcaneAddModal));
     document.getElementById('arcane-add-modal-close')?.addEventListener('click',closeArcaneAddModal);
     document.getElementById('arcane-add-modal')?.addEventListener('click',ev=>{if(ev.target.id==='arcane-add-modal')closeArcaneAddModal()});
     document.getElementById('arcane-add-tab-auto')?.addEventListener('click',()=>setArcaneAddTab('auto'));
