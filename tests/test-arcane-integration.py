@@ -161,7 +161,10 @@ def start_mock_arcane_server(state: MockArcaneState):
             elif path in (f"{prefix}/0/images/vulnerabilities/summaries", f"{prefix}/0/vulnerabilities/summary"):
                 self._send(200, {"data": []})
             elif path == f"{prefix}/agent-105/projects":
-                self._send(200, {"data": [{"id": "proj-media", "name": "media-stack"}]})
+                if state.check_action_mode == "503":
+                    self._send(503, {"error": "agent offline"})
+                else:
+                    self._send(200, {"data": [{"id": "proj-media", "name": "media-stack"}]})
             elif path == f"{prefix}/0/projects":
                 self._send(200, {"data": []})
             elif path in (f"{prefix}/agent-105/images", f"{prefix}/0/images"):
@@ -1148,7 +1151,7 @@ def test_arcane_v33_action_update_check_openapi_and_503():
         assert res3["available"] == 2
         assert state.check_payloads[0][0].endswith("/images/updates/check?action=full-check")
 
-        # 3. HTTP 503 offline agent surfaces clean ARCANE_AGENT_UNAVAILABLE error
+        # 3. HTTP 503 offline agent surfaces clean ARCANE_AGENT_UNAVAILABLE on both check and projects backup
         state.check_action_mode = "503"
         client3 = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
         try:
@@ -1157,6 +1160,23 @@ def test_arcane_v33_action_update_check_openapi_and_503():
         except arcane.ArcaneAPIError as err:
             assert err.code == "ARCANE_AGENT_UNAVAILABLE"
             assert "offline" in str(err).lower()
+        try:
+            client3.run_coordinated_update("agent-105", project_backup=True, initiator="admin")
+            raise AssertionError("Expected ARCANE_AGENT_UNAVAILABLE on /projects HTTP 503")
+        except arcane.ArcaneAPIError as err:
+            assert err.code == "ARCANE_AGENT_UNAVAILABLE"
+            assert "offline" in str(err).lower()
+
+        # 4. summarize_image_updates handles Arcane v3.3.x imagesWithUpdates, nested summary, and Go map payloads
+        assert arcane.summarize_image_updates({"imagesWithUpdates": 3, "imagesUpToDate": 9}) == {"available": 3, "total": 12}
+        assert arcane.summarize_image_updates({"data": {"summary": {"imagesWithUpdates": 2, "totalImages": 8}}}) == {"available": 2, "total": 8}
+        assert arcane.summarize_image_updates({
+            "data": {
+                "sha256:aaa": {"hasUpdate": True, "imageRef": "ghcr.io/a:latest"},
+                "sha256:bbb": {"hasUpdate": False, "imageRef": "ghcr.io/b:latest"},
+            }
+        }) == {"available": 1, "total": 2}
+        assert "arcane-select-online" in server_mod.PAGE
     finally:
         srv.shutdown()
         srv.server_close()

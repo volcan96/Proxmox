@@ -680,22 +680,133 @@ def summarize_vulnerabilities(payload: Any) -> dict[str, Any]:
     }
 
 
-def summarize_image_updates(payload: Any) -> dict[str, Any]:
-    """Normalize `/images/updates/summary` response across Arcane v3.x shapes."""
+def _summarize_image_updates_matched(payload: Any) -> tuple[dict[str, Any], bool]:
+    """Normalize image update summary/check/overview payloads and report whether a known shape matched."""
+    avail_keys = (
+        "updatesAvailable",
+        "updates_available",
+        "imagesWithUpdates",
+        "images_with_updates",
+        "hasUpdateCount",
+        "has_update_count",
+        "updatesCount",
+        "updates_count",
+        "updateCount",
+        "update_count",
+        "pendingUpdates",
+        "pending_updates",
+        "containersWithUpdates",
+        "containers_with_updates",
+        "outdatedCount",
+        "outdated_count",
+        "outdated",
+        "available",
+    )
+    total_keys = (
+        "totalImages",
+        "total_images",
+        "totalChecked",
+        "total_checked",
+        "imagesChecked",
+        "images_checked",
+        "checked",
+        "total",
+    )
+    uptodate_keys = (
+        "imagesUpToDate",
+        "images_up_to_date",
+        "upToDate",
+        "up_to_date",
+    )
+
+    def _extract_from_dict(obj: dict[str, Any]) -> dict[str, Any] | None:
+        candidates = [obj]
+        for wrap in ("summary", "stats", "counts", "imageUpdates", "image_updates", "updates"):
+            sub = obj.get(wrap)
+            if isinstance(sub, dict):
+                candidates.append(sub)
+        for cand in candidates:
+            for key in avail_keys:
+                if key in cand and not isinstance(cand.get(key), (bool, dict, list)):
+                    available = _parse_int(cand.get(key), 0)
+                    total = 0
+                    for tkey in total_keys:
+                        if tkey in cand and not isinstance(cand.get(tkey), (bool, dict, list)):
+                            total = _parse_int(cand.get(tkey), 0)
+                            if total > 0:
+                                break
+                    if total == 0:
+                        for ukey in uptodate_keys:
+                            if ukey in cand and not isinstance(cand.get(ukey), (bool, dict, list)):
+                                total = available + _parse_int(cand.get(ukey), 0)
+                                break
+                    return {"available": available, "total": max(total, available)}
+
+        # Handle Arcane map response: {imageIdOrRef: {hasUpdate: true, ...}, ...}
+        map_candidates = [obj]
+        for wrap in ("results", "images", "checks", "items"):
+            sub = obj.get(wrap)
+            if isinstance(sub, dict):
+                map_candidates.append(sub)
+        for cand in map_candidates:
+            dict_vals = [v for v in cand.values() if isinstance(v, dict)]
+            if dict_vals and any(
+                any(
+                    k in v
+                    for k in (
+                        "hasUpdate",
+                        "has_update",
+                        "updateAvailable",
+                        "update_available",
+                        "outdated",
+                        "currentDigest",
+                        "latestDigest",
+                    )
+                )
+                for v in dict_vals
+            ):
+                available = sum(
+                    1
+                    for v in dict_vals
+                    if bool(
+                        v.get("hasUpdate")
+                        or v.get("has_update")
+                        or v.get("updateAvailable")
+                        or v.get("update_available")
+                        or v.get("outdated")
+                    )
+                )
+                return {"available": available, "total": len(dict_vals)}
+        return None
+
     data = _extract_dict(payload)
-    for key in ("updatesAvailable", "updates_available", "available", "outdated", "outdatedCount", "hasUpdateCount"):
-        if key in data:
-            available = _parse_int(data.get(key), 0)
-            total = _parse_int(data.get("total") or data.get("totalImages") or data.get("total_images"), 0)
-            return {"available": available, "total": total}
-    items = _extract_list(payload, ("images", "updates", "items"))
+    if data:
+        found = _extract_from_dict(data)
+        if found is not None:
+            return found, True
+
+    items = _extract_list(payload, ("images", "updates", "items", "results", "containers"))
     if items:
         available = sum(
-            1 for item in items
-            if isinstance(item, dict) and (item.get("hasUpdate") or item.get("updateAvailable") or item.get("update_available"))
+            1
+            for item in items
+            if isinstance(item, dict)
+            and bool(
+                item.get("hasUpdate")
+                or item.get("has_update")
+                or item.get("updateAvailable")
+                or item.get("update_available")
+                or item.get("outdated")
+            )
         )
-        return {"available": available, "total": len(items)}
-    return {"available": 0, "total": 0}
+        return {"available": available, "total": len(items)}, True
+    return {"available": 0, "total": 0}, False
+
+
+def summarize_image_updates(payload: Any) -> dict[str, Any]:
+    """Normalize `/images/updates/summary`, `/images/updates/check`, and `/updater/overview` responses across Arcane v3.x shapes."""
+    summary, _matched = _summarize_image_updates_matched(payload)
+    return summary
 
 
 def agent_deep_link(base_url: str, agent_id: str, resource_prefix: str = "agents") -> str:
@@ -963,6 +1074,16 @@ class ArcaneClient:
             if error.code in (401, 403):
                 msg = detail or "Arcane rejected the API key or required role permission."
                 raise ArcaneAPIError(msg, status_code=error.code, code="ARCANE_AUTH_FAILED") from error
+            if error.code == 503:
+                m_agent = re.match(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/", path)
+                if m_agent:
+                    aid_str = m_agent.group("agent")
+                    raise ArcaneAPIError(
+                        f"Arcane agent {aid_str} is currently unreachable or offline (HTTP 503 from Arcane Manager). "
+                        "Verify that the arcane-agent container is running on that host, or remove stale duplicate agents in Arcane Manager.",
+                        status_code=503,
+                        code="ARCANE_AGENT_UNAVAILABLE",
+                    ) from error
             raise ArcaneAPIError(
                 detail or f"Arcane API returned HTTP {error.code} for {path}.",
                 status_code=error.code,
@@ -1837,6 +1958,11 @@ class ArcaneClient:
                 ) from last_error
             raise last_error
 
+        check_summary, check_matched = (
+            _summarize_image_updates_matched(last_check_payload)
+            if last_check_payload is not None
+            else ({"available": 0, "total": 0}, False)
+        )
         upd_payload: Any = None
         for sum_suffix in ("images/updates/summary", "image-updates/summary"):
             try:
@@ -1849,9 +1975,25 @@ class ArcaneClient:
                 if error.status_code in (404, 405):
                     continue
                 raise
-        if upd_payload is None:
-            upd_payload = last_check_payload if isinstance(last_check_payload, dict) else {}
-        return summarize_image_updates(upd_payload)
+        summary, summary_matched = (
+            _summarize_image_updates_matched(upd_payload)
+            if upd_payload is not None
+            else ({"available": 0, "total": 0}, False)
+        )
+        if summary_matched:
+            return summary
+        if check_matched:
+            return check_summary
+        try:
+            ov_payload = self.request("GET", self._agent_path(aid, "updater/overview"), use_cache=False)
+            ov_summary, ov_matched = _summarize_image_updates_matched(ov_payload)
+            if ov_matched:
+                return ov_summary
+        except ArcaneAPIError as error:
+            if error.code == "ARCANE_AUTH_FAILED":
+                raise
+            self._raise_if_agent_unavailable(aid, error)
+        return summary
 
     def fetch_agent_vulnerabilities(
         self,
@@ -2440,11 +2582,15 @@ class ArcaneClient:
                 )
                 result["backups_created"] += 1
 
-        # 2. Check image updates (supports v3.x check-all, check-batch, and imageRef fallback)
+        # 2. Check image updates (supports v3.x action-based check, check-all, check-batch, and imageRef fallback)
         log(f"[Arcane] Checking Docker image updates on agent {aid}...")
         before_upd = self.check_agent_updates(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
         result["updates_before"] = before_upd["available"]
-        log(f"[Arcane] Image updates available: {before_upd['available']}")
+        total_checked = int(before_upd.get("total") or 0)
+        if total_checked > 0:
+            log(f"[Arcane] Image updates available: {before_upd['available']} (checked {total_checked} image(s))")
+        else:
+            log(f"[Arcane] Image updates available: {before_upd['available']}")
 
         # 3. Baseline CVE counts before pulling / redeploying
         baseline_vuln = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "worst": "none", "total": 0}
