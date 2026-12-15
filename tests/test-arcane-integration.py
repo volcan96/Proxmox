@@ -44,9 +44,17 @@ class MockArcaneState:
         self.updater_run_count = 0
         self.backup_calls: list[str] = []
         self.scan_calls: list[str] = []
+        self.patch_calls: list[str] = []
+        self.check_payloads: list[tuple[str, dict]] = []
         self.redirect_to_other_origin = False
         self.return_html = False
         self.legacy_environments_only = False
+        self.strict_check_requires_image_ref = False
+        self.disable_check_all = False
+        self.extra_agents: list[dict] = []
+        self.enroll_endpoint_mode = "enrollment-tokens"
+        self.enroll_forbid = False
+        self.issued_token = "arc_etkn_supersecret_enroll_987654321"
 
 
 def start_mock_arcane_server(state: MockArcaneState):
@@ -92,6 +100,7 @@ def start_mock_arcane_server(state: MockArcaneState):
                     "data": [
                         {"id": "agent-105", "name": "docker-media", "hostname": "docker-media", "status": "online"},
                         {"id": "0", "name": "arcane-local", "hostname": "pve1", "status": "online"},
+                        *state.extra_agents,
                     ]
                 })
             elif path == "/api/roles/permissions":
@@ -99,13 +108,21 @@ def start_mock_arcane_server(state: MockArcaneState):
             elif path == f"{prefix}/agent-105/containers":
                 self._send(200, {
                     "data": [
-                        {"id": "c1", "name": "plex", "state": "running"},
-                        {"id": "c2", "name": "jellyfin", "state": "running"},
-                        {"id": "c3", "name": "stopped-helper", "state": "exited"},
+                        {"id": "c1", "name": "plex", "image": "lscr.io/linuxserver/plex:latest", "state": "running"},
+                        {"id": "c2", "name": "jellyfin", "image": "jellyfin/jellyfin:latest", "state": "running"},
+                        {"id": "c3", "name": "stopped-helper", "image": "alpine:3.20", "state": "exited"},
+                    ]
+                })
+            elif path == f"{prefix}/0/containers":
+                self._send(200, {
+                    "data": [
+                        {"id": "c0", "name": "arcane", "image": "ghcr.io/getarcaneapp/manager:latest", "state": "running"},
                     ]
                 })
             elif path == f"{prefix}/agent-105/images/updates/summary":
                 self._send(200, {"data": {"updatesAvailable": state.updates_available}})
+            elif path == f"{prefix}/0/images/updates/summary":
+                self._send(200, {"data": {"updatesAvailable": 0}})
             elif path == f"{prefix}/agent-105/images/vulnerabilities/summaries":
                 self._send(200, {
                     "data": [
@@ -118,12 +135,24 @@ def start_mock_arcane_server(state: MockArcaneState):
                         }
                     ]
                 })
+            elif path == f"{prefix}/0/images/vulnerabilities/summaries":
+                self._send(200, {"data": []})
             elif path == f"{prefix}/agent-105/projects":
                 self._send(200, {"data": [{"id": "proj-media", "name": "media-stack"}]})
-            elif path == f"{prefix}/agent-105/images":
+            elif path == f"{prefix}/0/projects":
+                self._send(200, {"data": []})
+            elif path in (f"{prefix}/agent-105/images", f"{prefix}/0/images"):
                 self._send(200, {"data": [{"id": "sha256:abc123", "repoTags": ["ghcr.io/demo/app:latest"]}]})
-            elif path == f"{prefix}/agent-105/updater/status":
+            elif path in (f"{prefix}/agent-105/updater/status", f"{prefix}/0/updater/status"):
                 self._send(200, {"data": {"running": False, "state": "completed", "updated": 2}})
+            elif path == f"{prefix}/agent-109/containers":
+                self._send(200, {"data": [{"id": "c9", "name": "nginx", "image": "nginx:latest", "state": "running"}]})
+            elif path == f"{prefix}/agent-109/images/updates/summary":
+                self._send(200, {"data": {"updatesAvailable": 0}})
+            elif path == f"{prefix}/agent-109/images/vulnerabilities/summaries":
+                self._send(200, {"data": []})
+            elif path == "/api/enrollment-tokens/et-1/token":
+                self._send(200, {"data": {"token": state.issued_token}})
             else:
                 self._send(404, {"error": f"not found: {path}"})
 
@@ -131,21 +160,58 @@ def start_mock_arcane_server(state: MockArcaneState):
             if not self._check_auth():
                 return
             length = int(self.headers.get("Content-Length") or 0)
-            if length:
-                self.rfile.read(length)
+            raw_body = self.rfile.read(length) if length else b""
+            try:
+                body_json = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except Exception:
+                body_json = {}
             path = urlsplit(self.path).path
             state.calls.append(("POST", path, dict(self.headers)))
-            if path == "/api/agents/agent-105/images/updates/check":
-                self._send(200, {"data": {"checked": True, "updatesAvailable": state.updates_available}})
-            elif path == "/api/agents/agent-105/projects/proj-media/backups":
+            if path.endswith("/images/updates/check-all"):
+                state.check_payloads.append((path, body_json))
+                if state.disable_check_all:
+                    self._send(404, {"error": "check-all disabled in test"})
+                else:
+                    self._send(200, {"data": {"checked": True, "updatesAvailable": state.updates_available}})
+            elif path.endswith("/images/updates/check-batch"):
+                state.check_payloads.append((path, body_json))
+                refs = body_json.get("imageRefs") if isinstance(body_json, dict) else None
+                if isinstance(refs, list) and refs:
+                    self._send(200, {"data": {"checked": len(refs)}})
+                else:
+                    self._send(400, {"error": "imageRefs is required"})
+            elif path.endswith("/images/updates/check"):
+                state.check_payloads.append((path, body_json))
+                if state.strict_check_requires_image_ref and not (isinstance(body_json, dict) and body_json.get("imageRef")):
+                    self._send(400, {"error": "imageRef is required"})
+                else:
+                    self._send(200, {"data": {"checked": True, "updatesAvailable": state.updates_available}})
+            elif path.endswith("/projects/proj-media/backups"):
                 state.backup_calls.append(path)
                 self._send(200, {"data": {"backupId": "bk-1"}})
-            elif path.endswith("/vulnerabilities/scan"):
+            elif path.endswith("/vulnerabilities/scan-all") or path.endswith("/vulnerabilities/scan"):
                 state.scan_calls.append(path)
                 self._send(200, {"data": {"scanned": True}})
-            elif path == "/api/agents/agent-105/updater/run":
+            elif path.endswith("/vulnerabilities/patch") or path.endswith("/patch"):
+                state.patch_calls.append(path)
+                self._send(200, {"data": {"patched": True}})
+            elif path.endswith("/updater/run"):
                 state.updater_run_count += 1
                 self._send(200, {"data": {"started": True}})
+            elif path == "/api/enrollment-tokens":
+                if state.enroll_forbid:
+                    self._send(403, {"error": "forbidden: missing enrollment-tokens:create"})
+                elif state.enroll_endpoint_mode == "enrollment-tokens":
+                    self._send(201, {"data": {"id": "et-1", "token": state.issued_token}})
+                elif state.enroll_endpoint_mode == "two-step":
+                    self._send(201, {"data": {"id": "et-1"}})
+                else:
+                    self._send(404, {"error": "enrollment-tokens endpoint unavailable"})
+            elif path in ("/api/agents", "/api/environments"):
+                if state.enroll_forbid:
+                    self._send(403, {"error": "forbidden: missing agents:create"})
+                else:
+                    self._send(201, {"data": {"id": "agent-109", "name": body_json.get("name") or "docker-new", "enrollmentToken": state.issued_token}})
             else:
                 self._send(404, {"error": f"not found: {path}"})
 
@@ -261,6 +327,9 @@ def test_strict_route_allowlist():
     assert arcane.is_allowed_request("POST", "/api/agents/agent-105/updater/run")
     assert arcane.is_allowed_request("POST", "/api/agents/agent-105/projects/proj-1/backups")
     assert arcane.is_allowed_request("POST", "/api/agents/agent-105/images/sha256%3Aabc/vulnerabilities/scan")
+    assert arcane.is_allowed_request("POST", "/api/enrollment-tokens")
+    assert arcane.is_allowed_request("GET", "/api/enrollment-tokens/et-1/token")
+    assert arcane.is_allowed_request("POST", "/api/agents")
 
     # Blocked dangerous / non-allowlisted routes
     for method, path in (
@@ -626,7 +695,14 @@ def test_server_api_v1_diagnostics_and_ui_js():
         'data-page="arcane"',
         'id="arcane-page"',
         'id="arcane-panel"',
+        'id="arcane-toggle-settings"',
+        'id="arcane-kpis"',
+        'id="arcane-bulk-check"',
+        'id="arcane-bulk-update"',
+        'id="arcane-bulk-scan"',
+        'id="arcane-bulk-patch"',
         'id="arcane-agents-overview"',
+        'id="arcane-jobs"',
         'id="arcane-settings-card"',
         'id="arcane-settings-open"',
         'id="arcane-port"',
@@ -636,6 +712,12 @@ def test_server_api_v1_diagnostics_and_ui_js():
         "safeArcaneHref",
         "DOCKER (ARCANE)",
         "Test &amp; Discover Agents",
+        'id="arcane-add-agent-btn"',
+        'id="arcane-add-modal"',
+        'id="arcane-enroll-form"',
+        'id="arcane-manual-form"',
+        "/api/arcane/enroll",
+        "/api/arcane/enroll/token",
     ):
         assert marker in page, f"Missing UI marker in PAGE: {marker}"
 
@@ -648,6 +730,262 @@ def test_server_api_v1_diagnostics_and_ui_js():
         assert check.returncode == 0, f"JS syntax error in script block #{idx}:\n{check.stderr}"
 
 
+def test_http400_check_fallback_scan_patch_and_job_manager():
+    import time
+    state = MockArcaneState()
+    state.strict_check_requires_image_ref = True
+    srv, base_url = start_mock_arcane_server(state)
+    try:
+        arcane.invalidate_cache()
+        client = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
+
+        # 1. check-all succeeds cleanly even when /check returns 400 on {}
+        res_all = client.check_agent_updates("agent-105", initiator="admin")
+        assert res_all["available"] == 2
+        assert any(p.endswith("/images/updates/check-all") for p, _ in state.check_payloads)
+
+        # 2. If check-all is 404 AND /check returns 400 on {}, falls back to check-batch with imageRefs
+        state.disable_check_all = True
+        res_batch = client.check_agent_updates("agent-105", initiator="admin")
+        assert res_batch["available"] == 2
+        assert any(
+            p.endswith("/images/updates/check-batch") and body.get("imageRefs") == ["ghcr.io/demo/app:latest"]
+            for p, body in state.check_payloads
+        )
+        state.disable_check_all = False
+
+        # 3. summarize_mapped_targets returns ALL discovered agents (both mapped and unmapped)
+        cfg = {
+            "enabled": True,
+            "url": base_url,
+            "api_key": state.expected_key,
+            "verify_tls": True,
+            "block_on": "none",
+            "block_mode": "warn",
+            "project_backup": False,
+            "update_with_guest": False,
+            "cache_ttl": 10,
+            "mappings": {"105": "agent-105"},
+            "target_options": {},
+        }
+        summary = client.summarize_mapped_targets(cfg, force=True)
+        assert len(summary["agents"]) == 2, f"Expected all 2 agents, got {len(summary['agents'])}"
+        assert summary["totals"]["agents_total"] == 2
+        assert summary["totals"]["agents_online"] == 2
+        assert summary["totals"]["mapped_targets"] == 1
+
+        # 4. Scan and patch helpers work
+        scan_res = client.scan_agent_vulnerabilities("agent-105", initiator="admin")
+        assert scan_res["bulk"] is True
+        patch_res = client.patch_agent_vulnerabilities("agent-105", initiator="admin")
+        assert patch_res["bulk_patched"] is True
+        assert patch_res["status"] == "success"
+        assert state.patch_calls
+
+        # 5. ArcaneJobManager runs multi-agent check, scan, patch, and update jobs, persists logs, and clears
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = arcane.ArcaneJobManager(Path(tmp) / "arcane-jobs")
+            for action in ("check", "scan", "patch", "update"):
+                job = mgr.start_job(
+                    cfg,
+                    action=action,
+                    agent_ids=["agent-105", "0"],
+                    agent_names={"agent-105": "docker-media", "0": "arcane-local"},
+                    initiator="admin",
+                )
+                jid = job["id"]
+                assert arcane.ARCANE_JOB_ID_RE.fullmatch(jid)
+                deadline = time.monotonic() + 10.0
+                final = job
+                while time.monotonic() < deadline:
+                    final = mgr.get_job(jid)
+                    if final and final["state"] not in {"running", "cancelling"}:
+                        break
+                    time.sleep(0.05)
+                assert final and final["state"] in {"completed", "completed_with_warnings"}, f"Job {action} failed: {final}"
+                assert "agent-105" in final["results"]
+                log_text = mgr.read_log(jid)
+                assert log_text and "docker-media" in log_text
+            assert len(mgr.list_jobs()) == 4
+            cleared = mgr.clear_jobs(include_running=False)
+            assert cleared["cleared"] == 4
+            assert mgr.list_jobs() == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_phase4_agent_enrollment_and_redaction():
+    import time
+    state = MockArcaneState()
+    srv, base_url = start_mock_arcane_server(state)
+    try:
+        arcane.invalidate_cache()
+        client = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
+
+        # 1. Enrollment token via POST /api/enrollment-tokens (direct + two-step)
+        tok1 = client.create_enrollment_token("docker-new", manager_url=base_url, initiator="admin")
+        assert tok1["token"] == state.issued_token
+        assert tok1["endpoint"] == "/api/enrollment-tokens"
+
+        state.enroll_endpoint_mode = "two-step"
+        tok_two = client.create_enrollment_token("docker-new", manager_url=base_url, initiator="admin")
+        assert tok_two["token"] == state.issued_token
+
+        # 2. Fallback to POST /api/agents when /api/enrollment-tokens is 404
+        state.enroll_endpoint_mode = "agents-fallback"
+        tok2 = client.create_enrollment_token("docker-new", manager_url=base_url, initiator="admin")
+        assert tok2["token"] == state.issued_token
+        assert tok2["agent_id"] == "agent-109"
+        assert tok2["endpoint"] == "/api/agents"
+
+        # 3. Permission denied (403) surfaces actionable ARCANE_ENROLL_PERMISSION_DENIED error
+        state.enroll_endpoint_mode = "enrollment-tokens"
+        state.enroll_forbid = True
+        try:
+            client.create_enrollment_token("docker-new", manager_url=base_url, initiator="admin")
+            raise AssertionError("Expected ARCANE_ENROLL_PERMISSION_DENIED on 403")
+        except arcane.ArcaneAPIError as err:
+            assert err.code == "ARCANE_ENROLL_PERMISSION_DENIED"
+            assert "Manual Token" in str(err)
+        finally:
+            state.enroll_forbid = False
+
+        # 4. Artifact builder safety & shell-injection rejection
+        artifacts = arcane.build_agent_install_artifacts(
+            base_url,
+            state.issued_token,
+            agent_name="docker-new",
+            transport="auto",
+            install_docker=False,
+            replace_existing=True,
+        )
+        assert "ghcr.io/getarcaneapp/agent:latest" in artifacts["docker_compose_yaml"]
+        assert "ARCANE_AGENT: \"true\"" in artifacts["docker_compose_yaml"] or "ARCANE_AGENT: 'true'" in artifacts["docker_compose_yaml"] or "ARCANE_AGENT=true" in artifacts["docker_compose_yaml"]
+        assert "ghcr.io/getarcaneapp/agent:latest" in artifacts["docker_run_cmd"]
+        assert "umask 077" in artifacts["install_script"]
+        assert "chmod 600" in artifacts["install_script"]
+
+        for bad_name in ("bad;rm -rf /", "$(whoami)", "../evil", ""):
+            try:
+                arcane.validate_agent_name(bad_name)
+                raise AssertionError(f"Should reject agent_name: {bad_name!r}")
+            except arcane.ArcaneConfigError:
+                pass
+        for bad_tok in ("tok;echo pwn", "tok\nnewline", "short", "bad token with space"):
+            try:
+                arcane.validate_enrollment_token(bad_tok)
+                raise AssertionError(f"Should reject enrollment_token: {bad_tok!r}")
+            except arcane.ArcaneConfigError:
+                pass
+        try:
+            arcane.validate_agent_transport("ssh;id")
+            raise AssertionError("Should reject invalid transport")
+        except arcane.ArcaneConfigError:
+            pass
+
+        # 5. End-to-end ArcaneJobManager.start_enroll_job:
+        #    executes installer, waits for agent online, auto-maps in arcane.conf,
+        #    updates status.json, and NEVER leaks raw enrollment token to log/meta files.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            conf_file = tmp_path / "arcane.conf"
+            status_file = tmp_path / "status.json"
+            jobs_dir = tmp_path / "arcane-jobs"
+
+            cfg = arcane.save_config(conf_file, {
+                "enabled": True,
+                "url": base_url,
+                "api_key": state.expected_key,
+                "verify_tls": True,
+                "mappings": {"105": "agent-105"},
+            })
+            status_file.write_text(json.dumps({
+                "generated_at": "2026-12-15T10:00:00Z",
+                "targets": [{"id": "109", "type": "lxc", "name": "docker-new", "node": "pve1", "status": "ok"}],
+            }), encoding="utf-8")
+
+            captured_scripts: list[str] = []
+
+            def fake_executor(target_spec, install_script, *, token_to_redact="", log_fn=None, timeout=300):
+                captured_scripts.append(install_script)
+                assert target_spec["canonical_id"] == "109"
+                assert token_to_redact == state.issued_token
+                if log_fn:
+                    # Even if target output echoed the raw token, log_fn must redact it!
+                    log_fn(f"[Arcane Agent] Deploying with token={state.issued_token}")
+                    log_fn("[Arcane Agent] Container arcane-agent started.")
+                # Simulate the newly installed agent registering with Arcane Manager
+                state.extra_agents.append({
+                    "id": "agent-109",
+                    "name": "docker-new",
+                    "hostname": "docker-new",
+                    "status": "online",
+                })
+                return 0
+
+            mgr = arcane.ArcaneJobManager(jobs_dir)
+            job = mgr.start_enroll_job(
+                cfg,
+                {
+                    "canonical_id": "109",
+                    "target_id": "109",
+                    "display_name": "109 (docker-new)",
+                    "runner_kind": "lxc",
+                    "local_target": True,
+                },
+                agent_name="docker-new",
+                manager_url=base_url,
+                transport="auto",
+                install_docker=False,
+                replace_existing=True,
+                auto_map=True,
+                config_path=conf_file,
+                status_file=status_file,
+                initiator="admin",
+                poll_timeout=5.0,
+                poll_interval=0.05,
+                executor=fake_executor,
+            )
+            jid = job["id"]
+            assert arcane.ARCANE_JOB_ID_RE.fullmatch(jid)
+            deadline = time.monotonic() + 10.0
+            final = job
+            while time.monotonic() < deadline:
+                final = mgr.get_job(jid)
+                if final and final["state"] not in {"running", "cancelling"}:
+                    break
+                time.sleep(0.05)
+
+            assert final and final["state"] == "completed", f"Enroll job failed: {final}"
+            assert final["agent_ids"] == ["agent-109"]
+            assert captured_scripts and "ghcr.io/getarcaneapp/agent:latest" in captured_scripts[0]
+
+            # Strict secret redaction check in BOTH .log and .json files + 0600 file permissions
+            log_path = jobs_dir / f"{jid}.log"
+            meta_path = jobs_dir / f"{jid}.json"
+            assert stat.S_IMODE(log_path.lstat().st_mode) == 0o600
+            assert stat.S_IMODE(meta_path.lstat().st_mode) == 0o600
+            log_text = log_path.read_text(encoding="utf-8")
+            meta_text = meta_path.read_text(encoding="utf-8")
+            assert state.issued_token not in log_text, "Raw enrollment token leaked into job log!"
+            assert state.issued_token not in meta_text, "Raw enrollment token leaked into job metadata!"
+            assert "arc_etkn_***" in log_text
+
+            # Auto-mapping persisted atomically with 0600 permissions
+            reloaded_cfg = arcane.load_config(conf_file)
+            assert reloaded_cfg["mappings"].get("109") == "agent-109"
+            assert reloaded_cfg["mappings"].get("105") == "agent-105"
+
+            # status.json updated with docker info for 109
+            written_status = json.loads(status_file.read_text(encoding="utf-8"))
+            assert written_status["targets"][0]["docker"]["agent_id"] == "agent-109"
+            assert written_status["targets"][0]["docker"]["containers_running"] == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -655,4 +993,6 @@ if __name__ == "__main__":
     test_port_override_html_response_and_legacy_environments()
     test_job_runner_snapshot_and_state_and_status_model()
     test_server_api_v1_diagnostics_and_ui_js()
+    test_http400_check_fallback_scan_patch_and_job_manager()
+    test_phase4_agent_enrollment_and_redaction()
     print("OK: all Arcane integration tests passed")

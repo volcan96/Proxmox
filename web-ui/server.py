@@ -3676,7 +3676,7 @@ ARCANE_STYLES = """<style>
 .arcane-detail-header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
 .arcane-detail-header h4{margin:0}
 .arcane-detail-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
-.arcane-cve-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.arcane-cve-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}
 .arcane-cve-pill{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:.68rem;font-weight:700;border:1px solid var(--line)}
 .arcane-cve-pill.crit{border-color:#f43f5e99;background:#f43f5e26;color:#fda4af}
 .arcane-cve-pill.high{border-color:#f9731699;background:#f9731624;color:#fdba74}
@@ -3698,13 +3698,57 @@ ARCANE_STYLES = """<style>
 .arcane-perms-box{margin-top:12px;font-size:.75rem;color:var(--muted)}
 .arcane-perms-box summary{cursor:pointer;font-weight:600;color:var(--text)}
 .arcane-perms-box code{font-size:.7rem;word-break:break-word}
-.arcane-page-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;align-items:start}
-.arcane-agents-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-top:8px}
-.arcane-agent-card{padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:rgba(148,163,184,.05);display:flex;flex-direction:column;gap:8px}
-.arcane-agent-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.arcane-agent-card-meta{display:flex;flex-wrap:wrap;gap:10px;font-size:.75rem;color:var(--muted)}
-.arcane-agent-card-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+.arcane-page-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;align-items:start}
+.arcane-header-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arcane-toolbar{display:flex;flex-direction:column;gap:12px;margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+.arcane-toolbar-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.arcane-filter-group{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1 1 320px}
+.arcane-filter-group input[type="search"]{flex:1 1 220px;min-width:180px;margin:0}
+.arcane-filter-group select{width:auto;min-width:165px;margin:0}
+.arcane-select-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.arcane-selection-summary{font-size:.78rem;color:var(--muted);font-weight:600;margin-right:4px}
+.arcane-bulk-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.arcane-agents-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:8px}
+.arcane-agent-card{padding:13px 14px;border:1px solid var(--line);border-radius:10px;background:rgba(148,163,184,.05);display:flex;flex-direction:column;gap:9px;transition:border-color .15s,background .15s,box-shadow .15s}
+.arcane-agent-card.selected{border-color:#38bdf8;background:rgba(14,165,233,.11);box-shadow:0 0 0 1px rgba(56,189,248,.35)}
+.arcane-agent-card.offline{opacity:.86}
+.arcane-agent-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.arcane-agent-check{display:flex;align-items:flex-start;gap:9px;cursor:pointer;min-width:0;flex:1;margin:0}
+.arcane-agent-check input[type="checkbox"]{width:16px;height:16px;min-height:16px;margin:2px 0 0;flex:0 0 auto;cursor:pointer}
+.arcane-agent-title{display:flex;flex-direction:column;gap:2px;min-width:0}
+.arcane-agent-title strong{font-size:.92rem;word-break:break-word}
+.arcane-agent-sub{font-size:.72rem;color:var(--muted);word-break:break-all}
+.arcane-agent-badges{display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end}
+.arcane-agent-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,.22);border:1px solid rgba(148,163,184,.12)}
+.arcane-stat-cell{display:flex;flex-direction:column;gap:2px}
+.arcane-stat-cell span{font-size:.66rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+.arcane-stat-cell strong{font-size:.86rem}
+.arcane-stat-cell strong.tone-warn{color:#fcd34d}
+.arcane-stat-cell strong.tone-bad{color:#fda4af}
+.arcane-stat-cell strong.tone-good{color:#6ee7b7}
+.arcane-agent-last-job{font-size:.73rem;color:var(--muted);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.arcane-agent-card-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
+.arcane-agent-card-actions button{padding:6px 9px;font-size:.74rem}
+.arcane-agent-containers{margin-top:4px;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:rgba(15,23,42,.28);font-size:.75rem}
+.arcane-agent-containers[hidden]{display:none}
+.arcane-container-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid rgba(148,163,184,.12)}
+.arcane-container-row:last-child{border-bottom:0}
+.arcane-container-name{font-weight:600;word-break:break-word}
+.arcane-container-img{display:block;font-size:.69rem;color:var(--muted);word-break:break-all}
 .arcane-card-controls{display:flex;align-items:center;gap:8px}
+#arcane-jobs .job-result-summary{margin-top:6px;font-size:.76rem;color:var(--muted)}
+.arcane-add-dialog{width:min(680px,95vw);max-height:90vh;overflow:auto}
+.arcane-modal-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}
+.arcane-modal-header h3{margin:0}
+.arcane-modal-tabs{display:flex;gap:8px;margin-bottom:14px;border-bottom:1px solid var(--line);padding-bottom:10px;flex-wrap:wrap}
+.arcane-tab-btn{padding:7px 12px;font-size:.8rem;border-radius:8px}
+.arcane-tab-btn.active{border-color:#38bdf8;background:rgba(14,165,233,.18);color:var(--text);font-weight:700}
+.arcane-enroll-checks{display:flex;flex-direction:column;gap:8px;margin:10px 0}
+.arcane-enroll-checks label.inline-check{display:flex;flex-direction:row;align-items:center;gap:8px;cursor:pointer;margin:0;font-size:.82rem}
+.arcane-enroll-checks label.inline-check input[type="checkbox"]{width:auto;min-height:auto;margin:0;flex:0 0 auto}
+.arcane-snippet-box{margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:rgba(15,23,42,.35)}
+.arcane-snippet-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:.78rem;font-weight:600}
+.arcane-snippet-pre{margin:0;padding:8px 10px;border-radius:6px;background:rgba(2,6,23,.55);border:1px solid rgba(148,163,184,.18);font-size:.73rem;line-height:1.45;overflow-x:auto;white-space:pre-wrap;word-break:break-all;max-height:200px}
 html[data-theme="porkmox-light"] .docker-badge{background:#e0f2fe;border-color:#0284c766;color:#0369a1}
 html[data-theme="porkmox-light"] .docker-badge.tone-good{background:#d1fae5;border-color:#05966966;color:#047857}
 html[data-theme="porkmox-light"] .docker-badge.tone-warn{background:#fef3c7;border-color:#d9770688;color:#b45309}
@@ -3720,8 +3764,14 @@ html[data-theme="porkmox-light"] .arcane-cve-pill.med{background:#fef9c3;border-
 html[data-theme="porkmox-light"] .arcane-cve-pill.low{background:#e0f2fe;border-color:#0284c766;color:#0369a1}
 html[data-theme="porkmox-light"] .arcane-cve-pill.none{background:#d1fae5;border-color:#05966966;color:#047857}
 html[data-theme="porkmox-light"] .arcane-mapping-row,html[data-theme="porkmox-light"] .arcane-agent-card{background:#f8fafc;border-color:#cbd5e1}
-html[data-theme="classic"] .docker-badge,html[data-theme="classic"] .arcane-detail-section,html[data-theme="classic"] .arcane-mapping-row,html[data-theme="classic"] .arcane-agent-card{border-radius:0}
-@media(max-width:720px){.arcane-mapping-row,.arcane-url-grid{grid-template-columns:1fr}}
+html[data-theme="porkmox-light"] .arcane-agent-card.selected{background:#e0f2fe;border-color:#0284c7;box-shadow:0 0 0 1px rgba(2,132,199,.3)}
+html[data-theme="porkmox-light"] .arcane-agent-stats,html[data-theme="porkmox-light"] .arcane-agent-containers,html[data-theme="porkmox-light"] .arcane-snippet-box{background:#ffffff;border-color:#e2e8f0}
+html[data-theme="porkmox-light"] .arcane-snippet-pre{background:#f8fafc;border-color:#cbd5e1;color:#0f172a}
+html[data-theme="porkmox-light"] .arcane-stat-cell strong.tone-warn{color:#b45309}
+html[data-theme="porkmox-light"] .arcane-stat-cell strong.tone-bad{color:#be123c}
+html[data-theme="porkmox-light"] .arcane-stat-cell strong.tone-good{color:#047857}
+html[data-theme="classic"] .docker-badge,html[data-theme="classic"] .arcane-detail-section,html[data-theme="classic"] .arcane-mapping-row,html[data-theme="classic"] .arcane-agent-card,html[data-theme="classic"] .arcane-agent-stats,html[data-theme="classic"] .arcane-agent-containers,html[data-theme="classic"] .arcane-snippet-box,html[data-theme="classic"] .arcane-snippet-pre{border-radius:0}
+@media(max-width:720px){.arcane-mapping-row,.arcane-url-grid{grid-template-columns:1fr}.arcane-agents-list{grid-template-columns:1fr}}
 </style></head>"""
 
 ARCANE_SETTINGS_CARD_HTML = (
@@ -3736,9 +3786,14 @@ ARCANE_SETTINGS_CARD_HTML = (
 
 ARCANE_PAGE_HTML = (
     '<section id="arcane-page" class="page-section" hidden>'
-    '<div class="section-title"><div><h2>Arcane (Docker)</h2>'
-    '<span class="hint">Arcane stays the Docker control plane; PorkMox sequences snapshots, OS updates, container updates, and Trivy CVE gates.</span>'
-    '</div><button type="button" id="arcane-refresh-summary">Refresh Docker status</button></div>'
+    '<div class="section-title"><div><h2>Arcane Docker Dashboard</h2>'
+    '<span class="hint">Check, update, scan, patch, and onboard Docker containers across all Arcane agents directly from PorkMox.</span>'
+    '</div><div class="arcane-header-controls">'
+    '<span id="arcane-header-pill" class="pill neutral">Disabled</span>'
+    '<button type="button" class="primary" id="arcane-add-agent-btn">+ Add Container / Agent</button>'
+    '<button type="button" id="arcane-toggle-settings">Connection &amp; Settings</button>'
+    '<button type="button" id="arcane-refresh-summary">Refresh Docker status</button>'
+    '</div></div>'
     '<section class="arcane-page-grid">'
     '<section class="management-panel" id="arcane-panel">'
     '<div class="section-title"><div><h2>Connection &amp; Security Policy</h2>'
@@ -3763,8 +3818,8 @@ ARCANE_PAGE_HTML = (
     '<label class="inline-check"><input type="checkbox" id="arcane-update-with-guest" name="update_with_guest"> Default: update Docker after guest OS updates</label>'
     '<label class="inline-check"><input type="checkbox" id="arcane-project-backup" name="project_backup"> Default: create Arcane project backup before update</label>'
     '</div>'
-    '<div class="settings-group"><h3>Target ↔ Arcane Agent Mappings</h3>'
-    '<p class="hint">Map Proxmox guest VMIDs (or host/external IDs) to Arcane Agent UUIDs (use <code>0</code> for the Manager\'s local Docker). Click <strong>Test &amp; Discover Agents</strong> to auto-match by name.</p>'
+    '<div class="settings-group"><h3>Optional Target ↔ Arcane Agent Mappings</h3>'
+    '<p class="hint">All Arcane agents appear automatically on the dashboard below. Map Proxmox VMIDs here if you also want Docker badges on the main Overview page and coordinated OS + Docker snapshots.</p>'
     '<div id="arcane-suggestions" class="arcane-suggestions" hidden></div>'
     '<div id="arcane-mappings-list" class="arcane-mapping-list"></div>'
     '<button type="button" id="arcane-add-mapping">+ Add mapping</button></div>'
@@ -3774,29 +3829,102 @@ ARCANE_PAGE_HTML = (
     '<details class="arcane-perms-box"><summary>Recommended Arcane role permissions for the "porkmox" user</summary>'
     '<p><strong>Phase 1 (read-only):</strong> <code>agents:read, containers:list, containers:read, projects:read, images:read, updater:read, vulnerabilities:read</code></p>'
     '<p><strong>Phase 2 (updates &amp; backups):</strong> <code>containers:update, containers:redeploy, images:pull, projects:deploy, projects:backup, updater:run</code></p>'
-    '<p><strong>Phase 3 (Trivy security gate):</strong> <code>vulnerabilities:read, vulnerabilities:scan</code></p>'
+    '<p><strong>Phase 3 (Trivy scan &amp; Copacetic patch):</strong> <code>vulnerabilities:read, vulnerabilities:scan, vulnerabilities:patch</code></p>'
+    '<p><strong>Phase 4 (one-click agent enrollment):</strong> <code>agents:create, enrollment-tokens:create</code> (or paste a single-use token manually)</p>'
     '</details></section>'
+    '<section class="overview-actions-card" id="arcane-overview-card">'
+    '<h2>Docker fleet overview</h2>'
+    '<section class="summary dashboard-kpis" id="arcane-kpis">'
+    '<div class="metric"><strong id="arcane-kpi-agents">–</strong><span>Arcane agents</span></div>'
+    '<div class="metric"><strong id="arcane-kpi-online">–</strong><span>online</span></div>'
+    '<div class="metric"><strong id="arcane-kpi-containers">–</strong><span>containers up</span></div>'
+    '<div class="metric"><strong id="arcane-kpi-updates">–</strong><span>image updates</span></div>'
+    '<div class="metric"><strong id="arcane-kpi-cves">–</strong><span>crit / high CVEs</span></div>'
+    '<div class="metric"><strong id="arcane-kpi-attention">–</strong><span>needs attention</span></div>'
+    '</section>'
+    '<div class="arcane-toolbar" id="arcane-actions-bar">'
+    '<div class="arcane-toolbar-row">'
+    '<div class="arcane-filter-group">'
+    '<input type="search" id="arcane-filter-search" placeholder="Filter agents by name, host, container, or ID…" aria-label="Filter Arcane agents">'
+    '<select id="arcane-filter-status" aria-label="Filter Arcane agents by status">'
+    '<option value="all">All agents</option>'
+    '<option value="attention">Needs attention</option>'
+    '<option value="updates">Updates available</option>'
+    '<option value="cves">Open CVEs</option>'
+    '<option value="online">Online only</option>'
+    '<option value="offline">Offline only</option>'
+    '<option value="mapped">Mapped to Proxmox</option>'
+    '</select>'
+    '</div>'
+    '<div class="arcane-select-group">'
+    '<span id="arcane-selection-summary" class="arcane-selection-summary">0 agents</span>'
+    '<button type="button" id="arcane-select-all">Select all</button>'
+    '<button type="button" id="arcane-select-attention">Select attention</button>'
+    '<button type="button" id="arcane-select-clear">Clear</button>'
+    '</div>'
+    '</div>'
+    '<div class="arcane-toolbar-row">'
+    '<div class="arcane-bulk-actions">'
+    '<button type="button" id="arcane-bulk-check">Check updates</button>'
+    '<button type="button" class="primary" id="arcane-bulk-update">Update containers</button>'
+    '<button type="button" id="arcane-bulk-scan">Scan CVEs</button>'
+    '<button type="button" id="arcane-bulk-patch">Patch CVEs</button>'
+    '</div>'
+    '</div>'
+    '</div>'
+    '</section>'
     '<section class="management-panel" id="arcane-agents-overview">'
-    '<div class="section-title"><div><h2>Mapped Docker Agents</h2>'
-    '<span class="hint">Live container, image update, and Trivy vulnerability status for mapped Proxmox targets.</span>'
+    '<div class="section-title"><div><h2 id="arcane-agents-heading">Arcane Agents</h2>'
+    '<span class="hint">Select one or more agents for bulk actions, or run check, update, scan, and patch directly per agent.</span>'
     '</div></div>'
-    '<div id="arcane-agents-list" class="arcane-agents-list"><p class="empty">Enable Arcane and save at least one target mapping to view live Docker status here.</p></div>'
+    '<div id="arcane-agents-list" class="arcane-agents-list"><p class="empty">Enable Arcane and save your Manager URL &amp; API key to load your Docker agents.</p></div>'
+    '</section>'
+    '<section id="arcane-jobs" class="jobs">'
+    '<div class="section-title"><h2>Arcane Jobs</h2><span class="job-summary">Live Docker check, update, scan &amp; patch jobs</span></div>'
+    '<div class="empty job-empty">No active or recent Arcane jobs.</div>'
     '</section>'
     '</section></section>'
 )
 
 ARCANE_JS = """
-    let arcaneSummary={enabled:false,configured:false,targets:{},totals:{}};
+    let arcaneSummary={enabled:false,configured:false,agents:[],targets:{},totals:{}};
     let arcaneConfigCache=null;
     let arcaneLastSuggestions=[];
+    let arcaneSelectedIds=new Set();
+    let arcaneExpandedContainers=new Set();
+    let arcaneSettingsOpen=null;
+    let arcaneJobs=[];
+    let arcaneJobsExpanded=true;
+    let arcaneJobsUserCollapsed=false;
+    let arcaneOpenJobLogId=null;
+    let arcaneJobLogAutoFollow=true;
+    let arcaneJobLogScrollTop=0;
+    let arcaneJobPollTimer=null;
+    let arcaneHadRunningJob=false;
     const safeArcaneHref=url=>typeof url==='string'&&/^https?:\\/\\//i.test(url)?url:'';
     const arcaneTargetInfo=t=>{if(!t)return null;const id=String(t.id||'');const live=arcaneSummary?.enabled&&arcaneSummary.targets?arcaneSummary.targets[id]:null;if(live)return live;if(t.docker&&typeof t.docker==='object')return t.docker;return null};
+    const isArcaneJobActive=j=>Boolean(j&&['running','cancelling','starting','queued'].includes(String(j.state||'').toLowerCase()));
     const formatArcaneBadge=info=>{if(!info)return null;const status=String(info.status||'unknown').toLowerCase(),upd=Number(info.updates_available||0),cves=info.cve_counts||{},crit=Number(cves.critical||info.critical_cves||0),high=Number(cves.high||info.high_cves||0),running=Number(info.containers_running||0),total=Number(info.containers_total||0);let text='Docker',tone='neutral';if(status==='offline'){text='Docker · Offline';tone='bad'}else if(crit>0){text=`Docker · ${crit} Critical CVE${crit===1?'':'s'}`;tone='bad'}else if(upd>0){text=`Docker · ${upd} update${upd===1?'':'s'}`;tone='warn'}else if(high>0){text=`Docker · ${high} High CVE${high===1?'':'s'}`;tone='warn'}else if(total>0){text=`Docker · ${running}/${total} up`;tone='good'}else{text=`Docker · ${status==='online'?'Online':status}`;tone=status==='online'?'good':'neutral'}return{text,tone,href:safeArcaneHref(info.deep_link||'')}};
     function updateArcaneEffectiveUrlPreview(){const hint=document.getElementById('arcane-effective-url');if(!hint)return;const rawUrl=(document.getElementById('arcane-url')?.value||'').trim(),rawPort=(document.getElementById('arcane-port')?.value||'').trim();if(!rawUrl){hint.textContent='';return}try{const parsed=new URL(rawUrl);if(rawPort){const p=Number(rawPort);if(Number.isInteger(p)&&p>=1&&p<=65535)parsed.port=String(p)}const defaultPort=parsed.protocol==='https:'?'443':'80';const shownPort=parsed.port||`${defaultPort} (default ${parsed.protocol==='https:'?'HTTPS':'HTTP'})`;const cleanPath=parsed.pathname.replace(/\\/+$/,'');hint.textContent=`Will connect to: ${parsed.protocol}//${parsed.hostname}:${shownPort}${cleanPath}`}catch(_err){hint.textContent=''}}
-    function renderArcaneOverviewList(){const host=document.getElementById('arcane-agents-list');if(!host)return;if(arcaneSummary?.error){host.innerHTML=`<div class="arcane-error-banner"><strong>Could not connect to Arcane Manager:</strong> ${esc(arcaneSummary.error)}</div>`;return}const isEnabled=Boolean(arcaneSummary?.enabled||arcaneConfigCache?.enabled);if(!isEnabled){host.innerHTML='<p class="empty">Arcane integration is currently disabled. Enable it above and save to view mapped Docker agents.</p>';return}if(!arcaneSummary?.configured&&!arcaneConfigCache?.configured){host.innerHTML='<p class="empty">Configure Arcane Manager URL and API key above, then save.</p>';return}const entries=Object.entries(arcaneSummary.targets||{});if(!entries.length){host.innerHTML='<p class="empty">No mapped targets yet. Click <strong>Test &amp; Discover Agents</strong> above to auto-match your Proxmox guests.</p>';return}host.replaceChildren(...entries.map(([tid,info])=>{const card=document.createElement('article');card.className='arcane-agent-card';const badge=formatArcaneBadge(info),href=safeArcaneHref(info.deep_link||''),cves=info.cve_counts||{},crit=Number(cves.critical||0),high=Number(cves.high||0);const targetRec=Array.isArray(currentStatus?.targets)?currentStatus.targets.find(t=>String(t.id)===String(tid)):null;const title=targetRec?`${tid} · ${targetRec.name||tid}`:tid;card.innerHTML=`<div class="arcane-agent-card-head"><strong>${esc(title)}</strong><span class="pill ${esc(badge?.tone||'neutral')}">${esc(info.status||'unknown')}</span></div><div class="arcane-agent-card-meta"><span>Agent: <strong>${esc(info.agent_name||info.agent_id||'—')}</strong></span><span>Containers: <strong>${Number(info.containers_running||0)}/${Number(info.containers_total||0)}</strong></span><span>Updates: <strong>${Number(info.updates_available||0)}</strong></span><span>CVEs: <strong>${crit} Crit / ${high} High</strong></span></div><div class="arcane-agent-card-actions"><button type="button" data-ov-check>Check</button><button type="button" class="primary" data-ov-upd>Update Docker</button><button type="button" data-ov-both>Update OS + Docker</button>${href?`<a class="job-download" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open in Arcane ↗</a>`:''}</div>`;card.querySelector('[data-ov-check]').onclick=ev=>checkArcaneTarget(tid,ev.currentTarget);card.querySelector('[data-ov-upd]').onclick=ev=>triggerArcaneUpdate(tid,false,ev.currentTarget);card.querySelector('[data-ov-both]').onclick=ev=>triggerArcaneUpdate(tid,true,ev.currentTarget);return card}))}
-    async function loadArcaneSummary(force=false){if(!window.__uu_authenticated)return;try{const data=await api(`/api/arcane/summary${force?'?force=1':''}`);arcaneSummary=data&&typeof data==='object'?data:{enabled:false,configured:false,targets:{},totals:{}};renderArcaneOverviewList();if(currentStatus?.targets)render(currentStatus)}catch(err){if(arcaneConfigCache?.enabled||arcaneSummary?.enabled){arcaneSummary={enabled:true,configured:true,targets:{},totals:{},error:err?.message||'Could not connect to Arcane Manager.'};renderArcaneOverviewList()}}}
+    function syncArcaneSettingsVisibility(){const panel=document.getElementById('arcane-panel'),btn=document.getElementById('arcane-toggle-settings');if(!panel)return;const ready=Boolean((arcaneSummary?.enabled||arcaneConfigCache?.enabled)&&(arcaneSummary?.configured||arcaneConfigCache?.configured)&&!arcaneSummary?.error);const open=arcaneSettingsOpen===null?!ready:Boolean(arcaneSettingsOpen);panel.hidden=!open;if(btn){btn.textContent=open?'Hide Settings':'Connection & Settings';btn.setAttribute('aria-expanded',String(open))}}
+    function arcaneAllAgents(){if(Array.isArray(arcaneSummary?.agents)&&arcaneSummary.agents.length)return arcaneSummary.agents;const entries=Object.entries(arcaneSummary?.targets||{});return entries.map(([tid,info])=>Object.assign({},info,{mapped_target_id:tid}))}
+    function arcaneAgentNeedsAttention(a){if(!a)return false;const st=String(a.status||'').toLowerCase(),cves=a.cve_counts||{};return st==='offline'||Number(a.updates_available||0)>0||Number(cves.critical||0)>0||Number(cves.high||0)>0}
+    function arcaneFilteredAgents(){const all=arcaneAllAgents();const q=(document.getElementById('arcane-filter-search')?.value||'').trim().toLowerCase();const filter=document.getElementById('arcane-filter-status')?.value||'all';return all.filter(a=>{const st=String(a.status||'unknown').toLowerCase(),cves=a.cve_counts||{},totalCves=Number(cves.critical||0)+Number(cves.high||0)+Number(cves.medium||0)+Number(cves.low||0);if(filter==='attention'&&!arcaneAgentNeedsAttention(a))return false;if(filter==='updates'&&Number(a.updates_available||0)<=0)return false;if(filter==='cves'&&totalCves<=0)return false;if(filter==='online'&&st!=='online')return false;if(filter==='offline'&&st!=='offline')return false;if(filter==='mapped'&&!a.mapped_target_id)return false;if(!q)return true;const hay=[a.agent_name,a.agent_id,a.hostname,a.mapped_target_id,...(Array.isArray(a.containers)?a.containers.map(c=>`${c.name||''} ${c.image||''}`):[])].join(' ').toLowerCase();return hay.includes(q)})}
+    function arcaneLatestResultForAgent(agentId){for(const j of arcaneJobs){const res=j?.results&&typeof j.results==='object'?j.results[String(agentId)]:null;if(res)return{job:j,result:res}}return null}
+    function renderArcaneKpis(){const all=arcaneAllAgents(),totals=arcaneSummary?.totals||{};const enabled=Boolean(arcaneSummary?.enabled&&arcaneSummary?.configured&&!arcaneSummary?.error);const set=(id,val)=>{const el=document.getElementById(id);if(el)el.textContent=val};if(!enabled){['arcane-kpi-agents','arcane-kpi-online','arcane-kpi-containers','arcane-kpi-updates','arcane-kpi-cves','arcane-kpi-attention'].forEach(id=>set(id,'–'));return}const agentsTotal=Number(totals.agents_total??all.length),agentsOnline=Number(totals.agents_online??all.filter(a=>String(a.status||'').toLowerCase()==='online').length),cRun=Number(totals.containers_running??all.reduce((s,a)=>s+Number(a.containers_running||0),0)),cTot=Number(totals.containers_total??all.reduce((s,a)=>s+Number(a.containers_total||0),0)),upd=Number(totals.updates_available??all.reduce((s,a)=>s+Number(a.updates_available||0),0)),crit=Number(totals.critical_cves??all.reduce((s,a)=>s+Number((a.cve_counts||{}).critical||0),0)),high=Number(totals.high_cves??all.reduce((s,a)=>s+Number((a.cve_counts||{}).high||0),0)),attn=Number(totals.needs_attention??all.filter(arcaneAgentNeedsAttention).length);set('arcane-kpi-agents',String(agentsTotal));set('arcane-kpi-online',`${agentsOnline}/${agentsTotal}`);set('arcane-kpi-containers',`${cRun}/${cTot}`);set('arcane-kpi-updates',String(upd));set('arcane-kpi-cves',`${crit} / ${high}`);set('arcane-kpi-attention',String(attn))}
+    function updateArcaneSelectionControls(){const all=arcaneAllAgents(),visible=arcaneFilteredAgents();const validIds=new Set(all.map(a=>String(a.agent_id)));for(const id of [...arcaneSelectedIds]){if(!validIds.has(id))arcaneSelectedIds.delete(id)}const selVisible=visible.filter(a=>arcaneSelectedIds.has(String(a.agent_id)));const selCount=arcaneSelectedIds.size,visCount=visible.length;const summaryEl=document.getElementById('arcane-selection-summary');if(summaryEl){if(selCount>0)summaryEl.textContent=`${selCount} of ${all.length} agent${all.length===1?'':'s'} selected`;else if(all.length>0)summaryEl.textContent=`${visCount} agent${visCount===1?'':'s'} · actions run on all visible`;else summaryEl.textContent='0 agents'}const hasTargets=selCount>0||visCount>0,enabled=Boolean(arcaneSummary?.enabled&&arcaneSummary?.configured&&!arcaneSummary?.error);const suffix=selCount>0?` (${selCount})`:visCount>0?` (${visCount})`:'';const mapBtn=[['arcane-bulk-check',selCount>0?'Check selected':'Check all'],['arcane-bulk-update',selCount>0?'Update selected':'Update all'],['arcane-bulk-scan',selCount>0?'Scan CVEs':'Scan all CVEs'],['arcane-bulk-patch',selCount>0?'Patch CVEs':'Patch all CVEs']];mapBtn.forEach(([id,label])=>{const b=document.getElementById(id);if(!b)return;b.textContent=`${label}${suffix}`;b.disabled=!enabled||!hasTargets});const selClear=document.getElementById('arcane-select-clear');if(selClear)selClear.disabled=selCount===0;const selAll=document.getElementById('arcane-select-all');if(selAll)selAll.disabled=!enabled||visCount===0;const selAttn=document.getElementById('arcane-select-attention');if(selAttn)selAttn.disabled=!enabled||!visible.some(arcaneAgentNeedsAttention)}
+    function renderArcaneOverviewList(){renderArcaneKpis();syncArcaneSettingsVisibility();const host=document.getElementById('arcane-agents-list'),heading=document.getElementById('arcane-agents-heading');if(!host)return;if(arcaneSummary?.error){if(heading)heading.textContent='Arcane Agents';host.innerHTML=`<div class="arcane-error-banner"><strong>Could not connect to Arcane Manager:</strong> ${esc(arcaneSummary.error)}</div>`;updateArcaneSelectionControls();return}const isEnabled=Boolean(arcaneSummary?.enabled||arcaneConfigCache?.enabled);if(!isEnabled){if(heading)heading.textContent='Arcane Agents';host.innerHTML='<p class="empty">Arcane integration is currently disabled. Enable it in Connection &amp; Settings above to manage your Docker agents.</p>';updateArcaneSelectionControls();return}if(!arcaneSummary?.configured&&!arcaneConfigCache?.configured){if(heading)heading.textContent='Arcane Agents';host.innerHTML='<p class="empty">Configure Arcane Manager URL and API key above, then save.</p>';updateArcaneSelectionControls();return}const all=arcaneAllAgents(),visible=arcaneFilteredAgents();if(heading)heading.textContent=all.length?`Arcane Agents (${visible.length}${visible.length!==all.length?` of ${all.length}`:''})`:'Arcane Agents';updateArcaneSelectionControls();if(!all.length){host.innerHTML='<p class="empty">Connected to Arcane Manager, but no agents were reported yet. Check your API key permissions (<code>agents:read</code>) or enroll an agent in Arcane.</p>';return}if(!visible.length){host.innerHTML='<p class="empty">No Arcane agents match the current filter.</p>';return}host.replaceChildren(...visible.map(info=>{const aid=String(info.agent_id||''),name=String(info.agent_name||aid||'Agent'),status=String(info.status||'unknown').toLowerCase(),cves=info.cve_counts||{},crit=Number(cves.critical||0),high=Number(cves.high||0),med=Number(cves.medium||0),low=Number(cves.low||0),upd=Number(info.updates_available||0),cRun=Number(info.containers_running||0),cTot=Number(info.containers_total||0),href=safeArcaneHref(info.deep_link||''),mappedTid=info.mapped_target_id?String(info.mapped_target_id):'',containers=Array.isArray(info.containers)?info.containers:[];const selected=arcaneSelectedIds.has(aid),expanded=arcaneExpandedContainers.has(aid);const targetRec=mappedTid&&Array.isArray(currentStatus?.targets)?currentStatus.targets.find(t=>String(t.id)===mappedTid):null;const mappedLabel=mappedTid?(targetRec?`${mappedTid} · ${targetRec.name||mappedTid}`:mappedTid):'';const statusTone=status==='online'?'good':status==='offline'?'bad':'neutral';const cvePills=(crit+high+med+low)===0?'<span class="arcane-cve-pill none">No CVEs</span>':[crit?`<span class="arcane-cve-pill crit">${crit} Crit</span>`:'',high?`<span class="arcane-cve-pill high">${high} High</span>`:'',med?`<span class="arcane-cve-pill med">${med} Med</span>`:'',low?`<span class="arcane-cve-pill low">${low} Low</span>`:''].filter(Boolean).join('');const latest=arcaneLatestResultForAgent(aid);const latestHtml=latest?`<div class="arcane-agent-last-job"><span class="pill ${latest.result.status==='completed'?'good':latest.result.status==='failed'?'bad':'warn'}">${esc(latest.job.action_label||latest.job.action||'Job')}: ${esc(latest.result.status||'done')}</span><span>${esc(latest.result.detail||'')}</span></div>`:'';const containersHtml=containers.length?containers.map(c=>`<div class="arcane-container-row"><div><span class="arcane-container-name">${esc(c.name||'container')}</span><span class="arcane-container-img">${esc(c.image||'')}</span></div><span class="pill ${String(c.state||'').toLowerCase()==='running'?'good':'neutral'}">${esc(c.state||'unknown')}</span></div>`).join(''):'<p class="empty">No containers reported on this agent.</p>';const card=document.createElement('article');card.className=`arcane-agent-card${selected?' selected':''}${status==='offline'?' offline':''}`;card.dataset.agentId=aid;card.innerHTML=`<div class="arcane-agent-card-head"><label class="arcane-agent-check"><input type="checkbox" data-agent-select${selected?' checked':''}><span class="arcane-agent-title"><strong>${esc(name)}</strong><span class="arcane-agent-sub">${esc(info.hostname&&info.hostname!==name?`${info.hostname} · ${aid}`:aid)}</span></span></label><div class="arcane-agent-badges">${mappedLabel?`<span class="pill neutral" title="Mapped Proxmox target">PVE ${esc(mappedLabel)}</span>`:''}<span class="pill ${statusTone}">${esc(status==='online'?'Online':status==='offline'?'Offline':status)}</span></div></div><div class="arcane-agent-stats"><div class="arcane-stat-cell"><span>Containers</span><strong class="${cTot>0&&cRun===cTot?'tone-good':''}">${cRun}/${cTot} up</strong></div><div class="arcane-stat-cell"><span>Image updates</span><strong class="${upd>0?'tone-warn':'tone-good'}">${upd}</strong></div><div class="arcane-stat-cell"><span>Vulnerabilities</span><div class="arcane-cve-pills">${cvePills}</div></div></div>${latestHtml}<div class="arcane-agent-card-actions"><button type="button" data-ag-check>Check</button><button type="button" class="primary" data-ag-update>Update</button><button type="button" data-ag-scan>Scan</button><button type="button" data-ag-patch>Patch</button><button type="button" data-ag-containers>${expanded?'Hide containers':`Containers (${cTot})`}</button>${mappedTid?'<button type="button" data-ag-both>OS + Docker</button>':''}${href?`<a class="job-download" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Arcane ↗</a>`:''}</div><div class="arcane-agent-containers"${expanded?'':' hidden'}>${containersHtml}</div>`;const cb=card.querySelector('[data-agent-select]');cb.addEventListener('change',()=>{if(cb.checked)arcaneSelectedIds.add(aid);else arcaneSelectedIds.delete(aid);card.classList.toggle('selected',cb.checked);updateArcaneSelectionControls()});card.querySelector('[data-ag-check]').onclick=ev=>startArcaneAgentsJob('check',[aid],{[aid]:name},ev.currentTarget);card.querySelector('[data-ag-update]').onclick=ev=>startArcaneAgentsJob('update',[aid],{[aid]:name},ev.currentTarget);card.querySelector('[data-ag-scan]').onclick=ev=>startArcaneAgentsJob('scan',[aid],{[aid]:name},ev.currentTarget);card.querySelector('[data-ag-patch]').onclick=ev=>startArcaneAgentsJob('patch',[aid],{[aid]:name},ev.currentTarget);card.querySelector('[data-ag-containers]').onclick=()=>{if(arcaneExpandedContainers.has(aid))arcaneExpandedContainers.delete(aid);else arcaneExpandedContainers.add(aid);renderArcaneOverviewList()};const bothBtn=card.querySelector('[data-ag-both]');if(bothBtn&&mappedTid)bothBtn.onclick=ev=>triggerArcaneUpdate(mappedTid,true,ev.currentTarget);return card}))}
+    async function loadArcaneSummary(force=false){if(!window.__uu_authenticated)return;try{const data=await api(`/api/arcane/summary${force?'?force=1':''}`);arcaneSummary=data&&typeof data==='object'?data:{enabled:false,configured:false,agents:[],targets:{},totals:{}};renderArcaneOverviewList();if(currentStatus?.targets)render(currentStatus)}catch(err){if(arcaneConfigCache?.enabled||arcaneSummary?.enabled){arcaneSummary={enabled:true,configured:true,agents:[],targets:{},totals:{},error:err?.message||'Could not connect to Arcane Manager.'};renderArcaneOverviewList()}}}
+    async function startArcaneAgentsJob(action,agentIds,agentNames={},btn=null){const ids=Array.isArray(agentIds)?agentIds.filter(Boolean):[];if(!ids.length){notice('Select or show at least one Arcane agent first.',true);return}const verbs={check:'Check image updates',update:'Update Docker containers',scan:'Scan images for CVEs (Trivy)',patch:'Patch image CVEs (Copacetic)'};const label=verbs[action]||action;if((action==='update'||action==='patch')&&!confirm(`${label} on ${ids.length} Arcane agent${ids.length===1?'':'s'}?\\n\\nLive progress and logs will appear in the Arcane Jobs section below.`))return;const orig=btn?btn.textContent:'';if(btn){btn.disabled=true;btn.textContent='Starting…'}try{const d=await api('/api/arcane/jobs/run',{method:'POST',body:JSON.stringify({action,agent_ids:ids,agent_names:agentNames})});notice(d.message||`Started Arcane ${action} job.`);arcaneJobsUserCollapsed=false;arcaneJobsExpanded=true;if(d.job?.id)arcaneOpenJobLogId=d.job.id;await loadArcaneJobs();document.getElementById('arcane-jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(err){notice(err.message||`Could not start Arcane ${action} job.`,true)}finally{if(btn&&btn.isConnected){btn.disabled=false;btn.textContent=orig||label;updateArcaneSelectionControls()}}}
+    function startArcaneBulkJob(action,btn=null){const visible=arcaneFilteredAgents();const chosen=arcaneSelectedIds.size>0?arcaneAllAgents().filter(a=>arcaneSelectedIds.has(String(a.agent_id))):visible;const ids=chosen.map(a=>String(a.agent_id)).filter(Boolean);const names={};chosen.forEach(a=>{names[String(a.agent_id)]=String(a.agent_name||a.agent_id)});startArcaneAgentsJob(action,ids,names,btn)}
+    async function loadArcaneJobLog(jobId,node){if(!jobId||!node)return;try{const d=await api(`/api/arcane/jobs/${encodeURIComponent(jobId)}/log`);if(arcaneOpenJobLogId!==jobId||!node.isConnected)return;const wasBottom=arcaneJobLogAutoFollow;node.textContent=d.log||'Waiting for Arcane job output…';if(wasBottom)node.scrollTop=node.scrollHeight;else node.scrollTop=arcaneJobLogScrollTop}catch(err){if(arcaneOpenJobLogId===jobId&&node.isConnected)node.textContent=err.message||'Job log is not available yet.'}}
+    async function cancelArcaneJob(jobId,btn=null){if(!jobId||!confirm(`Stop running Arcane job ${jobId}?`))return;if(btn)btn.disabled=true;try{const d=await api(`/api/arcane/jobs/${encodeURIComponent(jobId)}/cancel`,{method:'POST',body:'{}'});notice(d.message||'Stop requested.');await loadArcaneJobs()}catch(err){notice(err.message||'Could not stop Arcane job.',true)}finally{if(btn&&btn.isConnected)btn.disabled=false}}
+    async function clearArcaneJobs(includeRunning=false,btn=null){if(includeRunning&&!confirm('Stop all running Arcane jobs and clear the Arcane job history?'))return;if(btn)btn.disabled=true;try{const d=await api('/api/arcane/jobs/clear',{method:'POST',body:JSON.stringify({include_running:Boolean(includeRunning)})});notice(d.message||'Arcane jobs cleared.');if(includeRunning)arcaneOpenJobLogId=null;await loadArcaneJobs()}catch(err){notice(err.message||'Could not clear Arcane jobs.',true)}finally{if(btn&&btn.isConnected)btn.disabled=false}}
+    function renderArcaneJobs(){const n=document.getElementById('arcane-jobs');if(!n)return;if(!arcaneJobs.length){arcaneOpenJobLogId=null;n.classList.remove('collapsed');n.innerHTML='<div class="section-title"><h2>Arcane Jobs</h2><span class="job-summary">Live Docker check, update, scan &amp; patch jobs</span></div><div class="empty job-empty">No active or recent Arcane jobs. Select agents above and click Check, Update, Scan, or Patch.</div>';return}if(arcaneOpenJobLogId&&!arcaneJobs.some(j=>String(j.id||j.unit)===arcaneOpenJobLogId))arcaneOpenJobLogId=null;const runningCount=arcaneJobs.filter(isArcaneJobActive).length,finishedCount=arcaneJobs.length-runningCount;if(runningCount>0&&!arcaneJobsUserCollapsed)arcaneJobsExpanded=true;let list=n.querySelector('.job-list');if(!list||!n.querySelector('.job-toggle')){n.innerHTML='<div class="section-title"><button type="button" class="job-toggle"><span class="chevron" aria-hidden="true"></span><span>Arcane Jobs <span class="job-count"></span></span></button><div class="job-header-actions"><span class="job-summary">Server-side state · logs saved per run</span><button type="button" id="arcane-jobs-clear-finished" class="job-clear-btn">Clear finished</button><button type="button" id="arcane-jobs-clear-all" class="danger job-clear-btn" hidden>Stop &amp; clear all</button></div></div><div class="job-list"></div>';n.querySelector('.job-toggle').addEventListener('click',()=>{arcaneJobsExpanded=!arcaneJobsExpanded;arcaneJobsUserCollapsed=!arcaneJobsExpanded;n.classList.toggle('collapsed',!arcaneJobsExpanded)});n.querySelector('#arcane-jobs-clear-finished').addEventListener('click',ev=>clearArcaneJobs(false,ev.currentTarget));n.querySelector('#arcane-jobs-clear-all').addEventListener('click',ev=>clearArcaneJobs(true,ev.currentTarget));list=n.querySelector('.job-list')}n.classList.toggle('collapsed',!arcaneJobsExpanded);n.querySelector('.job-count').textContent=`(${runningCount} running, ${finishedCount} finished)`;const clearFin=n.querySelector('#arcane-jobs-clear-finished'),clearAll=n.querySelector('#arcane-jobs-clear-all');if(clearFin)clearFin.disabled=finishedCount===0;if(clearAll){clearAll.hidden=runningCount===0;clearAll.disabled=arcaneJobs.length===0}const existing=new Map([...list.querySelectorAll('.job')].map(el=>[el.dataset.jobId,el]));const seen=new Set();for(const j of arcaneJobs){const jid=String(j.id||j.unit||'');if(!jid)continue;seen.add(jid);let item=existing.get(jid);const active=isArcaneJobActive(j),open=jid===arcaneOpenJobLogId;if(!item){item=document.createElement('div');item.className='job';item.dataset.jobId=jid;item.innerHTML=`<code class="arcane-job-id"></code><span class="arcane-job-title"></span><span class="pill arcane-job-pill"></span><button type="button" class="danger job-stop-btn" data-aj-stop hidden>Stop</button><button type="button" data-aj-log>Show log</button><div class="job-progress" hidden><div class="job-progress-head"><span class="job-progress-label"></span><strong class="job-progress-pct"></strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="job-progress-fill"></div></div></div><div class="job-diagnostic" hidden></div><div class="log-actions" hidden><a class="job-download" href="/api/arcane/jobs/${encodeURIComponent(jid)}/download">Download full log</a><button type="button" class="job-download" data-aj-copy>Copy log</button><button type="button" class="job-download" data-aj-latest>Jump to latest</button></div><div class="log" id="arcane-log-${esc(jid)}" hidden></div><small class="job-meta"></small>`;item.querySelector('[data-aj-stop]').addEventListener('click',ev=>cancelArcaneJob(jid,ev.currentTarget));item.querySelector('[data-aj-log]').addEventListener('click',async()=>{if(arcaneOpenJobLogId===jid){arcaneOpenJobLogId=null;renderArcaneJobs();return}arcaneOpenJobLogId=jid;arcaneJobLogAutoFollow=true;arcaneJobLogScrollTop=0;renderArcaneJobs();const logEl=item.querySelector('.log');await loadArcaneJobLog(jid,logEl)});item.querySelector('[data-aj-copy]').addEventListener('click',async ev=>{const b=ev.currentTarget,orig=b.textContent,logEl=item.querySelector('.log');let text=logEl?.textContent||'';try{const fresh=await api(`/api/arcane/jobs/${encodeURIComponent(jid)}/log`);if(fresh?.log)text=fresh.log}catch(_err){}const ok=await copyTextToClipboard(text);b.textContent=ok?'Copied!':'Copy failed';setTimeout(()=>{if(b.isConnected)b.textContent=orig},1800)});item.querySelector('[data-aj-latest]').addEventListener('click',()=>{const logEl=item.querySelector('.log');if(logEl){arcaneJobLogAutoFollow=true;logEl.scrollTop=logEl.scrollHeight}});const logNode=item.querySelector('.log');logNode.addEventListener('scroll',()=>{arcaneJobLogScrollTop=logNode.scrollTop;arcaneJobLogAutoFollow=(logNode.scrollHeight-logNode.scrollTop-logNode.clientHeight)<28});list.appendChild(item)}item.dataset.running=String(active);item.querySelector('.arcane-job-id').textContent=jid;item.querySelector('.arcane-job-id').title=jid;const actionTag=String(j.action_label||j.action||'Arcane').toUpperCase();item.querySelector('.arcane-job-title').textContent=`${actionTag} · ${j.target_summary||'Arcane agents'}`;const pill=item.querySelector('.arcane-job-pill');const st=String(j.state||'unknown');pill.textContent=st==='completed_with_warnings'?'Please check':st;pill.className=`pill arcane-job-pill ${st==='completed'?'good':st==='failed'||st==='interrupted'||st==='cancelled'?'bad':'warn'}`;item.querySelector('[data-aj-stop]').hidden=!active;item.querySelector('[data-aj-log]').textContent=open?'Hide log':'Show log';const pWrap=item.querySelector('.job-progress');if(active){pWrap.hidden=false;const prog=j.progress||{};const pct=Number(prog.percent||0),cur=Number(prog.current||0),tot=Number(prog.total||0);pWrap.querySelector('.job-progress-label').textContent=prog.label||`Running ${j.action_label||j.action||'job'}…`;pWrap.querySelector('.job-progress-pct').textContent=tot>0?`${pct}% · ${cur}/${tot}`:`${pct}%`;const fill=pWrap.querySelector('.job-progress-fill');fill.style.width=`${Math.max(5,pct)}%`;fill.classList.toggle('indeterminate',tot===0)}else{pWrap.hidden=true}const diagEl=item.querySelector('.job-diagnostic');const errs=Array.isArray(j.errors)?j.errors:[],warns=Array.isArray(j.warnings)?j.warnings:[];if(!active&&(j.summary||errs.length||warns.length)){diagEl.hidden=false;const sev=st==='failed'||st==='interrupted'||errs.length?'bad':st==='completed_with_warnings'||warns.length?'warn':'info';diagEl.className=`job-diagnostic tone-${sev}`;const head=sev==='bad'?'Error':sev==='warn'?'Warning':'Summary';const lines=[...errs,...warns].slice(0,3);diagEl.innerHTML=`<div class="job-diagnostic-summary"><strong>${esc(head)}:</strong> <span>${esc(j.summary||lines[0]||'')}</span></div>${lines.length?`<div class="job-diagnostic-lines">${lines.map(l=>`<code>${esc(l)}</code>`).join('')}</div>`:''}`}else{diagEl.hidden=true}item.querySelector('.log-actions').hidden=!open;const logEl=item.querySelector('.log');logEl.hidden=!open;const started=j.started_at?date(j.started_at):'Unknown';let dur='';if(j.started_at){const end=j.finished_at?Date.parse(j.finished_at):Date.now(),s=Date.parse(j.started_at);if(Number.isFinite(s)&&Number.isFinite(end))dur=` · ${Math.max(0,Math.round((end-s)/1000))}s`}item.querySelector('.job-meta').textContent=`Started ${started}${dur} · Exit ${j.exit_code===null||j.exit_code===undefined?'—':j.exit_code}`}for(const [jid,el] of existing){if(!seen.has(jid))el.remove()}if(arcaneOpenJobLogId){const activeEl=list.querySelector(`.job[data-job-id="${CSS.escape(arcaneOpenJobLogId)}"] .log`);if(activeEl)loadArcaneJobLog(arcaneOpenJobLogId,activeEl)}}
+    function scheduleArcaneJobsPoll(){if(arcaneJobPollTimer){clearTimeout(arcaneJobPollTimer);arcaneJobPollTimer=null}const hasRunning=arcaneJobs.some(isArcaneJobActive);if(hasRunning&&window.__uu_authenticated){arcaneJobPollTimer=setTimeout(()=>loadArcaneJobs(),2000)}}
+    async function loadArcaneJobs(){if(!window.__uu_authenticated)return;try{const d=await api('/api/arcane/jobs');arcaneJobs=Array.isArray(d?.jobs)?d.jobs:[];const hasRunning=arcaneJobs.some(isArcaneJobActive);renderArcaneJobs();renderArcaneOverviewList();if(arcaneHadRunningJob&&!hasRunning){loadArcaneSummary(true);loadArcaneSettings();if(typeof loadStatus==='function')loadStatus()}arcaneHadRunningJob=hasRunning;scheduleArcaneJobsPoll()}catch(_err){}}
     async function checkArcaneTarget(targetId,btn=null){if(!targetId)return;const orig=btn?btn.textContent:'';if(btn){btn.disabled=true;btn.textContent='Checking…'}try{const d=await api(`/api/arcane/check/${encodeURIComponent(targetId)}`,{method:'POST',body:'{}'});notice(d.message||'Docker image check completed.');await loadArcaneSummary(true);await loadStatus()}catch(err){notice(err.message||'Arcane check failed.',true)}finally{if(btn&&btn.isConnected){btn.disabled=false;btn.textContent=orig||'Check Docker updates'}}}
-    async function triggerArcaneUpdate(targetId,withGuestOs=false,btn=null){if(!targetId)return;const label=withGuestOs?'guest OS + Docker containers':'Docker containers via Arcane';if(!confirm(`Start coordinated update (${label}) for ${targetId}?\\n\\nLive progress and output will appear in the Jobs section.`))return;if(btn)btn.disabled=true;try{const d=await api(`/api/arcane/update/${encodeURIComponent(targetId)}`,{method:'POST',body:JSON.stringify({with_guest_os:Boolean(withGuestOs)})});notice(d.message||'Arcane Docker update started.');applyPageRoute(true,'overview');jobsUserCollapsed=false;jobsExpanded=true;await loadJobs();document.getElementById('jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(err){notice(err.message||'Could not start Arcane update job.',true)}finally{if(btn&&btn.isConnected)btn.disabled=false}}
+    async function triggerArcaneUpdate(targetId,withGuestOs=false,btn=null){if(!targetId)return;const label=withGuestOs?'guest OS + Docker containers':'Docker containers via Arcane';if(!confirm(`Start coordinated update (${label}) for ${targetId}?\\n\\nLive progress and output will appear in the Jobs section.`))return;if(btn)btn.disabled=true;try{const d=await api(`/api/arcane/update/${encodeURIComponent(targetId)}`,{method:'POST',body:JSON.stringify({with_guest_os:Boolean(withGuestOs)})});notice(d.message||'Arcane Docker update started.');if(location.pathname==='/arcane'){arcaneJobsUserCollapsed=false;arcaneJobsExpanded=true;await loadArcaneJobs();document.getElementById('arcane-jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'})}else{applyPageRoute(true,'overview');jobsUserCollapsed=false;jobsExpanded=true;await loadJobs();document.getElementById('jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'})}}catch(err){notice(err.message||'Could not start Arcane update job.',true)}finally{if(btn&&btn.isConnected)btn.disabled=false}}
     const renderArcaneDetailSection=t=>{const info=arcaneTargetInfo(t);if(!info)return'';const cves=info.cve_counts||{},crit=Number(cves.critical||info.critical_cves||0),high=Number(cves.high||info.high_cves||0),med=Number(cves.medium||info.medium_cves||0),low=Number(cves.low||info.low_cves||0),href=safeArcaneHref(info.deep_link||''),lastUpd=info.last_update&&typeof info.last_update==='object'?info.last_update:null,gate=info.security_gate&&typeof info.security_gate==='object'?info.security_gate:null;const cvePills=(crit+high+med+low)===0?'<span class="arcane-cve-pill none">No open CVEs</span>':[crit?`<span class="arcane-cve-pill crit">${crit} Critical</span>`:'',high?`<span class="arcane-cve-pill high">${high} High</span>`:'',med?`<span class="arcane-cve-pill med">${med} Medium</span>`:'',low?`<span class="arcane-cve-pill low">${low} Low</span>`:''].filter(Boolean).join('');const openBtn=href?`<a class="job-download" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open in Arcane ↗</a>`:'';const canRun=Boolean(arcaneSummary?.enabled);return`<section class="arcane-detail-section"><div class="arcane-detail-header"><h4>Docker (Arcane)</h4>${openBtn}</div><div class="detail-grid"><div><span>Agent</span><strong>${esc(info.agent_name||info.agent_id||'Unknown')} (${esc(info.status||'unknown')})</strong></div><div><span>Containers</span><strong>${Number(info.containers_running||0)} running / ${Number(info.containers_total||0)} total</strong></div><div><span>Image updates</span><strong>${Number(info.updates_available||0)} available</strong></div><div><span>Vulnerabilities</span><div class="arcane-cve-pills">${cvePills}</div></div>${lastUpd?`<div><span>Last Docker update</span><strong>${esc(lastUpd.status||'unknown')}${lastUpd.blocked_by_security_gate?' (gate blocked)':''}</strong></div>`:''}${gate&&gate.policy&&gate.policy!=='none'?`<div><span>Security gate</span><strong>Block ${esc(gate.policy)} (${esc(gate.mode||'warn')})</strong></div>`:''}</div>${canRun?`<div class="arcane-detail-actions"><button type="button" data-arcane-check="${esc(t.id)}">Check Docker updates</button><button type="button" class="primary" data-arcane-update="${esc(t.id)}">Update Docker containers</button><button type="button" data-arcane-update-both="${esc(t.id)}">Update OS + Docker</button></div>`:''}</section>`};
     const _baseTargetRowBeforeArcane=targetRow;
     targetRow=function(t){const row=_baseTargetRowBeforeArcane(t);const info=arcaneTargetInfo(t),badgeData=formatArcaneBadge(info);if(badgeData){const nameBox=row.firstElementChild;if(nameBox){const el=badgeData.href?document.createElement('a'):document.createElement('span');el.className=`docker-badge tone-${badgeData.tone}`;el.textContent=badgeData.href?`${badgeData.text} ↗`:badgeData.text;el.title=badgeData.href?'Open Docker containers for this agent in Arcane':'Arcane Docker status';if(badgeData.href){el.href=badgeData.href;el.target='_blank';el.rel='noopener noreferrer';el.addEventListener('click',ev=>ev.stopPropagation())}nameBox.appendChild(el)}}return row};
@@ -3805,22 +3933,96 @@ ARCANE_JS = """
     const _baseRenderDetailsBeforeArcane=renderDetails;
     renderDetails=function(t){_baseRenderDetailsBeforeArcane(t);const container=document.querySelector('#details .detail-sections');if(!container||openDetailId!==t.id)return;const html=renderArcaneDetailSection(t);if(!html)return;container.insertAdjacentHTML('beforeend',html);container.querySelector('[data-arcane-check]')?.addEventListener('click',ev=>checkArcaneTarget(t.id,ev.currentTarget));container.querySelector('[data-arcane-update]')?.addEventListener('click',ev=>triggerArcaneUpdate(t.id,false,ev.currentTarget));container.querySelector('[data-arcane-update-both]')?.addEventListener('click',ev=>triggerArcaneUpdate(t.id,true,ev.currentTarget))};
     function renderArcaneMappingRow(entry={},availableTargets=[]){const row=document.createElement('div');row.className='arcane-mapping-row';const optsHtml=['<option value="">Select or type target…</option>',...availableTargets.map(t=>`<option value="${esc(t.id)}"${String(entry.target_id||'')===String(t.id)?' selected':''}>${esc(t.id)} · ${esc(t.name)} (${esc(t.type)})</option>`)].join('');const customKnown=!entry.target_id||availableTargets.some(t=>String(t.id)===String(entry.target_id));row.innerHTML=`<select class="arcane-map-target">${optsHtml}${!customKnown?`<option value="${esc(entry.target_id)}" selected>${esc(entry.target_id)}</option>`:''}</select><input type="text" class="arcane-map-agent" placeholder="Arcane agent UUID (or 0)" value="${esc(entry.agent_id||'')}"><label class="inline-check"><input type="checkbox" class="arcane-map-with-guest"${entry.update_with_guest?' checked':''}> With OS</label><label class="inline-check"><input type="checkbox" class="arcane-map-backup"${entry.project_backup?' checked':''}> Backup</label><button type="button" class="arcane-map-remove">Remove</button>`;row.querySelector('.arcane-map-remove').addEventListener('click',()=>row.remove());return row}
-    async function loadArcaneSettings(){if(!window.__uu_authenticated)return;const form=document.getElementById('arcane-form');if(!form)return;try{const cfg=await api('/api/arcane/config');arcaneConfigCache=cfg;document.getElementById('arcane-enabled').checked=Boolean(cfg.enabled);document.getElementById('arcane-verify-tls').checked=cfg.verify_tls!==false;document.getElementById('arcane-url').value=cfg.url||'';const portInput=document.getElementById('arcane-port');if(portInput)portInput.value=cfg.port?String(cfg.port):'';updateArcaneEffectiveUrlPreview();document.getElementById('arcane-api-key').value='';document.getElementById('arcane-clear-key').checked=false;document.getElementById('arcane-clear-key-wrap').hidden=!cfg.api_key_configured;document.getElementById('arcane-key-state').textContent=cfg.api_key_configured?`Saved (${cfg.api_key_hint||'configured'})`:'No API key saved';document.getElementById('arcane-block-on').value=cfg.block_on||'none';document.getElementById('arcane-block-mode').value=cfg.block_mode||'warn';document.getElementById('arcane-update-with-guest').checked=Boolean(cfg.update_with_guest);document.getElementById('arcane-project-backup').checked=Boolean(cfg.project_backup);const pillClass=`pill ${cfg.enabled?(cfg.configured?'good':'warn'):'neutral'}`;const pillText=cfg.enabled?(cfg.configured?'Enabled':'Needs URL/Key'):'Disabled';['arcane-status-pill','arcane-settings-card-pill'].forEach(id=>{const p=document.getElementById(id);if(p){p.className=pillClass;p.textContent=pillText}});const list=document.getElementById('arcane-mappings-list');list.replaceChildren();const avail=Array.isArray(cfg.available_targets)?cfg.available_targets:[];(cfg.mappings||[]).forEach(m=>list.appendChild(renderArcaneMappingRow(m,avail)));renderArcaneOverviewList()}catch(err){const msg=document.getElementById('arcane-message');if(msg){msg.className='management-message error';msg.textContent=err.message||'Could not load Arcane settings.'}}}
+    async function loadArcaneSettings(){if(!window.__uu_authenticated)return;const form=document.getElementById('arcane-form');if(!form)return;try{const cfg=await api('/api/arcane/config');arcaneConfigCache=cfg;document.getElementById('arcane-enabled').checked=Boolean(cfg.enabled);document.getElementById('arcane-verify-tls').checked=cfg.verify_tls!==false;document.getElementById('arcane-url').value=cfg.url||'';const portInput=document.getElementById('arcane-port');if(portInput)portInput.value=cfg.port?String(cfg.port):'';updateArcaneEffectiveUrlPreview();document.getElementById('arcane-api-key').value='';document.getElementById('arcane-clear-key').checked=false;document.getElementById('arcane-clear-key-wrap').hidden=!cfg.api_key_configured;document.getElementById('arcane-key-state').textContent=cfg.api_key_configured?`Saved (${cfg.api_key_hint||'configured'})`:'No API key saved';document.getElementById('arcane-block-on').value=cfg.block_on||'none';document.getElementById('arcane-block-mode').value=cfg.block_mode||'warn';document.getElementById('arcane-update-with-guest').checked=Boolean(cfg.update_with_guest);document.getElementById('arcane-project-backup').checked=Boolean(cfg.project_backup);const pillClass=`pill ${cfg.enabled?(cfg.configured?'good':'warn'):'neutral'}`;const pillText=cfg.enabled?(cfg.configured?'Connected':'Needs URL/Key'):'Disabled';['arcane-status-pill','arcane-header-pill','arcane-settings-card-pill'].forEach(id=>{const p=document.getElementById(id);if(p){p.className=pillClass;p.textContent=pillText}});const list=document.getElementById('arcane-mappings-list');list.replaceChildren();const avail=Array.isArray(cfg.available_targets)?cfg.available_targets:[];(cfg.mappings||[]).forEach(m=>list.appendChild(renderArcaneMappingRow(m,avail)));renderArcaneOverviewList()}catch(err){const msg=document.getElementById('arcane-message');if(msg){msg.className='management-message error';msg.textContent=err.message||'Could not load Arcane settings.'}}}
     document.getElementById('arcane-url')?.addEventListener('input',updateArcaneEffectiveUrlPreview);
     document.getElementById('arcane-port')?.addEventListener('input',updateArcaneEffectiveUrlPreview);
     document.getElementById('arcane-settings-open')?.addEventListener('click',()=>applyPageRoute(true,'arcane'));
-    document.getElementById('arcane-refresh-summary')?.addEventListener('click',async ev=>{const b=ev.currentTarget;b.disabled=true;b.textContent='Refreshing…';try{await loadArcaneSummary(true)}finally{b.disabled=false;b.textContent='Refresh Docker status'}});
+    document.getElementById('arcane-toggle-settings')?.addEventListener('click',()=>{const panel=document.getElementById('arcane-panel');arcaneSettingsOpen=Boolean(panel?.hidden);syncArcaneSettingsVisibility()});
+    document.getElementById('arcane-filter-search')?.addEventListener('input',()=>renderArcaneOverviewList());
+    document.getElementById('arcane-filter-status')?.addEventListener('change',()=>renderArcaneOverviewList());
+    document.getElementById('arcane-select-all')?.addEventListener('click',()=>{arcaneFilteredAgents().forEach(a=>arcaneSelectedIds.add(String(a.agent_id)));renderArcaneOverviewList()});
+    document.getElementById('arcane-select-attention')?.addEventListener('click',()=>{arcaneSelectedIds.clear();arcaneFilteredAgents().filter(arcaneAgentNeedsAttention).forEach(a=>arcaneSelectedIds.add(String(a.agent_id)));renderArcaneOverviewList()});
+    document.getElementById('arcane-select-clear')?.addEventListener('click',()=>{arcaneSelectedIds.clear();renderArcaneOverviewList()});
+    document.getElementById('arcane-bulk-check')?.addEventListener('click',ev=>startArcaneBulkJob('check',ev.currentTarget));
+    document.getElementById('arcane-bulk-update')?.addEventListener('click',ev=>startArcaneBulkJob('update',ev.currentTarget));
+    document.getElementById('arcane-bulk-scan')?.addEventListener('click',ev=>startArcaneBulkJob('scan',ev.currentTarget));
+    document.getElementById('arcane-bulk-patch')?.addEventListener('click',ev=>startArcaneBulkJob('patch',ev.currentTarget));
+    document.getElementById('arcane-refresh-summary')?.addEventListener('click',async ev=>{const b=ev.currentTarget;b.disabled=true;b.textContent='Refreshing…';try{await Promise.all([loadArcaneSummary(true),loadArcaneJobs()])}finally{b.disabled=false;b.textContent='Refresh Docker status'}});
     document.getElementById('arcane-add-mapping')?.addEventListener('click',()=>{const list=document.getElementById('arcane-mappings-list');if(!list)return;const avail=Array.isArray(arcaneConfigCache?.available_targets)?arcaneConfigCache.available_targets:[];list.appendChild(renderArcaneMappingRow({update_with_guest:document.getElementById('arcane-update-with-guest')?.checked,project_backup:document.getElementById('arcane-project-backup')?.checked},avail))});
     document.getElementById('arcane-test-btn')?.addEventListener('click',async event=>{const btn=event.currentTarget,msg=document.getElementById('arcane-message'),sugBox=document.getElementById('arcane-suggestions');btn.disabled=true;btn.textContent='Testing…';if(msg){msg.className='management-message';msg.textContent=''}try{const res=await api('/api/arcane/test',{method:'POST',body:JSON.stringify({url:document.getElementById('arcane-url').value.trim(),port:document.getElementById('arcane-port')?.value.trim()||'',api_key:document.getElementById('arcane-api-key').value.trim(),verify_tls:document.getElementById('arcane-verify-tls').checked})});arcaneLastSuggestions=Array.isArray(res.agents)?res.agents:[];if(msg){msg.className='management-message ok';msg.textContent=res.message||'Connected to Arcane Manager.'}if(sugBox){if(arcaneLastSuggestions.length){sugBox.hidden=false;const items=arcaneLastSuggestions.map(a=>`<li><strong>${esc(a.agent_name)}</strong> (<code>${esc(a.agent_id)}</code>, ${esc(a.status)})${a.suggested_target_id?` → suggested Proxmox target <strong>${esc(a.suggested_target_id)} · ${esc(a.suggested_target_name)}</strong>`:' — no automatic guest match'}</li>`).join('');sugBox.innerHTML=`<strong>Discovered Arcane Agents (${arcaneLastSuggestions.length})</strong><ul>${items}</ul><button type="button" id="arcane-apply-suggestions">Apply suggested mappings</button>`;document.getElementById('arcane-apply-suggestions')?.addEventListener('click',()=>{const list=document.getElementById('arcane-mappings-list'),avail=Array.isArray(arcaneConfigCache?.available_targets)?arcaneConfigCache.available_targets:[],existing=new Set([...list.querySelectorAll('.arcane-map-target')].map(s=>s.value).filter(Boolean));let added=0;arcaneLastSuggestions.forEach(a=>{if(!a.suggested_target_id||existing.has(String(a.suggested_target_id)))return;existing.add(String(a.suggested_target_id));list.appendChild(renderArcaneMappingRow({target_id:a.suggested_target_id,agent_id:a.agent_id,agent_name:a.agent_name,update_with_guest:document.getElementById('arcane-update-with-guest')?.checked,project_backup:document.getElementById('arcane-project-backup')?.checked},avail));added++});notice(added?`Added ${added} suggested Arcane mapping${added===1?'':'s'}. Click Save to persist.`:'All suggested mappings are already listed.')})}else{sugBox.hidden=true}}}catch(err){if(msg){msg.className='management-message error';msg.textContent=err.message||'Connection to Arcane Manager failed.'}}finally{btn.disabled=false;btn.textContent='Test & Discover Agents'}});
-    document.getElementById('arcane-form')?.addEventListener('submit',async event=>{event.preventDefault();const msg=document.getElementById('arcane-message'),saveBtn=document.getElementById('arcane-save-btn');saveBtn.disabled=true;try{const mappings=[...document.querySelectorAll('#arcane-mappings-list .arcane-mapping-row')].map(row=>({target_id:row.querySelector('.arcane-map-target')?.value.trim()||'',agent_id:row.querySelector('.arcane-map-agent')?.value.trim()||'',update_with_guest:Boolean(row.querySelector('.arcane-map-with-guest')?.checked),project_backup:Boolean(row.querySelector('.arcane-map-backup')?.checked)})).filter(item=>item.target_id&&item.agent_id);const payload={enabled:document.getElementById('arcane-enabled').checked,url:document.getElementById('arcane-url').value.trim(),port:document.getElementById('arcane-port')?.value.trim()||'',api_key:document.getElementById('arcane-api-key').value.trim(),clear_api_key:document.getElementById('arcane-clear-key').checked,verify_tls:document.getElementById('arcane-verify-tls').checked,block_on:document.getElementById('arcane-block-on').value,block_mode:document.getElementById('arcane-block-mode').value,update_with_guest:document.getElementById('arcane-update-with-guest').checked,project_backup:document.getElementById('arcane-project-backup').checked,mappings};const res=await api('/api/arcane/config',{method:'POST',body:JSON.stringify(payload)});if(msg){msg.className='management-message ok';msg.textContent=res.message||'Arcane settings saved.'}await loadArcaneSettings();await loadArcaneSummary(true)}catch(err){if(msg){msg.className='management-message error';msg.textContent=err.message||'Could not save Arcane settings.'}}finally{saveBtn.disabled=false}});
+    document.getElementById('arcane-form')?.addEventListener('submit',async event=>{event.preventDefault();const msg=document.getElementById('arcane-message'),saveBtn=document.getElementById('arcane-save-btn');saveBtn.disabled=true;try{const mappings=[...document.querySelectorAll('#arcane-mappings-list .arcane-mapping-row')].map(row=>({target_id:row.querySelector('.arcane-map-target')?.value.trim()||'',agent_id:row.querySelector('.arcane-map-agent')?.value.trim()||'',update_with_guest:Boolean(row.querySelector('.arcane-map-with-guest')?.checked),project_backup:Boolean(row.querySelector('.arcane-map-backup')?.checked)})).filter(item=>item.target_id&&item.agent_id);const payload={enabled:document.getElementById('arcane-enabled').checked,url:document.getElementById('arcane-url').value.trim(),port:document.getElementById('arcane-port')?.value.trim()||'',api_key:document.getElementById('arcane-api-key').value.trim(),clear_api_key:document.getElementById('arcane-clear-key').checked,verify_tls:document.getElementById('arcane-verify-tls').checked,block_on:document.getElementById('arcane-block-on').value,block_mode:document.getElementById('arcane-block-mode').value,update_with_guest:document.getElementById('arcane-update-with-guest').checked,project_backup:document.getElementById('arcane-project-backup').checked,mappings};const res=await api('/api/arcane/config',{method:'POST',body:JSON.stringify(payload)});if(msg){msg.className='management-message ok';msg.textContent=res.message||'Arcane settings saved.'}arcaneSettingsOpen=null;await loadArcaneSettings();await loadArcaneSummary(true);await loadArcaneJobs()}catch(err){if(msg){msg.className='management-message error';msg.textContent=err.message||'Could not save Arcane settings.'}}finally{saveBtn.disabled=false}});
+    function sanitizeArcaneAgentName(raw){return String(raw||'').trim().replace(/[^A-Za-z0-9._-]+/g,'-').replace(/^[-._]+|[-._]+$/g,'').slice(0,64)}
+    function setArcaneAddTab(tab){const isAuto=tab!=='manual';document.getElementById('arcane-add-tab-auto')?.classList.toggle('active',isAuto);document.getElementById('arcane-add-tab-manual')?.classList.toggle('active',!isAuto);const autoForm=document.getElementById('arcane-enroll-form'),manForm=document.getElementById('arcane-manual-form');if(autoForm)autoForm.hidden=!isAuto;if(manForm)manForm.hidden=isAuto}
+    function populateArcaneEnrollTargets(){const sel=document.getElementById('arcane-enroll-target');if(!sel)return;const mappedSet=new Set((arcaneConfigCache?.mappings||[]).map(m=>String(m.target_id)));const list=[];const seen=new Set();const add=(id,name,type,node,osText)=>{const sid=String(id||'');if(!sid||seen.has(sid))return;if(/windows/i.test(String(osText||'')))return;seen.add(sid);list.push({id:sid,name:String(name||sid),type:String(type||'lxc'),node:String(node||''),mapped:mappedSet.has(sid)})};(arcaneConfigCache?.available_targets||[]).forEach(t=>add(t.id,t.name,t.type,t.node,''));(currentStatus?.targets||[]).forEach(t=>add(t.id,t.name,t.type,t.node,`${t.os||''} ${t.os_display||''} ${t.updater||''}`));list.sort((a,b)=>(Number(a.mapped)-Number(b.mapped))||a.type.localeCompare(b.type)||a.name.localeCompare(b.name));const prev=sel.value;sel.replaceChildren();const defOpt=document.createElement('option');defOpt.value='';defOpt.textContent=list.length?'Select a Proxmox container, VM, host, or external server…':'No Linux targets found in inventory';sel.appendChild(defOpt);list.forEach(t=>{const opt=document.createElement('option');opt.value=t.id;opt.dataset.name=t.name;opt.textContent=`${t.id} · ${t.name} (${t.type.toUpperCase()}${t.node&&t.type!=='host'?` on ${t.node}`:''})${t.mapped?' [already mapped]':''}`;sel.appendChild(opt)});if(prev&&list.some(t=>t.id===prev))sel.value=prev}
+    function closeArcaneAddModal(){document.getElementById('arcane-add-modal')?.classList.remove('open')}
+    function openArcaneAddModal(){if(!arcaneConfigCache?.enabled||!arcaneConfigCache?.configured){arcaneSettingsOpen=true;syncArcaneSettingsVisibility();notice('Enable and save your Arcane Manager connection first.',true);document.getElementById('arcane-panel')?.scrollIntoView({behavior:'smooth',block:'nearest'});return}populateArcaneEnrollTargets();const effUrl=arcaneConfigCache?.effective_url||arcaneSummary?.url||arcaneConfigCache?.url||'';const urlA=document.getElementById('arcane-enroll-url'),urlM=document.getElementById('arcane-manual-url');if(urlA&&!urlA.value)urlA.value=effUrl;if(urlM&&!urlM.value)urlM.value=effUrl;const m1=document.getElementById('arcane-enroll-message'),m2=document.getElementById('arcane-manual-message');if(m1){m1.className='management-message';m1.textContent=''}if(m2){m2.className='management-message';m2.textContent=''}const tokA=document.getElementById('arcane-enroll-token');if(tokA)tokA.value='';const outBox=document.getElementById('arcane-manual-output');if(outBox)outBox.hidden=true;setArcaneAddTab('auto');document.getElementById('arcane-add-modal')?.classList.add('open')}
+    document.getElementById('arcane-add-agent-btn')?.addEventListener('click',openArcaneAddModal);
+    document.getElementById('arcane-add-modal-close')?.addEventListener('click',closeArcaneAddModal);
+    document.getElementById('arcane-add-modal')?.addEventListener('click',ev=>{if(ev.target.id==='arcane-add-modal')closeArcaneAddModal()});
+    document.getElementById('arcane-add-tab-auto')?.addEventListener('click',()=>setArcaneAddTab('auto'));
+    document.getElementById('arcane-add-tab-manual')?.addEventListener('click',()=>setArcaneAddTab('manual'));
+    document.getElementById('arcane-enroll-target')?.addEventListener('change',ev=>{const opt=ev.currentTarget.selectedOptions[0];const nameInput=document.getElementById('arcane-enroll-name');if(opt&&nameInput&&opt.value){nameInput.value=sanitizeArcaneAgentName(opt.dataset.name||opt.value)||`agent-${sanitizeArcaneAgentName(opt.value)}`}});
+    document.getElementById('arcane-enroll-form')?.addEventListener('submit',async ev=>{ev.preventDefault();const msg=document.getElementById('arcane-enroll-message'),btn=document.getElementById('arcane-enroll-submit');const targetId=document.getElementById('arcane-enroll-target')?.value.trim()||'';const agentName=document.getElementById('arcane-enroll-name')?.value.trim()||'';if(!targetId){if(msg){msg.className='management-message error';msg.textContent='Select a Proxmox container, VM, host, or external server first.'}return}btn.disabled=true;btn.textContent='Starting install…';if(msg){msg.className='management-message';msg.textContent=''}try{const payload={target_id:targetId,agent_name:agentName,manager_url:document.getElementById('arcane-enroll-url')?.value.trim()||'',transport:document.getElementById('arcane-enroll-transport')?.value||'auto',auto_map:Boolean(document.getElementById('arcane-enroll-auto-map')?.checked),install_docker:Boolean(document.getElementById('arcane-enroll-install-docker')?.checked),replace_existing:Boolean(document.getElementById('arcane-enroll-replace')?.checked),enrollment_token:document.getElementById('arcane-enroll-token')?.value.trim()||''};const res=await api('/api/arcane/enroll',{method:'POST',body:JSON.stringify(payload)});notice(res.message||'Arcane agent installation started.');closeArcaneAddModal();arcaneJobsUserCollapsed=false;arcaneJobsExpanded=true;if(res.job?.id)arcaneOpenJobLogId=res.job.id;await loadArcaneJobs();document.getElementById('arcane-jobs')?.scrollIntoView({behavior:'smooth',block:'nearest'})}catch(err){if(msg){msg.className='management-message error';msg.textContent=err.message||'Could not start Arcane agent installation.'}}finally{btn.disabled=false;btn.textContent='Install Agent & Connect'}});
+    document.getElementById('arcane-manual-form')?.addEventListener('submit',async ev=>{ev.preventDefault();const msg=document.getElementById('arcane-manual-message'),btn=document.getElementById('arcane-manual-generate'),outBox=document.getElementById('arcane-manual-output');btn.disabled=true;btn.textContent='Generating…';if(msg){msg.className='management-message';msg.textContent=''}try{const payload={agent_name:document.getElementById('arcane-manual-name')?.value.trim()||'',manager_url:document.getElementById('arcane-manual-url')?.value.trim()||'',transport:document.getElementById('arcane-manual-transport')?.value||'auto',enrollment_token:document.getElementById('arcane-manual-token')?.value.trim()||''};const res=await api('/api/arcane/enroll/token',{method:'POST',body:JSON.stringify(payload)});if(msg){msg.className='management-message ok';msg.textContent=res.message||'Install commands ready.'}const composeEl=document.getElementById('arcane-manual-compose'),runEl=document.getElementById('arcane-manual-run');if(composeEl)composeEl.textContent=res.docker_compose_yaml||'';if(runEl)runEl.textContent=res.docker_run_cmd||'';if(outBox)outBox.hidden=false}catch(err){if(msg){msg.className='management-message error';msg.textContent=err.message||'Could not generate install commands.'}}finally{btn.disabled=false;btn.textContent='Generate Install Commands'}});
+    document.getElementById('arcane-copy-compose')?.addEventListener('click',async ev=>{const b=ev.currentTarget,orig=b.textContent;const ok=await copyTextToClipboard(document.getElementById('arcane-manual-compose')?.textContent||'');b.textContent=ok?'Copied!':'Copy failed';setTimeout(()=>{if(b.isConnected)b.textContent=orig},1800)});
+    document.getElementById('arcane-copy-run')?.addEventListener('click',async ev=>{const b=ev.currentTarget,orig=b.textContent;const ok=await copyTextToClipboard(document.getElementById('arcane-manual-run')?.textContent||'');b.textContent=ok?'Copied!':'Copy failed';setTimeout(()=>{if(b.isConnected)b.textContent=orig},1800)});
+    document.getElementById('arcane-manual-refresh')?.addEventListener('click',async()=>{closeArcaneAddModal();await loadArcaneSummary(true);await loadArcaneSettings()});
     const _baseApplyPageRouteBeforeArcane=applyPageRoute;
-    applyPageRoute=function(push=false,requestedPage=null){_baseApplyPageRouteBeforeArcane(push,requestedPage);if(!window.__uu_authenticated)return;const activePage=requestedPage||(location.pathname==='/settings'?'settings':location.pathname==='/api'?'api':location.pathname==='/scheduler'?'scheduler':location.pathname==='/arcane'?'arcane':'overview');if(activePage==='settings'||activePage==='arcane')loadArcaneSettings();if(activePage==='arcane')loadArcaneSummary(false)};
+    applyPageRoute=function(push=false,requestedPage=null){_baseApplyPageRouteBeforeArcane(push,requestedPage);if(!window.__uu_authenticated)return;const activePage=requestedPage||(location.pathname==='/settings'?'settings':location.pathname==='/api'?'api':location.pathname==='/scheduler'?'scheduler':location.pathname==='/arcane'?'arcane':'overview');if(activePage==='settings'||activePage==='arcane')loadArcaneSettings();if(activePage==='arcane'){loadArcaneSummary(false);loadArcaneJobs()}};
     const _baseStartDashboardLoadBeforeArcane=startDashboardLoad;
-    startDashboardLoad=function(generation=authGeneration){_baseStartDashboardLoadBeforeArcane(generation);if(window.__uu_authenticated)loadArcaneSummary(false)};
+    startDashboardLoad=function(generation=authGeneration){_baseStartDashboardLoadBeforeArcane(generation);if(window.__uu_authenticated){loadArcaneSummary(false);if(location.pathname==='/arcane')loadArcaneJobs()}};
 """
+
+ARCANE_ADD_MODAL_HTML = (
+    '<div id="arcane-add-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="arcane-add-modal-title">'
+    '<section class="modal arcane-add-dialog">'
+    '<div class="arcane-modal-header"><div>'
+    '<h3 id="arcane-add-modal-title">Add Docker Container / Arcane Agent</h3>'
+    '<p class="hint">Install <code>ghcr.io/getarcaneapp/agent</code> on a Proxmox container, VM, or Docker host and connect it automatically to your Arcane Manager.</p>'
+    '</div><button type="button" class="modal-close" id="arcane-add-modal-close">Close</button></div>'
+    '<div class="arcane-modal-tabs" role="tablist">'
+    '<button type="button" id="arcane-add-tab-auto" class="arcane-tab-btn active" role="tab">Install on Proxmox / Linux Target</button>'
+    '<button type="button" id="arcane-add-tab-manual" class="arcane-tab-btn" role="tab">Manual / Custom Docker Host</button>'
+    '</div>'
+    '<form id="arcane-enroll-form" class="management-form open">'
+    '<label>Target Proxmox Container / VM / Host<select id="arcane-enroll-target" required><option value="">Select a target…</option></select></label>'
+    '<div class="arcane-grid-fields">'
+    '<label>Agent Name in Arcane<input id="arcane-enroll-name" type="text" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" placeholder="e.g. docker-media" autocomplete="off"></label>'
+    '<label>Agent Transport<select id="arcane-enroll-transport"><option value="auto">Auto (gRPC / WebSocket)</option><option value="grpc">gRPC</option><option value="websocket">WebSocket</option></select></label>'
+    '</div>'
+    '<label>Arcane Manager URL (reachable from the container)<input id="arcane-enroll-url" type="url" required placeholder="http://192.168.1.124:3552" autocomplete="off"></label>'
+    '<div class="arcane-enroll-checks">'
+    '<label class="inline-check"><input type="checkbox" id="arcane-enroll-auto-map" checked> Auto-map this Proxmox target to the new Arcane agent in PorkMox</label>'
+    '<label class="inline-check"><input type="checkbox" id="arcane-enroll-replace" checked> Replace existing <code>arcane-agent</code> container if already installed</label>'
+    '<label class="inline-check"><input type="checkbox" id="arcane-enroll-install-docker"> Install Docker automatically if missing on the target</label>'
+    '</div>'
+    '<details class="arcane-perms-box"><summary>Optional: use a manual Arcane enrollment token</summary>'
+    '<p>Leave blank to generate a single-use token automatically via Arcane Manager. If your API key is read/update-only, paste a token from Arcane (<em>Agents → Add Agent</em>) below.</p>'
+    '<label>Manual Enrollment Token<input id="arcane-enroll-token" type="password" placeholder="arc_etkn_... (optional)" autocomplete="new-password"></label>'
+    '</details>'
+    '<div class="form-actions"><button type="submit" class="primary" id="arcane-enroll-submit">Install Agent &amp; Connect</button></div>'
+    '<div id="arcane-enroll-message" class="management-message" role="status"></div>'
+    '</form>'
+    '<form id="arcane-manual-form" class="management-form open" hidden>'
+    '<div class="arcane-grid-fields">'
+    '<label>Agent Name<input id="arcane-manual-name" type="text" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" placeholder="e.g. truenas-docker" autocomplete="off"></label>'
+    '<label>Agent Transport<select id="arcane-manual-transport"><option value="auto">Auto (gRPC / WebSocket)</option><option value="grpc">gRPC</option><option value="websocket">WebSocket</option></select></label>'
+    '</div>'
+    '<label>Arcane Manager URL<input id="arcane-manual-url" type="url" required placeholder="http://192.168.1.124:3552" autocomplete="off"></label>'
+    '<label>Manual Enrollment Token (optional — leave blank to auto-generate)<input id="arcane-manual-token" type="password" placeholder="arc_etkn_... (optional)" autocomplete="new-password"></label>'
+    '<div class="form-actions"><button type="submit" class="primary" id="arcane-manual-generate">Generate Install Commands</button></div>'
+    '<div id="arcane-manual-message" class="management-message" role="status"></div>'
+    '<div id="arcane-manual-output" hidden>'
+    '<div class="arcane-snippet-box"><div class="arcane-snippet-head"><span>docker-compose.yml</span><button type="button" class="job-download" id="arcane-copy-compose">Copy YAML</button></div><pre class="arcane-snippet-pre" id="arcane-manual-compose"></pre></div>'
+    '<div class="arcane-snippet-box"><div class="arcane-snippet-head"><span>One-line docker run</span><button type="button" class="job-download" id="arcane-copy-run">Copy docker run</button></div><pre class="arcane-snippet-pre" id="arcane-manual-run"></pre></div>'
+    '<div class="form-actions"><button type="button" id="arcane-manual-refresh">I ran it — Refresh Agents Now</button></div>'
+    '</div></form>'
+    '</section></div>'
+)
 
 PAGE = PAGE.replace('</head>', ARCANE_STYLES, 1)
 PAGE = PAGE.replace('<section id="scheduler-page"', ARCANE_PAGE_HTML + '<section id="scheduler-page"', 1)
+PAGE = PAGE.replace('<div id="repair-modal"', ARCANE_ADD_MODAL_HTML + '\n  <div id="repair-modal"', 1)
 PAGE = PAGE.replace(
     '</section><section class="management-panel internal-ssh-view"',
     '</section>' + ARCANE_SETTINGS_CARD_HTML + '<section class="management-panel internal-ssh-view"',
@@ -9704,10 +9906,25 @@ class StatusHandler(BaseHTTPRequestHandler):
                 self.send_json({
                     "enabled": True,
                     "configured": True,
+                    "agents": [],
                     "targets": {},
                     "totals": {},
                     "error": str(error) or "Arcane summary is unavailable.",
                 })
+            return
+        if path == "/api/arcane/jobs":
+            try:
+                self.handle_arcane_jobs_list()
+            except Exception as error:
+                self.send_json(error_payload("ARCANE_JOBS_UNAVAILABLE", str(error) or "Arcane jobs are unavailable."), HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        if len([part for part in path.split("/") if part]) == 5 and path.startswith("/api/arcane/jobs/") and path.endswith("/log"):
+            parts = [unquote(part) for part in path.split("/") if part]
+            self.handle_arcane_job_log(parts[3])
+            return
+        if len([part for part in path.split("/") if part]) == 5 and path.startswith("/api/arcane/jobs/") and path.endswith("/download"):
+            parts = [unquote(part) for part in path.split("/") if part]
+            self.handle_arcane_job_download(parts[3])
             return
         if path == "/api/status":
             try:
@@ -10094,6 +10311,39 @@ class StatusHandler(BaseHTTPRequestHandler):
             return
         if len(parts) == 4 and parts[:3] == ["api", "arcane", "update"]:
             self.action_arcane_update(parts[3], payload)
+            return
+        if parts == ["api", "arcane", "jobs", "run"]:
+            try:
+                self.handle_arcane_job_run(payload)
+            except Exception as error:
+                code = getattr(error, "code", "ARCANE_JOB_START_FAILED")
+                self.send_json(error_payload(code, str(error) or "Could not start Arcane job."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if parts == ["api", "arcane", "jobs", "clear"]:
+            try:
+                self.handle_arcane_jobs_clear(payload)
+            except Exception as error:
+                self.send_json(error_payload("ARCANE_JOBS_CLEAR_FAILED", str(error) or "Could not clear Arcane jobs."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if len(parts) == 5 and parts[:3] == ["api", "arcane", "jobs"] and parts[4] == "cancel":
+            try:
+                self.handle_arcane_job_cancel(parts[3])
+            except Exception as error:
+                self.send_json(error_payload("ARCANE_JOB_CANCEL_FAILED", str(error) or "Could not stop Arcane job."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if parts == ["api", "arcane", "enroll", "token"]:
+            try:
+                self.handle_arcane_enroll_token(payload)
+            except Exception as error:
+                code = getattr(error, "code", "ARCANE_ENROLL_TOKEN_FAILED")
+                self.send_json(error_payload(code, str(error) or "Could not generate Arcane enrollment token."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if parts == ["api", "arcane", "enroll"]:
+            try:
+                self.handle_arcane_enroll(payload)
+            except Exception as error:
+                code = getattr(error, "code", "ARCANE_ENROLL_FAILED")
+                self.send_json(error_payload(code, str(error) or "Could not start Arcane agent enrollment."), HTTPStatus.UNPROCESSABLE_ENTITY)
             return
         if parts == ["api", "updater-update"]:
             self.action_updater_update(payload)
@@ -10626,15 +10876,24 @@ class StatusHandler(BaseHTTPRequestHandler):
             "message": f"Connected to Arcane Manager at {client.base_url} ({len(agents)} agent{'s' if len(agents) != 1 else ''} discovered).",
         })
 
+    def _arcane_job_manager(self):
+        manager = getattr(self.server, "arcane_jobs", None)
+        if manager is None:
+            jobs_dir = Path(getattr(self.server, "jobs_dir", DEFAULT_JOBS_DIR))
+            manager = arcane_mod.ArcaneJobManager(jobs_dir / "arcane")
+            self.server.arcane_jobs = manager
+        return manager
+
     def handle_arcane_summary_get(self, force=False):
         cfg = arcane_mod.load_config(self._arcane_config_path())
         if not cfg.get("enabled"):
-            self.send_json({"enabled": False, "configured": False, "targets": {}, "totals": {}})
+            self.send_json({"enabled": False, "configured": False, "agents": [], "targets": {}, "totals": {}})
             return
         if not cfg.get("url") or not cfg.get("api_key"):
             self.send_json({
                 "enabled": True,
                 "configured": False,
+                "agents": [],
                 "targets": {},
                 "totals": {},
                 "error": "Arcane Manager URL and API key must be configured above.",
@@ -10648,6 +10907,7 @@ class StatusHandler(BaseHTTPRequestHandler):
                 "enabled": True,
                 "configured": True,
                 "url": client.base_url,
+                "agents": [],
                 "targets": {},
                 "totals": {},
                 "error": str(error) or "Could not reach Arcane Manager.",
@@ -10675,14 +10935,361 @@ class StatusHandler(BaseHTTPRequestHandler):
         initiator = session.get("user", "webui") if isinstance(session, dict) else "webui"
         client = arcane_mod.ArcaneClient.from_config(cfg)
         agents = {str(a.get("id")): a for a in client.list_agents(force=True)}
-        client.request("POST", client._agent_path(agent_id, "images/updates/check"), {}, initiator=initiator)
+        check_res = client.check_agent_updates(agent_id, initiator=initiator)
         summary = client.summarize_agent(agent_id, agents.get(agent_id), force=True)
         arcane_mod.record_docker_status(self.server.status_file, canonical, summary)
         self.send_json({
             "target": canonical,
             "docker": summary,
+            "check": check_res,
             "message": f"Docker image check completed ({summary['updates_available']} update(s) available).",
         })
+
+    def handle_arcane_jobs_list(self):
+        manager = self._arcane_job_manager()
+        jobs = list(manager.list_jobs(limit=40))
+        try:
+            systemd_jobs = self.jobs()
+        except Exception:
+            systemd_jobs = []
+        for item in systemd_jobs:
+            if item.get("type") != "arcane":
+                continue
+            unit = str(item.get("unit") or "")
+            if not unit:
+                continue
+            jobs.append({
+                "id": unit,
+                "unit": unit,
+                "type": "arcane",
+                "action": "os_docker",
+                "action_label": "Update OS + Docker",
+                "source": "systemd",
+                "state": str(item.get("state") or "unknown"),
+                "target_summary": str(item.get("target") or "Proxmox target"),
+                "agent_ids": [],
+                "agent_names": {},
+                "started_at": item.get("started_at"),
+                "finished_at": item.get("finished_at"),
+                "exit_code": item.get("exit_code"),
+                "progress": item.get("progress") or {},
+                "summary": (item.get("diagnostic") or {}).get("summary", "") if isinstance(item.get("diagnostic"), dict) else "",
+                "diagnostic": item.get("diagnostic"),
+                "results": {},
+                "warnings": [],
+                "errors": [],
+            })
+        jobs.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+        self.send_json({"jobs": jobs[:40]})
+
+    def handle_arcane_job_run(self, payload):
+        cfg = arcane_mod.load_config(self._arcane_config_path())
+        if not cfg.get("enabled"):
+            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
+            return
+        if not cfg.get("url") or not cfg.get("api_key"):
+            self.send_json(error_payload("ARCANE_NOT_CONFIGURED", "Configure Arcane Manager URL and API key first."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if not isinstance(payload, dict):
+            self.send_json(error_payload("BAD_REQUEST", "Request body must be a JSON object."), HTTPStatus.BAD_REQUEST)
+            return
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in arcane_mod.ARCANE_JOB_ACTIONS:
+            self.send_json(error_payload("INVALID_ACTION", "Action must be check, update, scan, or patch."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        raw_agents = payload.get("agent_ids")
+        agent_names = payload.get("agent_names") if isinstance(payload.get("agent_names"), dict) else {}
+        if raw_agents == "all" or raw_agents is None or (isinstance(raw_agents, list) and not raw_agents):
+            client = arcane_mod.ArcaneClient.from_config(cfg)
+            discovered = client.list_agents(force=True)
+            agent_ids = [str(a.get("id")) for a in discovered if a.get("id") is not None]
+            for a in discovered:
+                aid = str(a.get("id") or "")
+                if aid and aid not in agent_names:
+                    agent_names[aid] = str(a.get("name") or aid)
+        elif isinstance(raw_agents, list):
+            agent_ids = []
+            seen = set()
+            for item in raw_agents:
+                aid = str(item or "").strip()
+                if aid and aid not in seen:
+                    seen.add(aid)
+                    agent_ids.append(aid)
+        else:
+            self.send_json(error_payload("INVALID_AGENTS", "agent_ids must be a list of Arcane agent IDs or 'all'."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if not agent_ids:
+            self.send_json(error_payload("NO_ARCANE_AGENTS", "No Arcane agents were found to run this action on."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        project_backup = payload.get("project_backup", "auto")
+        if not isinstance(project_backup, bool):
+            project_backup = "auto"
+        session = self.current_session()
+        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
+        manager = self._arcane_job_manager()
+        job = manager.start_job(
+            cfg,
+            action=action,
+            agent_ids=agent_ids,
+            agent_names=agent_names,
+            initiator=initiator,
+            project_backup=project_backup,
+            status_file=self.server.status_file,
+        )
+        self.send_json({
+            "job": job,
+            "message": f"Started Arcane {job.get('action_label', action)} for {job.get('target_summary', f'{len(agent_ids)} agent(s)')}.",
+        }, HTTPStatus.ACCEPTED)
+
+    def handle_arcane_job_log(self, job_id):
+        manager = self._arcane_job_manager()
+        if arcane_mod.ARCANE_JOB_ID_RE.fullmatch(job_id):
+            text = manager.read_log(job_id, tail_lines=500)
+            if text is None:
+                self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "The requested Arcane job log is not available."), HTTPStatus.NOT_FOUND)
+                return
+            self.send_json({"id": job_id, "unit": job_id, "log": strip_ansi(text)})
+            return
+        if JOB_RE.fullmatch(job_id) and "arcane" in job_id:
+            try:
+                local_log = self.read_local_job_log(job_id, tail_lines=500)
+                if local_log.strip():
+                    self.send_json({"id": job_id, "unit": job_id, "log": strip_ansi(local_log)})
+                    return
+                result = self.run_command(["journalctl", "-u", job_id, "-n", "500", "--no-pager", "-o", "cat"], timeout=15, encoding="utf-8")
+                if result.returncode == 0 and result.stdout:
+                    self.send_json({"id": job_id, "unit": job_id, "log": strip_ansi(result.stdout)})
+                    return
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                pass
+        self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "The requested Arcane job log is not available."), HTTPStatus.NOT_FOUND)
+
+    def handle_arcane_job_download(self, job_id):
+        manager = self._arcane_job_manager()
+        if arcane_mod.ARCANE_JOB_ID_RE.fullmatch(job_id):
+            text = manager.read_log(job_id, tail_lines=None)
+            if text is None:
+                self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "Full log is no longer available."), HTTPStatus.NOT_FOUND)
+                return
+            self.send_attachment(strip_ansi(text).encode("utf-8"), f"porkmox-{job_id}.log")
+            return
+        if JOB_RE.fullmatch(job_id) and "arcane" in job_id:
+            try:
+                local_log = self.read_local_job_log(job_id, tail_lines=None)
+                if local_log.strip():
+                    self.send_attachment(strip_ansi(local_log).encode("utf-8"), f"ultimate-updater-{job_id}.log")
+                    return
+                result = self.run_command(["journalctl", "-u", job_id, "--no-pager", "-o", "cat"], timeout=60, encoding="utf-8")
+                if result.returncode == 0 and result.stdout:
+                    self.send_attachment(strip_ansi(result.stdout).encode("utf-8"), f"ultimate-updater-{job_id}.log")
+                    return
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                pass
+        self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "Full log is no longer available."), HTTPStatus.NOT_FOUND)
+
+    def handle_arcane_job_cancel(self, job_id):
+        manager = self._arcane_job_manager()
+        if arcane_mod.ARCANE_JOB_ID_RE.fullmatch(job_id):
+            job = manager.cancel_job(job_id)
+            if not job:
+                self.send_json(error_payload("JOB_NOT_FOUND", "That Arcane job does not exist."), HTTPStatus.NOT_FOUND)
+                return
+            self.send_json({"job": job, "message": f"Cancellation requested for {job_id}."})
+            return
+        if JOB_RE.fullmatch(job_id) and "arcane" in job_id:
+            result = self.run_command([str(self.server.job_runner), "cancel", job_id], timeout=15)
+            if result.returncode == 0:
+                self.send_json({"id": job_id, "message": f"Stopped {job_id}."})
+                return
+        self.send_json(error_payload("JOB_NOT_FOUND", "That Arcane job does not exist."), HTTPStatus.NOT_FOUND)
+
+    def handle_arcane_jobs_clear(self, payload):
+        include_running = bool(isinstance(payload, dict) and payload.get("include_running") is True)
+        manager = self._arcane_job_manager()
+        result = manager.clear_jobs(include_running=include_running)
+        self.send_json(result)
+
+    def _resolve_arcane_target_transport(self, target_id):
+        canonical = str(target_id or "").strip().removeprefix("guest:")
+        if not canonical:
+            raise ValueError("Select a Proxmox container, VM, host, or external target first.")
+        target = self.reboot_target_record(canonical)
+        if not target:
+            for res in (proxmox_inventory_snapshot() or []):
+                if not isinstance(res, dict):
+                    continue
+                rtype = str(res.get("type") or "")
+                if rtype in {"lxc", "qemu"} and not res.get("template") and str(res.get("vmid") or "") == canonical:
+                    target = {
+                        "id": canonical,
+                        "name": str(res.get("name") or canonical),
+                        "type": "lxc" if rtype == "lxc" else "vm",
+                        "node": str(res.get("node") or ""),
+                    }
+                    break
+                if rtype == "node" and f"host:{res.get('node')}" == canonical:
+                    target = {
+                        "id": canonical,
+                        "name": str(res.get("node") or canonical),
+                        "type": "host",
+                        "node": str(res.get("node") or ""),
+                    }
+                    break
+        if not target:
+            raise ValueError(f"Target '{canonical}' was not found in Proxmox or External inventory.")
+        kind = str(target.get("type") or "")
+        if kind not in {"host", "lxc", "vm", "external"}:
+            raise ValueError("Automated Arcane agent installation is only supported on Linux LXCs, VMs, hosts, and external targets.")
+        os_hint = " ".join(str(target.get(key) or "") for key in ("os", "os_display", "os_detail_display", "updater"))
+        if re.search(r"windows", os_hint, re.IGNORECASE):
+            raise ValueError("Automated Arcane agent installation requires a Linux Docker target. Use the Manual / Custom Host tab for Windows.")
+        tname = str(target.get("name") or canonical)
+        display_name = f"{canonical} ({tname})" if tname and tname != canonical else canonical
+        if kind == "external":
+            ext_entry = next((item for item in self.inventory_data() if item.get("id") == canonical), None)
+            if not ext_entry or not ext_entry.get("host"):
+                raise ValueError("The external target's SSH configuration is unavailable.")
+            return {
+                "canonical_id": canonical,
+                "target_id": canonical,
+                "display_name": display_name,
+                "runner_kind": "external",
+                "host": str(ext_entry.get("host") or ""),
+                "user": str(ext_entry.get("user") or "root"),
+                "port": int(ext_entry.get("port") or 22),
+                "identity_file": str(ext_entry.get("identity_file") or ""),
+                "local_target": False,
+            }
+        catalog, _ = self.internal_ssh_catalog()
+        local_node = socket.gethostname().split(".", 1)[0]
+        vm_ssh = None
+        if kind == "vm":
+            vm_ssh = next((
+                item for item in catalog
+                if item.get("kind") == "vm" and str(item.get("id")) == canonical
+                and item.get("enabled", True) and item.get("host")
+            ), None)
+        if vm_ssh:
+            return {
+                "canonical_id": canonical,
+                "target_id": canonical,
+                "display_name": display_name,
+                "runner_kind": "vm-ssh",
+                "host": str(vm_ssh.get("host") or ""),
+                "user": str(vm_ssh.get("user") or "root"),
+                "port": int(vm_ssh.get("port") or 22),
+                "identity_file": str(vm_ssh.get("identity_file") or ""),
+                "local_target": False,
+            }
+        owner_node = str(target.get("node") or "") if kind != "host" else str(target.get("name") or canonical).removeprefix("host:")
+        node_config = next((item for item in catalog if item.get("kind") == "node" and item.get("id") == owner_node), None)
+        if owner_node and owner_node.casefold() == local_node.casefold() and not node_config:
+            node_config = {"host": "", "user": "root", "port": 22, "identity_file": "", "local": True}
+        elif kind == "host" and owner_node and owner_node.casefold() == local_node.casefold():
+            node_config = {"host": "", "user": "root", "port": 22, "identity_file": "", "local": True}
+        if not node_config or not node_config.get("enabled", True):
+            raise ValueError(f"Could not resolve Proxmox node SSH transport for {display_name}.")
+        return {
+            "canonical_id": canonical,
+            "target_id": self.node_action_target(canonical) if kind == "host" else canonical,
+            "display_name": display_name,
+            "runner_kind": kind,
+            "host": str(node_config.get("host") or ""),
+            "user": str(node_config.get("user") or "root"),
+            "port": int(node_config.get("port") or 22),
+            "identity_file": str(node_config.get("identity_file") or ""),
+            "local_target": bool(node_config.get("local")),
+        }
+
+    def handle_arcane_enroll_token(self, payload):
+        cfg = arcane_mod.load_config(self._arcane_config_path())
+        if not cfg.get("enabled"):
+            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
+            return
+        if not cfg.get("url") or not cfg.get("api_key"):
+            self.send_json(error_payload("ARCANE_NOT_CONFIGURED", "Configure Arcane Manager URL and API key first."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if not isinstance(payload, dict):
+            self.send_json(error_payload("BAD_REQUEST", "Request body must be a JSON object."), HTTPStatus.BAD_REQUEST)
+            return
+        agent_name = arcane_mod.validate_agent_name(payload.get("agent_name") or "")
+        transport = arcane_mod.validate_agent_transport(payload.get("transport") or "auto")
+        raw_mgr_url = str(payload.get("manager_url") or "").strip()
+        manager_url = (
+            arcane_mod.validate_arcane_url(raw_mgr_url)
+            if raw_mgr_url
+            else arcane_mod.resolve_arcane_base_url(str(cfg.get("url") or ""), cfg.get("port"))
+        )
+        manual_token = str(payload.get("enrollment_token") or "").strip()
+        session = self.current_session()
+        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
+        agent_id = ""
+        if manual_token:
+            token = arcane_mod.validate_enrollment_token(manual_token)
+        else:
+            client = arcane_mod.ArcaneClient.from_config(cfg)
+            token_info = client.create_enrollment_token(agent_name, manager_url=manager_url, initiator=initiator)
+            token = token_info["token"]
+            agent_id = str(token_info.get("agent_id") or "")
+        artifacts = arcane_mod.build_agent_install_artifacts(
+            manager_url,
+            token,
+            agent_name=agent_name,
+            transport=transport,
+        )
+        self.send_json({
+            "agent_name": agent_name,
+            "agent_id": agent_id,
+            "manager_url": manager_url,
+            "transport": transport,
+            "docker_compose_yaml": artifacts["docker_compose_yaml"],
+            "docker_run_cmd": artifacts["docker_run_cmd"],
+            "message": f"Generated Arcane agent install commands for '{agent_name}'.",
+        })
+
+    def handle_arcane_enroll(self, payload):
+        cfg = arcane_mod.load_config(self._arcane_config_path())
+        if not cfg.get("enabled"):
+            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
+            return
+        if not cfg.get("url") or not cfg.get("api_key"):
+            self.send_json(error_payload("ARCANE_NOT_CONFIGURED", "Configure Arcane Manager URL and API key first."), HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+        if not isinstance(payload, dict):
+            self.send_json(error_payload("BAD_REQUEST", "Request body must be a JSON object."), HTTPStatus.BAD_REQUEST)
+            return
+        target_id = str(payload.get("target_id") or "").strip()
+        target_spec = self._resolve_arcane_target_transport(target_id)
+        default_name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(target_spec.get("display_name") or target_id).split("(", 1)[-1].rstrip(")")).strip("-.") or f"agent-{target_id}"
+        agent_name = arcane_mod.validate_agent_name(payload.get("agent_name") or default_name)
+        transport = arcane_mod.validate_agent_transport(payload.get("transport") or "auto")
+        manager_url = str(payload.get("manager_url") or "").strip()
+        enrollment_token = str(payload.get("enrollment_token") or "").strip()
+        install_docker = bool(payload.get("install_docker") is True)
+        replace_existing = bool(payload.get("replace_existing", True))
+        auto_map = bool(payload.get("auto_map", True))
+        session = self.current_session()
+        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
+
+        manager = self._arcane_job_manager()
+        job = manager.start_enroll_job(
+            cfg,
+            target_spec,
+            agent_name=agent_name,
+            manager_url=manager_url,
+            enrollment_token=enrollment_token,
+            transport=transport,
+            install_docker=install_docker,
+            replace_existing=replace_existing,
+            auto_map=auto_map,
+            config_path=self._arcane_config_path(),
+            status_file=self.server.status_file,
+            initiator=initiator,
+        )
+        self.send_json({
+            "job": job,
+            "message": f"Started Arcane agent installation on {target_spec['display_name']} (connecting as '{agent_name}').",
+        }, HTTPStatus.ACCEPTED)
 
     def action_arcane_update(self, target_id, payload):
         try:
@@ -10926,6 +11533,7 @@ def main():
     server.tag_filter_script = args.config_file.parent / "tag-filter.sh"
     server.asset_dir = args.asset_dir
     server.job_runner, server.jobs_dir = args.job_runner, args.jobs_dir
+    server.arcane_jobs = arcane_mod.ArcaneJobManager(args.jobs_dir / "arcane")
     server.remote_reconcile_lock = threading.Lock()
     server.windows_history_refresh_lock = threading.Lock()
     server.windows_history_refreshes = {}

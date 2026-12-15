@@ -10,14 +10,19 @@ arbitrary paths or interactive/exec endpoints.
 from __future__ import annotations
 
 import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,10 +43,15 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 TARGET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ENROLLMENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,255}$")
 PROJECT_OR_IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,191}$")
 SEVERITY_ORDER = ("none", "unknown", "low", "medium", "high", "critical")
 BLOCK_ON_VALUES = frozenset({"none", "critical", "high"})
 BLOCK_MODE_VALUES = frozenset({"warn", "enforce"})
+AGENT_TRANSPORT_VALUES = frozenset({"auto", "grpc", "websocket"})
+ARCANE_AGENT_IMAGE = "ghcr.io/getarcaneapp/agent:latest"
+ARCANE_AGENT_INSTALL_DIR = "/opt/arcane-agent"
 
 PHASE_PERMISSIONS = {
     "phase1_readonly": [
@@ -64,6 +74,11 @@ PHASE_PERMISSIONS = {
     "phase3_security": [
         "vulnerabilities:read",
         "vulnerabilities:scan",
+        "vulnerabilities:patch",
+    ],
+    "phase4_enrollment": [
+        "agents:create",
+        "enrollment-tokens:create",
     ],
 }
 
@@ -76,10 +91,13 @@ _AGENT_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
 ALLOWED_GET_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}$"),
     re.compile(r"^/api/roles/permissions$"),
+    re.compile(r"^/api/enrollment-tokens$"),
+    re.compile(r"^/api/enrollment-tokens/(?P<tid>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/token$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/containers$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/summary$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/summary$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/system/health$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/version$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/overview$"),
@@ -90,11 +108,21 @@ ALLOWED_GET_PATTERNS = (
 )
 
 ALLOWED_POST_PATTERNS = (
+    re.compile(r"^/api/enrollment-tokens$"),
+    re.compile(rf"^/api/{_AGENT_SEG}$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check-all$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check-batch$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check-all$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/run$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/backups$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/scan-all$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})/vulnerabilities/scan$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/patch$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})/vulnerabilities/patch$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})/patch$"),
 )
 
 
@@ -856,9 +884,27 @@ class ArcaneClient:
         except HTTPError as error:
             detail = ""
             try:
-                err_body = error.read(4096).decode("utf-8", errors="replace")
-                err_json = json.loads(err_body)
-                detail = str(err_json.get("error") or err_json.get("message") or "").strip()
+                err_body = error.read(4096).decode("utf-8", errors="replace").strip()
+                if err_body:
+                    try:
+                        err_json = json.loads(err_body)
+                        if isinstance(err_json, dict):
+                            raw_detail = (
+                                err_json.get("error")
+                                or err_json.get("message")
+                                or err_json.get("detail")
+                                or err_json.get("title")
+                                or ""
+                            )
+                            if isinstance(raw_detail, dict):
+                                raw_detail = raw_detail.get("message") or raw_detail.get("detail") or json.dumps(raw_detail)
+                            detail = str(raw_detail or "").strip()
+                            if not detail and isinstance(err_json.get("errors"), list) and err_json["errors"]:
+                                first = err_json["errors"][0]
+                                detail = str(first.get("message") if isinstance(first, dict) else first).strip()
+                    except Exception:
+                        if not err_body.lstrip().startswith("<"):
+                            detail = err_body[:240]
             except Exception:
                 detail = ""
             if error.code in (401, 403):
@@ -959,11 +1005,480 @@ class ArcaneClient:
                 result.append(str(item["name"]))
         return result
 
+    def create_enrollment_token(
+        self,
+        name: str,
+        *,
+        manager_url: str = "",
+        initiator: str = "porkmox",
+        log_fn=None,
+    ) -> dict[str, Any]:
+        """Request a single-use Arcane agent enrollment token from Arcane Manager.
+
+        Probes Arcane v3.x ``POST /api/enrollment-tokens`` first, falling back to
+        ``POST /api/agents`` and legacy ``POST /api/environments`` if needed.
+        """
+        clean_name = validate_agent_name(name)
+        log = log_fn or (lambda _msg: None)
+        try:
+            self.list_agents(force=False)
+        except ArcaneAPIError:
+            pass
+
+        def _extract_token(obj: Any) -> str:
+            if not isinstance(obj, dict):
+                return ""
+            candidates = [obj]
+            for nested_key in ("data", "enrollment", "enrollmentToken", "agent", "environment"):
+                nested = obj.get(nested_key)
+                if isinstance(nested, dict):
+                    candidates.append(nested)
+                    if isinstance(nested.get("data"), dict):
+                        candidates.append(nested["data"])
+            for cand in candidates:
+                for key in ("token", "enrollmentToken", "enrollment_token", "agentToken", "agent_token", "accessToken", "secret"):
+                    val = cand.get(key)
+                    if isinstance(val, str) and ENROLLMENT_TOKEN_RE.fullmatch(val.strip()):
+                        return val.strip()
+            return ""
+
+        def _extract_agent_id(obj: Any) -> str:
+            if not isinstance(obj, dict):
+                return ""
+            for cand in (obj.get("data") if isinstance(obj.get("data"), dict) else None, obj):
+                if not isinstance(cand, dict):
+                    continue
+                for key in ("agentId", "agent_id", "environmentId", "environment_id", "id"):
+                    val = cand.get(key)
+                    if val is not None:
+                        text = str(val).strip()
+                        if AGENT_ID_RE.fullmatch(text):
+                            return text
+            return ""
+
+        last_error: ArcaneAPIError | None = None
+        token = ""
+        created_agent_id = ""
+        endpoint_used = ""
+
+        # 1. Arcane v3.x dedicated enrollment-tokens endpoint
+        try:
+            payload = self.request(
+                "POST",
+                "/api/enrollment-tokens",
+                {
+                    "name": clean_name,
+                    "description": f"Enrolled by PorkMox ({initiator})",
+                    "maxUses": 1,
+                },
+                initiator=initiator,
+            )
+            token = _extract_token(payload)
+            if not token:
+                tid = _extract_agent_id(payload)
+                if tid:
+                    try:
+                        secret_payload = self.request("GET", f"/api/enrollment-tokens/{quote(tid, safe='')}/token", use_cache=False)
+                        token = _extract_token(secret_payload)
+                    except ArcaneAPIError:
+                        pass
+            if token:
+                endpoint_used = "/api/enrollment-tokens"
+                log("[Arcane] Generated single-use enrollment token via /api/enrollment-tokens.")
+        except ArcaneAPIError as error:
+            last_error = error
+            if error.code == "ARCANE_AUTH_FAILED":
+                raise ArcaneAPIError(
+                    "Arcane rejected creating an enrollment token (your API key needs 'enrollment-tokens:create' or 'agents:create' permission). "
+                    "Add that permission in Arcane, OR paste a token from Arcane (Agents -> Add Agent) into the Manual Token field.",
+                    status_code=error.status_code,
+                    code="ARCANE_ENROLL_PERMISSION_DENIED",
+                ) from error
+            if error.status_code not in (400, 404, 405, 422):
+                raise
+
+        # 2. Fallback: POST /api/agents (or /api/environments on legacy Arcane)
+        if not token:
+            for create_path in (f"/api/{self._resource_prefix}", "/api/agents", "/api/environments"):
+                if create_path == endpoint_used:
+                    continue
+                body: dict[str, Any] = {"name": clean_name, "enabled": True}
+                if manager_url:
+                    body["apiUrl"] = manager_url
+                try:
+                    payload = self.request("POST", create_path, body, initiator=initiator)
+                    token = _extract_token(payload)
+                    created_agent_id = _extract_agent_id(payload)
+                    if token:
+                        endpoint_used = create_path
+                        log(f"[Arcane] Created agent & enrollment token via {create_path}.")
+                        break
+                except ArcaneAPIError as error:
+                    last_error = error
+                    if error.code == "ARCANE_AUTH_FAILED":
+                        raise ArcaneAPIError(
+                            "Arcane rejected creating a new agent (your API key needs 'agents:create' or 'enrollment-tokens:create' permission). "
+                            "Add that permission in Arcane, OR paste a token from Arcane (Agents -> Add Agent) into the Manual Token field.",
+                            status_code=error.status_code,
+                            code="ARCANE_ENROLL_PERMISSION_DENIED",
+                        ) from error
+                    if error.status_code in (400, 404, 405, 422):
+                        continue
+                    raise
+
+        if not token:
+            detail = f" ({last_error})" if last_error else ""
+            raise ArcaneAPIError(
+                f"Arcane Manager did not return an enrollment token automatically{detail}. "
+                "Create one in Arcane UI (Agents -> Add Agent) and paste it into the Manual Token field.",
+                status_code=getattr(last_error, "status_code", None),
+                code="ARCANE_ENROLL_TOKEN_UNAVAILABLE",
+            )
+
+        return {
+            "token": token,
+            "agent_id": created_agent_id,
+            "agent_name": clean_name,
+            "endpoint": endpoint_used,
+            "manager_url": manager_url or self.base_url,
+        }
+
+    def check_agent_updates(
+        self,
+        agent_id: str,
+        *,
+        initiator: str = "porkmox",
+        job_unit: str = "",
+        log_fn=None,
+    ) -> dict[str, Any]:
+        """Trigger an image update check across all images on an Arcane agent.
+
+        Arcane v3.x uses ``POST /images/updates/check-all`` for bulk checks while
+        ``POST /images/updates/check`` requires ``{"imageRef": "..."}`` (returning
+        HTTP 400 when called with ``{}``). This method probes ``check-all`` first
+        and gracefully falls back to ``check-batch`` / per-image ``check`` or
+        legacy ``image-updates/check-all``.
+        """
+        aid = validate_agent_id(agent_id)
+        log = log_fn or (lambda _msg: None)
+        try:
+            self.list_agents(force=False)
+        except ArcaneAPIError:
+            pass
+
+        checked_ok = False
+        last_error: ArcaneAPIError | None = None
+
+        # 1. Preferred Arcane v3.x bulk check endpoint
+        for bulk_suffix in ("images/updates/check-all", "images/updates/check", "image-updates/check-all"):
+            try:
+                self.request(
+                    "POST",
+                    self._agent_path(aid, bulk_suffix),
+                    {},
+                    initiator=initiator,
+                    job_unit=job_unit,
+                )
+                checked_ok = True
+                log(f"[Arcane] Triggered bulk image update check ({bulk_suffix}) on agent {aid}.")
+                break
+            except ArcaneAPIError as error:
+                last_error = error
+                if error.code == "ARCANE_AUTH_FAILED":
+                    raise
+                if error.status_code in (400, 404, 405, 422):
+                    continue
+                raise
+
+        # 2. Fallback when /check requires imageRef or check-batch expects imageRefs
+        if not checked_ok:
+            images = _extract_list(
+                self.request("GET", self._agent_path(aid, "images"), use_cache=False),
+                ("images", "items"),
+            )
+            refs: list[str] = []
+            seen_refs: set[str] = set()
+            for img in images:
+                if not isinstance(img, dict):
+                    continue
+                repo_tags = img.get("repoTags") or img.get("RepoTags") or img.get("tags") or []
+                if isinstance(repo_tags, str):
+                    repo_tags = [repo_tags]
+                for tag in repo_tags:
+                    ref = str(tag or "").strip()
+                    if not ref or "<none>" in ref or ref in seen_refs:
+                        continue
+                    seen_refs.add(ref)
+                    refs.append(ref)
+                if not repo_tags:
+                    repo = str(img.get("repository") or img.get("repo") or "").strip()
+                    tag = str(img.get("tag") or "").strip()
+                    if repo and tag and "<none>" not in repo and "<none>" not in tag:
+                        ref = f"{repo}:{tag}"
+                        if ref not in seen_refs:
+                            seen_refs.add(ref)
+                            refs.append(ref)
+
+            if refs:
+                batch_ok = False
+                try:
+                    self.request(
+                        "POST",
+                        self._agent_path(aid, "images/updates/check-batch"),
+                        {"imageRefs": refs[:100]},
+                        initiator=initiator,
+                        job_unit=job_unit,
+                    )
+                    batch_ok = True
+                    checked_ok = True
+                    log(f"[Arcane] Checked {min(len(refs), 100)} image(s) via check-batch on agent {aid}.")
+                except ArcaneAPIError as error:
+                    last_error = error
+                    if error.code == "ARCANE_AUTH_FAILED":
+                        raise
+
+                if not batch_ok:
+                    checked_count = 0
+                    for ref in refs[:60]:
+                        try:
+                            self.request(
+                                "POST",
+                                self._agent_path(aid, "images/updates/check"),
+                                {"imageRef": ref},
+                                initiator=initiator,
+                                job_unit=job_unit,
+                            )
+                            checked_count += 1
+                        except ArcaneAPIError as error:
+                            last_error = error
+                            if error.code == "ARCANE_AUTH_FAILED":
+                                raise
+                            log(f"[Arcane] Skipped image check for {ref}: {error}")
+                    if checked_count > 0:
+                        checked_ok = True
+                        log(f"[Arcane] Checked {checked_count}/{min(len(refs), 60)} image(s) on agent {aid}.")
+            else:
+                checked_ok = True
+                log(f"[Arcane] No tagged images found on agent {aid}; nothing to check.")
+
+        if not checked_ok and last_error is not None:
+            raise last_error
+
+        try:
+            upd_payload = self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=False)
+        except ArcaneAPIError:
+            upd_payload = self.request("GET", self._agent_path(aid, "image-updates/summary"), use_cache=False)
+        return summarize_image_updates(upd_payload)
+
+    def scan_agent_vulnerabilities(
+        self,
+        agent_id: str,
+        *,
+        initiator: str = "porkmox",
+        job_unit: str = "",
+        log_fn=None,
+    ) -> dict[str, Any]:
+        """Run a Trivy vulnerability scan across an Arcane agent's images."""
+        aid = validate_agent_id(agent_id)
+        log = log_fn or (lambda _msg: None)
+        try:
+            self.list_agents(force=False)
+        except ArcaneAPIError:
+            pass
+        scanned = 0
+        bulk_done = False
+        try:
+            self.request(
+                "POST",
+                self._agent_path(aid, "vulnerabilities/scan-all"),
+                {},
+                initiator=initiator,
+                job_unit=job_unit,
+            )
+            bulk_done = True
+            log(f"[Arcane] Triggered full Trivy vulnerability scan on agent {aid}.")
+        except ArcaneAPIError as error:
+            if error.code == "ARCANE_AUTH_FAILED":
+                raise
+            if error.status_code not in (400, 404, 405, 422):
+                log(f"[Arcane] Bulk scan endpoint unavailable ({error}); falling back to per-image scans.")
+        if not bulk_done:
+            scanned = self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
+            log(f"[Arcane] Scanned {scanned} image(s) on agent {aid}.")
+        vuln = summarize_vulnerabilities(
+            self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+        )
+        return {
+            "agent_id": aid,
+            "scanned_images": scanned,
+            "bulk": bulk_done,
+            "cve_counts": vuln["counts"],
+            "cve_total": vuln["total"],
+            "worst_cve": vuln["worst"],
+            "message": (
+                f"Trivy scan finished: {vuln['counts']['critical']} Critical, "
+                f"{vuln['counts']['high']} High, {vuln['counts']['medium']} Medium, "
+                f"{vuln['counts']['low']} Low."
+            ),
+        }
+
+    def patch_agent_vulnerabilities(
+        self,
+        agent_id: str,
+        *,
+        initiator: str = "porkmox",
+        job_unit: str = "",
+        log_fn=None,
+    ) -> dict[str, Any]:
+        """Request Copacetic OS-package CVE patching through Arcane Manager."""
+        aid = validate_agent_id(agent_id)
+        log = log_fn or (lambda _msg: None)
+        try:
+            self.list_agents(force=False)
+        except ArcaneAPIError:
+            pass
+
+        before_vuln = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "total": 0, "worst": "none"}
+        raw_vuln_payload: Any = {}
+        try:
+            raw_vuln_payload = self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+            before_vuln = summarize_vulnerabilities(raw_vuln_payload)
+        except ArcaneAPIError as error:
+            log(f"[Arcane] Pre-patch vulnerability summary unavailable: {error}")
+
+        patched = 0
+        skipped = 0
+        errors: list[str] = []
+        bulk_patched = False
+
+        # 1. Try bulk vulnerability patch endpoint if supported by this Arcane version
+        try:
+            self.request(
+                "POST",
+                self._agent_path(aid, "vulnerabilities/patch"),
+                {},
+                initiator=initiator,
+                job_unit=job_unit,
+            )
+            bulk_patched = True
+            log(f"[Arcane] Triggered bulk CVE patch on agent {aid}.")
+        except ArcaneAPIError as error:
+            if error.code == "ARCANE_AUTH_FAILED":
+                raise
+            if error.status_code not in (400, 404, 405, 422):
+                errors.append(str(error))
+
+        # 2. Fallback to per-image patch endpoints for vulnerable images
+        if not bulk_patched:
+            target_image_ids: list[str] = []
+            seen_ids: set[str] = set()
+            for entry in _extract_list(raw_vuln_payload, ("summaries", "images", "vulnerabilities", "items", "results")):
+                if not isinstance(entry, dict):
+                    continue
+                img_id = str(entry.get("imageId") or entry.get("id") or "").strip()
+                if not img_id or img_id in seen_ids or not PROJECT_OR_IMAGE_ID_RE.fullmatch(img_id):
+                    continue
+                sev_total = sum(
+                    _parse_int(entry.get(k) or entry.get(f"{k}Count") or entry.get(f"{k}_count"), 0)
+                    for k in ("critical", "high", "medium", "low")
+                )
+                if sev_total > 0:
+                    seen_ids.add(img_id)
+                    target_image_ids.append(img_id)
+
+            if not target_image_ids:
+                images = _extract_list(
+                    self.request("GET", self._agent_path(aid, "images"), use_cache=False),
+                    ("images", "items"),
+                )
+                for img in images[:30]:
+                    if not isinstance(img, dict):
+                        continue
+                    img_id = str(img.get("id") or img.get("imageId") or "").strip()
+                    if img_id and img_id not in seen_ids and PROJECT_OR_IMAGE_ID_RE.fullmatch(img_id):
+                        seen_ids.add(img_id)
+                        target_image_ids.append(img_id)
+
+            for img_id in target_image_ids[:30]:
+                encoded_id = quote(img_id, safe=":")
+                img_patched = False
+                last_img_err = ""
+                for suffix in (f"images/{encoded_id}/vulnerabilities/patch", f"images/{encoded_id}/patch"):
+                    try:
+                        self.request(
+                            "POST",
+                            self._agent_path(aid, suffix),
+                            {},
+                            initiator=initiator,
+                            job_unit=job_unit,
+                        )
+                        img_patched = True
+                        patched += 1
+                        log(f"[Arcane] Patched image {img_id[:28]} on agent {aid}.")
+                        break
+                    except ArcaneAPIError as error:
+                        if error.code == "ARCANE_AUTH_FAILED":
+                            raise
+                        last_img_err = str(error)
+                if not img_patched:
+                    skipped += 1
+                    if last_img_err and last_img_err not in errors:
+                        errors.append(last_img_err)
+
+        # 3. Re-scan and refresh CVE summary after patching
+        if bulk_patched or patched > 0:
+            try:
+                self.scan_agent_vulnerabilities(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
+            except ArcaneAPIError:
+                pass
+
+        after_vuln = before_vuln
+        try:
+            after_vuln = summarize_vulnerabilities(
+                self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=False)
+            )
+        except ArcaneAPIError:
+            pass
+
+        warning = False
+        if not bulk_patched and patched == 0 and errors:
+            warning = True
+            message = (
+                f"Arcane did not patch any images on agent {aid}: {errors[0]} "
+                "(Ensure Copacetic patching and containerd image store are enabled on this Arcane agent, "
+                "or run Update Docker to pull newer upstream images.)"
+            )
+        elif bulk_patched:
+            message = (
+                f"Arcane CVE patch completed ({before_vuln['total']} → {after_vuln['total']} total CVEs)."
+            )
+        else:
+            message = (
+                f"Patched {patched} image(s)"
+                + (f", skipped {skipped}" if skipped else "")
+                + f" ({before_vuln['total']} → {after_vuln['total']} total CVEs)."
+            )
+
+        return {
+            "agent_id": aid,
+            "status": "completed_with_warnings" if warning else "success",
+            "warning": warning,
+            "patched_images": patched,
+            "bulk_patched": bulk_patched,
+            "skipped_images": skipped,
+            "before_cves": before_vuln["counts"],
+            "after_cves": after_vuln["counts"],
+            "cve_counts": after_vuln["counts"],
+            "worst_cve": after_vuln["worst"],
+            "message": message,
+        }
+
     def summarize_agent(self, agent_id: str, agent_meta: dict[str, Any] | None = None, *, force: bool = False) -> dict[str, Any]:
         """Collect read-only Phase 1 inventory, update summary, and CVE summary for one agent."""
         aid = validate_agent_id(agent_id)
         meta = agent_meta if isinstance(agent_meta, dict) else {}
         agent_name = str(meta.get("name") or meta.get("hostname") or aid)
+        hostname = str(meta.get("hostname") or meta.get("host") or "")
         raw_status = str(meta.get("status") or "").strip().lower()
         if not raw_status:
             if meta.get("online") is True:
@@ -987,6 +1502,7 @@ class ArcaneClient:
 
         containers_total = 0
         containers_running = 0
+        containers_sample: list[dict[str, str]] = []
         updates_available = 0
         vuln_summary = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "total": 0, "worst": "none"}
         errors: list[str] = []
@@ -1000,10 +1516,23 @@ class ArcaneClient:
                     ("containers", "items"),
                 )
                 containers_total = len(containers)
-                containers_running = sum(
-                    1 for c in containers
-                    if isinstance(c, dict) and str(c.get("state") or c.get("status") or "").lower().startswith(("running", "up"))
-                )
+                for c in containers:
+                    if not isinstance(c, dict):
+                        continue
+                    c_state = str(c.get("state") or c.get("status") or "").strip()
+                    if c_state.lower().startswith(("running", "up")):
+                        containers_running += 1
+                    if len(containers_sample) < 30:
+                        raw_names = c.get("names") or c.get("Names")
+                        if isinstance(raw_names, list) and raw_names:
+                            c_name = str(raw_names[0]).lstrip("/")
+                        else:
+                            c_name = str(c.get("name") or c.get("id") or "")[:64].lstrip("/")
+                        containers_sample.append({
+                            "name": c_name,
+                            "image": str(c.get("image") or c.get("Image") or "")[:96],
+                            "state": c_state.lower() or "unknown",
+                        })
             except ArcaneAPIError as error:
                 errors.append(str(error))
 
@@ -1011,7 +1540,11 @@ class ArcaneClient:
                 upd_payload = self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=not force)
                 updates_available = summarize_image_updates(upd_payload)["available"]
             except ArcaneAPIError as error:
-                errors.append(str(error))
+                try:
+                    upd_payload = self.request("GET", self._agent_path(aid, "image-updates/summary"), use_cache=not force)
+                    updates_available = summarize_image_updates(upd_payload)["available"]
+                except ArcaneAPIError:
+                    errors.append(str(error))
 
             try:
                 vuln_payload = self.request("GET", self._agent_path(aid, "images/vulnerabilities/summaries"), use_cache=not force)
@@ -1022,9 +1555,11 @@ class ArcaneClient:
         return {
             "agent_id": aid,
             "agent_name": agent_name,
+            "hostname": hostname,
             "status": raw_status,
             "containers_total": containers_total,
             "containers_running": containers_running,
+            "containers": containers_sample,
             "updates_available": updates_available,
             "worst_cve": vuln_summary["worst"],
             "cve_counts": vuln_summary["counts"],
@@ -1035,30 +1570,119 @@ class ArcaneClient:
         }
 
     def summarize_mapped_targets(self, cfg: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
-        """Build the merged per-guest summary served by ``GET /api/arcane/summary``."""
+        """Build the merged per-agent & per-guest dashboard summary for ``GET /api/arcane/summary``."""
         mappings = cfg.get("mappings") or {}
         if not cfg.get("enabled"):
-            return {"enabled": False, "configured": False, "targets": {}, "totals": {}}
+            return {"enabled": False, "configured": False, "agents": [], "targets": {}, "totals": {}}
         agents = self.list_agents(force=force)
-        agents_by_id = {str(item.get("id")): item for item in agents if item.get("id") is not None}
+        agents_by_id: dict[str, dict[str, Any]] = {}
+        ordered_agent_ids: list[str] = []
+        for item in agents:
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            aid = str(item.get("id")).strip()
+            if aid and AGENT_ID_RE.fullmatch(aid) and aid not in agents_by_id:
+                agents_by_id[aid] = item
+                ordered_agent_ids.append(aid)
 
-        targets_summary: dict[str, dict[str, Any]] = {}
+        # Also include any mapped agent_ids even if currently missing from list_agents
+        agent_to_target: dict[str, str] = {}
+        for target_id, agent_id in sorted(mappings.items()):
+            aid = str(agent_id).strip()
+            if aid:
+                agent_to_target.setdefault(aid, target_id)
+                if aid not in agents_by_id:
+                    agents_by_id[aid] = {"id": aid, "name": aid, "status": "offline"}
+                    ordered_agent_ids.append(aid)
+
+        summaries_by_agent: dict[str, dict[str, Any]] = {}
+        if len(ordered_agent_ids) <= 1:
+            for aid in ordered_agent_ids:
+                summaries_by_agent[aid] = self.summarize_agent(aid, agents_by_id.get(aid), force=force)
+        else:
+            max_workers = min(6, len(ordered_agent_ids))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                future_map = {
+                    pool.submit(self.summarize_agent, aid, agents_by_id.get(aid), force=force): aid
+                    for aid in ordered_agent_ids
+                }
+                for fut in as_completed(future_map):
+                    aid = future_map[fut]
+                    try:
+                        summaries_by_agent[aid] = fut.result()
+                    except Exception as error:
+                        meta = agents_by_id.get(aid) or {}
+                        summaries_by_agent[aid] = {
+                            "agent_id": aid,
+                            "agent_name": str(meta.get("name") or meta.get("hostname") or aid),
+                            "hostname": str(meta.get("hostname") or ""),
+                            "status": "offline",
+                            "containers_total": 0,
+                            "containers_running": 0,
+                            "containers": [],
+                            "updates_available": 0,
+                            "worst_cve": "none",
+                            "cve_counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0},
+                            "cve_total": 0,
+                            "deep_link": agent_deep_link(self.base_url, aid, self._resource_prefix),
+                            "checked_at": _utc_now_iso(),
+                            "error": str(error),
+                        }
+
+        agents_list: list[dict[str, Any]] = []
         total_updates = 0
         total_critical = 0
         total_high = 0
+        total_containers_running = 0
+        total_containers = 0
         online_count = 0
+        offline_count = 0
+        attention_count = 0
 
-        for target_id, agent_id in sorted(mappings.items()):
-            summary = self.summarize_agent(agent_id, agents_by_id.get(agent_id), force=force)
-            opts = (cfg.get("target_options") or {}).get(target_id) or {}
-            summary["update_with_guest"] = bool(opts.get("update_with_guest", cfg.get("update_with_guest", False)))
-            summary["project_backup"] = bool(opts.get("project_backup", cfg.get("project_backup", False)))
-            targets_summary[target_id] = summary
-            if summary["status"] == "online":
+        for aid in ordered_agent_ids:
+            snap = dict(summaries_by_agent[aid])
+            mapped_tid = agent_to_target.get(aid)
+            opts = (cfg.get("target_options") or {}).get(mapped_tid) or {} if mapped_tid else {}
+            snap["mapped_target_id"] = mapped_tid
+            snap["update_with_guest"] = bool(opts.get("update_with_guest", cfg.get("update_with_guest", False)))
+            snap["project_backup"] = bool(opts.get("project_backup", cfg.get("project_backup", False)))
+            agents_list.append(snap)
+
+            st = str(snap.get("status") or "").lower()
+            if st == "online":
                 online_count += 1
-            total_updates += int(summary["updates_available"])
-            total_critical += int(summary["cve_counts"].get("critical", 0))
-            total_high += int(summary["cve_counts"].get("high", 0))
+            elif st == "offline":
+                offline_count += 1
+            c_run = int(snap.get("containers_running") or 0)
+            c_tot = int(snap.get("containers_total") or 0)
+            upd = int(snap.get("updates_available") or 0)
+            crit = int((snap.get("cve_counts") or {}).get("critical", 0))
+            high = int((snap.get("cve_counts") or {}).get("high", 0))
+            total_containers_running += c_run
+            total_containers += c_tot
+            total_updates += upd
+            total_critical += crit
+            total_high += high
+            if st == "offline" or upd > 0 or crit > 0 or high > 0 or snap.get("error"):
+                attention_count += 1
+
+        agents_list.sort(key=lambda item: (
+            0 if item.get("status") == "online" else 1,
+            -(int((item.get("cve_counts") or {}).get("critical", 0))),
+            -(int(item.get("updates_available") or 0)),
+            str(item.get("agent_name") or "").lower(),
+        ))
+
+        targets_summary: dict[str, dict[str, Any]] = {}
+        for target_id, agent_id in sorted(mappings.items()):
+            aid = str(agent_id).strip()
+            if aid in summaries_by_agent:
+                summary = dict(summaries_by_agent[aid])
+                opts = (cfg.get("target_options") or {}).get(target_id) or {}
+                summary["mapped_target_id"] = target_id
+                summary["update_with_guest"] = bool(opts.get("update_with_guest", cfg.get("update_with_guest", False)))
+                summary["project_backup"] = bool(opts.get("project_backup", cfg.get("project_backup", False)))
+                targets_summary[target_id] = summary
 
         return {
             "enabled": True,
@@ -1067,13 +1691,19 @@ class ArcaneClient:
             "block_on": cfg.get("block_on") or "none",
             "block_mode": cfg.get("block_mode") or "warn",
             "checked_at": _utc_now_iso(),
+            "agents": agents_list,
             "targets": targets_summary,
             "totals": {
-                "mapped_targets": len(targets_summary),
+                "agents_total": len(agents_list),
                 "agents_online": online_count,
+                "agents_offline": offline_count,
+                "containers_running": total_containers_running,
+                "containers_total": total_containers,
+                "mapped_targets": len(targets_summary),
                 "updates_available": total_updates,
                 "critical_cves": total_critical,
                 "high_cves": total_high,
+                "needs_attention": attention_count,
             },
         }
 
@@ -1138,18 +1768,9 @@ class ArcaneClient:
                 )
                 result["backups_created"] += 1
 
-        # 2. Check image updates
+        # 2. Check image updates (supports v3.x check-all, check-batch, and imageRef fallback)
         log(f"[Arcane] Checking Docker image updates on agent {aid}...")
-        self.request(
-            "POST",
-            self._agent_path(aid, "images/updates/check"),
-            {},
-            initiator=initiator,
-            job_unit=job_unit,
-        )
-        before_upd = summarize_image_updates(
-            self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=False)
-        )
+        before_upd = self.check_agent_updates(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
         result["updates_before"] = before_upd["available"]
         log(f"[Arcane] Image updates available: {before_upd['available']}")
 
@@ -1355,6 +1976,1201 @@ def record_docker_status(status_file: Path | str, target_id: str, docker_block: 
     return True
 
 
+def validate_agent_name(raw: Any) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        raise ArcaneConfigError("Agent name is required (letters, numbers, dots, underscores, or hyphens).")
+    if not AGENT_NAME_RE.fullmatch(value):
+        raise ArcaneConfigError("Agent name must be 1–64 characters using letters, numbers, dots, underscores, or hyphens.")
+    return value
+
+
+def validate_enrollment_token(raw: Any) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        raise ArcaneConfigError("Enrollment token is required.")
+    if not ENROLLMENT_TOKEN_RE.fullmatch(value):
+        raise ArcaneConfigError("Enrollment token contains unsupported characters or is too short.")
+    return value
+
+
+def validate_agent_transport(raw: Any) -> str:
+    value = str(raw or "auto").strip().lower()
+    if value not in AGENT_TRANSPORT_VALUES:
+        raise ArcaneConfigError("Agent transport must be auto, grpc, or websocket.")
+    return value
+
+
+def _redact_token_text(text: str, token: str = "") -> str:
+    out = str(text or "")
+    if token:
+        out = out.replace(token, "arc_etkn_***")
+    out = re.sub(r"arc_etkn_[A-Za-z0-9._:-]+", "arc_etkn_***", out)
+    out = re.sub(r"(ARCANE_AGENT_TOKEN\s*=\s*)[^\s'\"\\]+", r"\1arc_etkn_***", out)
+    return out
+
+
+def build_agent_install_artifacts(
+    manager_url: str,
+    token: str,
+    *,
+    agent_name: str = "",
+    transport: str = "auto",
+    install_docker: bool = False,
+    replace_existing: bool = True,
+) -> dict[str, str]:
+    """Build copyable Docker Compose / docker run snippets and a safe target install script."""
+    clean_url = validate_arcane_url(manager_url)
+    if not clean_url:
+        raise ArcaneConfigError("Arcane Manager URL is required.")
+    clean_token = validate_enrollment_token(token)
+    clean_transport = validate_agent_transport(transport)
+    clean_name = validate_agent_name(agent_name) if str(agent_name or "").strip() else ""
+
+    compose_lines = [
+        "services:",
+        "  arcane-agent:",
+        f"    image: {ARCANE_AGENT_IMAGE}",
+        "    container_name: arcane-agent",
+        "    restart: unless-stopped",
+        "    environment:",
+        "      - ARCANE_AGENT=true",
+        f"      - ARCANE_AGENT_TRANSPORT={clean_transport}",
+        f"      - ARCANE_MANAGER_API_URL={clean_url}",
+        f"      - ARCANE_AGENT_TOKEN={clean_token}",
+    ]
+    if clean_name:
+        compose_lines.append(f"      - ARCANE_AGENT_NAME={clean_name}")
+    compose_lines.extend([
+        "    volumes:",
+        "      - /var/run/docker.sock:/var/run/docker.sock",
+        "      - arcane-agent-data:/app/data",
+        "",
+        "volumes:",
+        "  arcane-agent-data:",
+        "",
+    ])
+    docker_compose_yaml = "\n".join(compose_lines)
+
+    run_parts = [
+        "docker", "run", "-d",
+        "--name", "arcane-agent",
+        "--restart", "unless-stopped",
+        "-e", "ARCANE_AGENT=true",
+        "-e", f"ARCANE_AGENT_TRANSPORT={clean_transport}",
+        "-e", f"ARCANE_MANAGER_API_URL={clean_url}",
+        "-e", f"ARCANE_AGENT_TOKEN={clean_token}",
+    ]
+    if clean_name:
+        run_parts.extend(["-e", f"ARCANE_AGENT_NAME={clean_name}"])
+    run_parts.extend([
+        "-v", "/var/run/docker.sock:/var/run/docker.sock",
+        "-v", "arcane-agent-data:/app/data",
+        ARCANE_AGENT_IMAGE,
+    ])
+    docker_run_cmd = " ".join(shlex.quote(part) for part in run_parts)
+
+    # Server-deployed compose file references .env (mode 0600) so token is never in compose YAML
+    target_compose_yaml = "\n".join([
+        "services:",
+        "  arcane-agent:",
+        f"    image: {ARCANE_AGENT_IMAGE}",
+        "    container_name: arcane-agent",
+        "    restart: unless-stopped",
+        "    env_file:",
+        "      - .env",
+        "    volumes:",
+        "      - /var/run/docker.sock:/var/run/docker.sock",
+        "      - arcane-agent-data:/app/data",
+        "",
+        "volumes:",
+        "  arcane-agent-data:",
+        "",
+    ])
+    env_lines = [
+        "ARCANE_AGENT=true",
+        f"ARCANE_AGENT_TRANSPORT={clean_transport}",
+        f"ARCANE_MANAGER_API_URL={clean_url}",
+        f"ARCANE_AGENT_TOKEN={clean_token}",
+    ]
+    if clean_name:
+        env_lines.append(f"ARCANE_AGENT_NAME={clean_name}")
+    env_b64 = base64.b64encode(("\n".join(env_lines) + "\n").encode("utf-8")).decode("ascii")
+    compose_b64 = base64.b64encode(target_compose_yaml.encode("utf-8")).decode("ascii")
+
+    install_flag = "true" if install_docker else "false"
+    replace_flag = "true" if replace_existing else "false"
+
+    install_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+INSTALL_DIR={shlex.quote(ARCANE_AGENT_INSTALL_DIR)}
+AGENT_IMAGE={shlex.quote(ARCANE_AGENT_IMAGE)}
+INSTALL_DOCKER={install_flag}
+REPLACE_EXISTING={replace_flag}
+
+echo "[Arcane Agent] Checking Docker availability on $(hostname)..."
+if ! command -v docker >/dev/null 2>&1; then
+  if [ "$INSTALL_DOCKER" = "true" ]; then
+    echo "[Arcane Agent] Docker not found; installing Docker Engine..."
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL https://get.docker.com | sh
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO- https://get.docker.com | sh
+    else
+      echo "[Arcane Agent] ERROR: Neither curl nor wget is installed; cannot install Docker automatically." >&2
+      exit 1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl enable --now docker >/dev/null 2>&1 || true
+    elif command -v service >/dev/null 2>&1; then
+      service docker start >/dev/null 2>&1 || true
+    fi
+  else
+    echo "[Arcane Agent] ERROR: Docker is not installed on this target. Enable 'Install Docker automatically if missing' or install Docker first." >&2
+    exit 1
+  fi
+fi
+
+if ! docker info >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl start docker >/dev/null 2>&1 || true
+  elif command -v service >/dev/null 2>&1; then
+    service docker start >/dev/null 2>&1 || true
+  fi
+fi
+
+if ! docker info >/dev/null 2>&1; then
+  echo "[Arcane Agent] ERROR: Docker daemon is not running or /var/run/docker.sock is inaccessible." >&2
+  exit 1
+fi
+
+if [ ! -S /var/run/docker.sock ]; then
+  echo "[Arcane Agent] ERROR: /var/run/docker.sock not found." >&2
+  exit 1
+fi
+
+mkdir -p "$INSTALL_DIR"
+chmod 750 "$INSTALL_DIR"
+
+(
+  umask 077
+  printf '%s' {shlex.quote(env_b64)} | base64 -d > "$INSTALL_DIR/.env"
+  chmod 600 "$INSTALL_DIR/.env"
+)
+printf '%s' {shlex.quote(compose_b64)} | base64 -d > "$INSTALL_DIR/docker-compose.yml"
+chmod 644 "$INSTALL_DIR/docker-compose.yml"
+
+echo "[Arcane Agent] Pulling $AGENT_IMAGE..."
+docker pull "$AGENT_IMAGE"
+
+if [ "$REPLACE_EXISTING" = "true" ]; then
+  if docker ps -a --format '{{{{.Names}}}}' | grep -qx 'arcane-agent'; then
+    echo "[Arcane Agent] Replacing existing arcane-agent container..."
+    docker rm -f arcane-agent >/dev/null 2>&1 || true
+  fi
+fi
+
+echo "[Arcane Agent] Starting arcane-agent container..."
+if docker compose version >/dev/null 2>&1; then
+  docker compose -f "$INSTALL_DIR/docker-compose.yml" --env-file "$INSTALL_DIR/.env" up -d
+elif command -v docker-compose >/dev/null 2>&1; then
+  (cd "$INSTALL_DIR" && docker-compose up -d)
+else
+  docker run -d \\
+    --name arcane-agent \\
+    --restart unless-stopped \\
+    --env-file "$INSTALL_DIR/.env" \\
+    -v /var/run/docker.sock:/var/run/docker.sock \\
+    -v arcane-agent-data:/app/data \\
+    "$AGENT_IMAGE"
+fi
+
+sleep 3
+RUNNING=$(docker inspect -f '{{{{.State.Running}}}}' arcane-agent 2>/dev/null || echo false)
+if [ "$RUNNING" != "true" ]; then
+  echo "[Arcane Agent] ERROR: arcane-agent container did not stay running." >&2
+  docker logs --tail 25 arcane-agent 2>&1 | sed 's/arc_etkn_[^[:space:]]*/arc_etkn_***/g' >&2 || true
+  exit 1
+fi
+
+echo "[Arcane Agent] Container arcane-agent is running and connecting to Arcane Manager."
+"""
+
+    return {
+        "docker_compose_yaml": docker_compose_yaml,
+        "docker_run_cmd": docker_run_cmd,
+        "install_script": install_script,
+        "install_dir": ARCANE_AGENT_INSTALL_DIR,
+        "image": ARCANE_AGENT_IMAGE,
+    }
+
+
+def execute_target_install_script(
+    target_spec: dict[str, Any],
+    install_script: str,
+    *,
+    token_to_redact: str = "",
+    log_fn=None,
+    timeout: int = 300,
+) -> int:
+    """Safely execute the Arcane agent installer script on a validated PorkMox target."""
+    log = log_fn or (lambda _msg: None)
+    kind = str(target_spec.get("runner_kind") or "").strip().lower()
+    if kind not in {"host", "lxc", "vm", "vm-ssh", "external"}:
+        raise ArcaneConfigError(f"Unsupported target transport: {kind}")
+
+    target_id = str(target_spec.get("target_id") or "").strip()
+    local_target = bool(target_spec.get("local_target"))
+    host = str(target_spec.get("host") or "").strip()
+    user = str(target_spec.get("user") or "root").strip() or "root"
+    port = int(target_spec.get("port") or 22)
+    identity = str(target_spec.get("identity_file") or "").strip()
+
+    if kind in {"lxc", "vm"} and not re.fullmatch(r"[0-9]+", target_id):
+        raise ArcaneConfigError("Proxmox LXC/VM ID must be numeric.")
+    if not 1 <= port <= 65535:
+        raise ArcaneConfigError("SSH port must be between 1 and 65535.")
+    if not local_target:
+        if not host or not re.fullmatch(r"[A-Za-z0-9_.:-]+", host):
+            raise ArcaneConfigError("Target SSH host is missing or invalid.")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", user):
+            raise ArcaneConfigError("Target SSH user is invalid.")
+        if identity and (not identity.startswith("/") or "\n" in identity or "\r" in identity):
+            raise ArcaneConfigError("Target SSH identity file path is invalid.")
+
+    def _ssh_base() -> list[str]:
+        cmd = [
+            "ssh", "-q",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=6",
+        ]
+        if identity:
+            cmd.extend(["-o", "IdentitiesOnly=yes", "-i", identity])
+        cmd.extend(["-p", str(port), f"{user}@{host}"])
+        return cmd
+
+    stdin_data: str | None = install_script
+    if kind == "host":
+        cmd = ["bash", "-s"] if local_target else _ssh_base() + ["bash -s"]
+    elif kind == "lxc":
+        remote_shell = (
+            f"set -u; status=$(pct status {target_id} </dev/null 2>&1 || true); "
+            f"if printf '%s\\n' \"$status\" | grep -q 'status: running'; then :; "
+            f"elif printf '%s\\n' \"$status\" | grep -q 'status: stopped'; then "
+            f"echo '[Arcane Agent] LXC {target_id} is stopped; starting container...'; "
+            f"pct start {target_id} </dev/null || exit 1; "
+            f"ready=false; for _i in $(seq 1 30); do if pct exec {target_id} -- true </dev/null >/dev/null 2>&1; then ready=true; break; fi; sleep 2; done; "
+            f"if [ \"$ready\" != true ]; then echo '[Arcane Agent] LXC {target_id} did not become ready in time.' >&2; exit 1; fi; "
+            f"else echo \"[Arcane Agent] LXC {target_id} is unavailable ($status).\" >&2; exit 1; fi; "
+            f"pct exec {target_id} -- bash -s"
+        )
+        cmd = ["bash", "-c", remote_shell] if local_target else _ssh_base() + [remote_shell]
+    elif kind == "vm":
+        script_b64 = base64.b64encode(install_script.encode("utf-8")).decode("ascii")
+        stdin_data = None
+        qga_cmd = (
+            f"set -u; status=$(qm status {target_id} </dev/null 2>&1 || true); "
+            f"if printf '%s\\n' \"$status\" | grep -q 'status: running'; then :; "
+            f"elif printf '%s\\n' \"$status\" | grep -q 'status: stopped'; then "
+            f"echo '[Arcane Agent] VM {target_id} is stopped; starting VM...'; "
+            f"qm start {target_id} </dev/null || exit 1; "
+            f"ready=false; for _i in $(seq 1 45); do if qm agent {target_id} ping </dev/null >/dev/null 2>&1; then ready=true; break; fi; sleep 3; done; "
+            f"if [ \"$ready\" != true ]; then echo '[Arcane Agent] VM {target_id} QEMU Guest Agent did not become ready in time.' >&2; exit 1; fi; "
+            f"else echo \"[Arcane Agent] VM {target_id} is unavailable ($status).\" >&2; exit 1; fi; "
+            f"out=$(qm guest exec {target_id} --timeout 240 -- bash -c 'printf %s {script_b64} | base64 -d | bash' </dev/null 2>&1) || {{ printf '%s\\n' \"$out\" >&2; exit 1; }}; "
+            f"python3 -c 'import json,sys; d=json.loads(sys.argv[1]); out=d.get(\"out-data\",\"\"); err=d.get(\"err-data\",\"\"); out and sys.stdout.write(out); err and sys.stderr.write(err); sys.exit(int(d.get(\"exitcode\", 1)))' \"$out\""
+        )
+        cmd = ["bash", "-c", qga_cmd] if local_target else _ssh_base() + [qga_cmd]
+    else:
+        remote_shell = "bash -s" if user == "root" else "sudo -n bash -s"
+        cmd = _ssh_base() + [remote_shell]
+
+    proc = subprocess.run(
+        cmd,
+        input=stdin_data,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    for stream in (proc.stdout, proc.stderr):
+        if not stream:
+            continue
+        for raw_line in stream.splitlines():
+            clean_line = _redact_token_text(raw_line, token_to_redact)
+            if clean_line.strip():
+                log(clean_line)
+    return int(proc.returncode)
+
+
+ARCANE_JOB_ID_RE = re.compile(r"^arcane-(?:check|update|scan|patch|enroll)-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$")
+ARCANE_JOB_ACTIONS = frozenset({"check", "update", "scan", "patch"})
+MAX_STORED_ARCANE_JOBS = 50
+
+
+class ArcaneJobManager:
+    """Thread-backed, file-persisted job runner for single/multi-agent Arcane actions."""
+
+    def __init__(self, storage_dir: Path | str):
+        self.storage_dir = Path(storage_dir)
+        self._lock = threading.Lock()
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._threads: dict[str, threading.Thread] = {}
+
+    def _ensure_dir(self) -> None:
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+
+    def _meta_path(self, job_id: str) -> Path:
+        if not ARCANE_JOB_ID_RE.fullmatch(job_id):
+            raise ValueError("Invalid Arcane job ID.")
+        return self.storage_dir / f"{job_id}.json"
+
+    def _log_path(self, job_id: str) -> Path:
+        if not ARCANE_JOB_ID_RE.fullmatch(job_id):
+            raise ValueError("Invalid Arcane job ID.")
+        return self.storage_dir / f"{job_id}.log"
+
+    def _write_meta(self, meta: dict[str, Any]) -> None:
+        self._ensure_dir()
+        path = self._meta_path(meta["id"])
+        encoded = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+        descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=self.storage_dir)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                descriptor = None
+                handle.write(encoded)
+                handle.flush()
+            os.replace(temporary, path)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+    def _append_log(self, job_id: str, line: str) -> None:
+        self._ensure_dir()
+        stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        path = self._log_path(job_id)
+        with self._lock:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    fd = None
+                    handle.write(f"[{stamp}] {line}\n")
+            finally:
+                if fd is not None:
+                    os.close(fd)
+
+    def _prune_old_jobs(self) -> None:
+        try:
+            metas = self.list_jobs(limit=MAX_STORED_ARCANE_JOBS + 100)
+        except OSError:
+            return
+        finished = [m for m in metas if m.get("state") not in {"running", "pending", "starting"}]
+        if len(finished) <= MAX_STORED_ARCANE_JOBS:
+            return
+        for stale in finished[MAX_STORED_ARCANE_JOBS:]:
+            jid = str(stale.get("id") or "")
+            if not ARCANE_JOB_ID_RE.fullmatch(jid):
+                continue
+            for p in (self._meta_path(jid), self._log_path(jid)):
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def start_job(
+        self,
+        cfg: dict[str, Any],
+        action: str,
+        agent_ids: list[str] | str,
+        *,
+        initiator: str = "webui",
+        project_backup: str | bool = "auto",
+        status_file: Path | str | None = None,
+        agent_names: dict[str, str] | None = None,
+        client_factory=None,
+    ) -> dict[str, Any]:
+        clean_action = str(action or "").strip().lower()
+        if clean_action not in ARCANE_JOB_ACTIONS:
+            raise ArcaneConfigError(f"Unsupported Arcane job action: {action}")
+        if not cfg.get("enabled"):
+            raise ArcaneConfigError("Arcane integration is disabled.")
+
+        client = client_factory(cfg) if callable(client_factory) else ArcaneClient.from_config(cfg)
+        discovered: dict[str, dict[str, Any]] = {}
+        try:
+            for item in client.list_agents(force=False):
+                if isinstance(item, dict) and item.get("id") is not None:
+                    discovered[str(item["id"]).strip()] = item
+        except ArcaneAPIError:
+            discovered = {}
+
+        clean_ids: list[str] = []
+        if agent_ids == "all" or (isinstance(agent_ids, list) and len(agent_ids) == 1 and agent_ids[0] == "all"):
+            if not discovered:
+                for item in client.list_agents(force=True):
+                    if isinstance(item, dict) and item.get("id") is not None:
+                        discovered[str(item["id"]).strip()] = item
+            clean_ids = [aid for aid in discovered.keys() if AGENT_ID_RE.fullmatch(aid)]
+        elif isinstance(agent_ids, list):
+            seen: set[str] = set()
+            for raw_id in agent_ids:
+                aid = validate_agent_id(str(raw_id or ""))
+                if aid not in seen:
+                    seen.add(aid)
+                    clean_ids.append(aid)
+        else:
+            raise ArcaneConfigError("agent_ids must be a list of Arcane agent IDs or 'all'.")
+
+        if not clean_ids:
+            raise ArcaneConfigError("Select at least one Arcane agent before starting a job.")
+
+        names_map = dict(agent_names or {})
+        labels = []
+        for aid in clean_ids:
+            meta_item = discovered.get(aid) or {}
+            label = str(names_map.get(aid) or meta_item.get("name") or meta_item.get("hostname") or aid)
+            names_map[aid] = label
+            labels.append(label)
+
+        if len(labels) == 1:
+            target_summary = labels[0]
+        elif len(labels) <= 3:
+            target_summary = ", ".join(labels)
+        else:
+            target_summary = f"{', '.join(labels[:2])} (+{len(labels) - 2} more · {len(labels)} agents)"
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        job_id = f"arcane-{clean_action}-{stamp}-{secrets.token_hex(3)}"
+        action_verbs = {
+            "check": "Checking Docker updates",
+            "update": "Updating Docker containers",
+            "scan": "Scanning Docker images (Trivy)",
+            "patch": "Patching Docker CVEs (Copacetic)",
+        }
+        job_meta: dict[str, Any] = {
+            "id": job_id,
+            "unit": job_id,
+            "type": "arcane",
+            "action": clean_action,
+            "target": target_summary,
+            "agent_ids": clean_ids,
+            "agent_labels": names_map,
+            "state": "running",
+            "started_at": _utc_now_iso(),
+            "finished_at": None,
+            "exit_code": None,
+            "source": f"arcane:{re.sub(r'[^A-Za-z0-9_.@-]', '', str(initiator or 'webui'))[:48] or 'webui'}",
+            "progress": {
+                "current": 0,
+                "total": len(clean_ids),
+                "percent": 5,
+                "label": f"{action_verbs[clean_action]} ({len(clean_ids)} agent{'s' if len(clean_ids) != 1 else ''})…",
+            },
+            "summary": "",
+            "results": {},
+            "diagnostic": None,
+        }
+        cancel_event = threading.Event()
+        with self._lock:
+            self._cancel_events[job_id] = cancel_event
+        self._write_meta(job_meta)
+        self._append_log(
+            job_id,
+            f"=== PorkMox Arcane Job: {clean_action.upper()} ({len(clean_ids)} agent{'s' if len(clean_ids) != 1 else ''}) ===",
+        )
+        self._append_log(job_id, f"Agents: {', '.join(labels)}")
+        self._append_log(job_id, f"Arcane Manager: {client.base_url} | Initiator: {initiator}")
+
+        mappings = cfg.get("mappings") or {}
+        agent_to_target = {str(aid).strip(): str(tid) for tid, aid in mappings.items()}
+        target_opts = cfg.get("target_options") or {}
+
+        def worker():
+            succeeded = 0
+            warned = 0
+            failed = 0
+            total_updates_found = 0
+            total_patched = 0
+            total_crit = 0
+            total_high = 0
+            error_samples: list[str] = []
+            warning_samples: list[str] = []
+            try:
+                # Refresh agent metadata once so _resource_prefix & names are exact
+                live_agents = {}
+                try:
+                    for item in client.list_agents(force=True):
+                        if isinstance(item, dict) and item.get("id") is not None:
+                            live_agents[str(item["id"]).strip()] = item
+                except ArcaneAPIError as err:
+                    self._append_log(job_id, f"[WARN] Could not refresh agent catalog: {err}")
+
+                total = len(clean_ids)
+                for idx, aid in enumerate(clean_ids, start=1):
+                    label = names_map.get(aid) or aid
+                    if cancel_event.is_set():
+                        self._append_log(job_id, f"[CANCELLED] Skipping remaining agent {label} ({aid}).")
+                        job_meta["results"][aid] = {
+                            "agent_id": aid,
+                            "agent_name": label,
+                            "status": "cancelled",
+                            "message": "Cancelled before execution.",
+                        }
+                        continue
+
+                    pct = min(95, max(8, int(((idx - 1) / max(1, total)) * 90) + 8))
+                    job_meta["progress"] = {
+                        "current": idx - 1,
+                        "total": total,
+                        "percent": pct,
+                        "label": f"{action_verbs[clean_action]}: {label} ({idx}/{total})…",
+                    }
+                    self._write_meta(job_meta)
+                    self._append_log(job_id, f"--- [{idx}/{total}] {label} ({aid}) ---")
+
+                    mapped_tid = agent_to_target.get(aid)
+                    opts = target_opts.get(mapped_tid) or {} if mapped_tid else {}
+                    if project_backup == "auto":
+                        do_backup = bool(opts.get("project_backup", cfg.get("project_backup", False)))
+                    else:
+                        do_backup = _parse_bool(project_backup, False)
+
+                    try:
+                        agent_meta = live_agents.get(aid) or discovered.get(aid) or {"id": aid, "name": label}
+                        if clean_action == "check":
+                            upd = client.check_agent_updates(
+                                aid,
+                                initiator=initiator,
+                                job_unit=job_id,
+                                log_fn=lambda m: self._append_log(job_id, m),
+                            )
+                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            avail = int(snap.get("updates_available") or upd.get("available") or 0)
+                            total_updates_found += avail
+                            cves = snap.get("cve_counts") or {}
+                            total_crit += int(cves.get("critical", 0))
+                            total_high += int(cves.get("high", 0))
+                            msg = (
+                                f"{snap['containers_running']}/{snap['containers_total']} containers running · "
+                                f"{avail} update(s) available · "
+                                f"{cves.get('critical', 0)} Crit / {cves.get('high', 0)} High CVEs"
+                            )
+                            self._append_log(job_id, f"[OK] {label}: {msg}")
+                            if mapped_tid and status_file:
+                                record_docker_status(status_file, mapped_tid, snap)
+                            job_meta["results"][aid] = {
+                                "agent_id": aid,
+                                "agent_name": label,
+                                "status": "completed",
+                                "updates_available": avail,
+                                "cve_counts": cves,
+                                "containers_running": snap.get("containers_running", 0),
+                                "containers_total": snap.get("containers_total", 0),
+                                "message": msg,
+                            }
+                            succeeded += 1
+
+                        elif clean_action == "scan":
+                            scan_res = client.scan_agent_vulnerabilities(
+                                aid,
+                                initiator=initiator,
+                                job_unit=job_id,
+                                log_fn=lambda m: self._append_log(job_id, m),
+                            )
+                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            cves = scan_res.get("cve_counts") or snap.get("cve_counts") or {}
+                            total_crit += int(cves.get("critical", 0))
+                            total_high += int(cves.get("high", 0))
+                            if mapped_tid and status_file:
+                                record_docker_status(status_file, mapped_tid, snap)
+                            has_crit = int(cves.get("critical", 0)) > 0
+                            self._append_log(job_id, f"[{'WARN' if has_crit else 'OK'}] {label}: {scan_res['message']}")
+                            job_meta["results"][aid] = {
+                                "agent_id": aid,
+                                "agent_name": label,
+                                "status": "completed_with_warnings" if has_crit else "completed",
+                                "cve_counts": cves,
+                                "message": scan_res["message"],
+                            }
+                            if has_crit:
+                                warned += 1
+                                warning_samples.append(f"{label}: {cves.get('critical', 0)} Critical CVE(s)")
+                            else:
+                                succeeded += 1
+
+                        elif clean_action == "patch":
+                            patch_res = client.patch_agent_vulnerabilities(
+                                aid,
+                                initiator=initiator,
+                                job_unit=job_id,
+                                log_fn=lambda m: self._append_log(job_id, m),
+                            )
+                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            cves = patch_res.get("cve_counts") or snap.get("cve_counts") or {}
+                            total_patched += int(patch_res.get("patched_images") or 0)
+                            total_crit += int(cves.get("critical", 0))
+                            total_high += int(cves.get("high", 0))
+                            if mapped_tid and status_file:
+                                record_docker_status(status_file, mapped_tid, snap)
+                            is_warn = bool(patch_res.get("warning"))
+                            self._append_log(job_id, f"[{'WARN' if is_warn else 'OK'}] {label}: {patch_res['message']}")
+                            job_meta["results"][aid] = {
+                                "agent_id": aid,
+                                "agent_name": label,
+                                "status": "completed_with_warnings" if is_warn else "completed",
+                                "patched_images": patch_res.get("patched_images", 0),
+                                "cve_counts": cves,
+                                "message": patch_res["message"],
+                            }
+                            if is_warn:
+                                warned += 1
+                                warning_samples.append(f"{label}: {patch_res['message']}")
+                            else:
+                                succeeded += 1
+
+                        elif clean_action == "update":
+                            upd_res = client.run_coordinated_update(
+                                aid,
+                                project_backup=do_backup,
+                                block_on=str(cfg.get("block_on") or "none"),
+                                block_mode=str(cfg.get("block_mode") or "warn"),
+                                initiator=initiator,
+                                job_unit=job_id,
+                                log_fn=lambda m: self._append_log(job_id, m),
+                            )
+                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            snap["last_update"] = {
+                                "status": upd_res["status"],
+                                "timestamp": upd_res["timestamp"],
+                                "updates_processed": upd_res["updates_before"],
+                                "backups_created": upd_res["backups_created"],
+                                "blocked_by_security_gate": upd_res["blocked_by_security_gate"],
+                                "message": upd_res["message"],
+                            }
+                            if mapped_tid and status_file:
+                                record_docker_status(status_file, mapped_tid, snap)
+                            cves = upd_res.get("cve_counts") or snap.get("cve_counts") or {}
+                            total_crit += int(cves.get("critical", 0))
+                            total_high += int(cves.get("high", 0))
+                            is_warn = bool(upd_res.get("warning"))
+                            self._append_log(job_id, f"[{'WARN' if is_warn else 'OK'}] {label}: {upd_res['message']}")
+                            job_meta["results"][aid] = {
+                                "agent_id": aid,
+                                "agent_name": label,
+                                "status": "completed_with_warnings" if is_warn else "completed",
+                                "updates_processed": upd_res.get("updates_before", 0),
+                                "blocked_by_security_gate": upd_res.get("blocked_by_security_gate", False),
+                                "cve_counts": cves,
+                                "message": upd_res["message"],
+                            }
+                            if is_warn:
+                                warned += 1
+                                warning_samples.append(f"{label}: {upd_res['message']}")
+                            else:
+                                succeeded += 1
+
+                    except Exception as error:
+                        failed += 1
+                        err_text = str(error) or "Unknown Arcane error"
+                        error_samples.append(f"{label}: {err_text}")
+                        self._append_log(job_id, f"[ERROR] {label}: {err_text}")
+                        job_meta["results"][aid] = {
+                            "agent_id": aid,
+                            "agent_name": label,
+                            "status": "failed",
+                            "error": err_text,
+                            "message": err_text,
+                        }
+
+                    job_meta["progress"] = {
+                        "current": idx,
+                        "total": total,
+                        "percent": min(98, int((idx / max(1, total)) * 95) + 3),
+                        "label": f"Completed {idx}/{total} agents",
+                    }
+                    self._write_meta(job_meta)
+
+                if cancel_event.is_set():
+                    final_state = "cancelled"
+                    exit_code = 130
+                    summary_msg = f"Cancelled after processing {succeeded + warned + failed}/{total} agents."
+                elif failed > 0 and (succeeded + warned) == 0:
+                    final_state = "failed"
+                    exit_code = 1
+                    summary_msg = f"Failed on {failed}/{total} agent{'s' if total != 1 else ''}."
+                elif failed > 0 or warned > 0:
+                    final_state = "completed_with_warnings"
+                    exit_code = 10
+                    parts_msg = [f"{succeeded} ok"]
+                    if warned:
+                        parts_msg.append(f"{warned} warning{'s' if warned != 1 else ''}")
+                    if failed:
+                        parts_msg.append(f"{failed} failed")
+                    summary_msg = f"Finished {total} agent{'s' if total != 1 else ''}: {', '.join(parts_msg)}."
+                else:
+                    final_state = "completed"
+                    exit_code = 0
+                    if clean_action == "check":
+                        summary_msg = f"Checked {total}/{total} agent{'s' if total != 1 else ''} · {total_updates_found} image update{'s' if total_updates_found != 1 else ''} available."
+                    elif clean_action == "scan":
+                        summary_msg = f"Scanned {total}/{total} agent{'s' if total != 1 else ''} · {total_crit} Critical, {total_high} High CVEs."
+                    elif clean_action == "patch":
+                        summary_msg = f"Patched {total}/{total} agent{'s' if total != 1 else ''} ({total_patched} image{'s' if total_patched != 1 else ''} patched)."
+                    else:
+                        summary_msg = f"Updated {total}/{total} agent{'s' if total != 1 else ''} via Arcane."
+
+                diagnostic = None
+                if final_state in {"failed", "completed_with_warnings"}:
+                    details = (error_samples + warning_samples)[:3]
+                    diagnostic = {
+                        "severity": "bad" if final_state == "failed" else "warn",
+                        "summary": error_samples[0] if error_samples else (warning_samples[0] if warning_samples else summary_msg),
+                        "fix_hint": (
+                            "Check the job log for per-agent details. Verify the Arcane API key role permissions and agent connectivity."
+                            if error_samples
+                            else "Review warnings in the job log (such as Trivy CVE security gate blocks or Copacetic patching prerequisites)."
+                        ),
+                        "details": details,
+                    }
+
+                job_meta["state"] = final_state
+                job_meta["exit_code"] = exit_code
+                job_meta["finished_at"] = _utc_now_iso()
+                job_meta["summary"] = summary_msg
+                job_meta["diagnostic"] = diagnostic
+                job_meta["progress"] = {"current": total, "total": total, "percent": 100, "label": summary_msg}
+                self._append_log(job_id, f"=== Job finished ({final_state}): {summary_msg} ===")
+                self._write_meta(job_meta)
+                invalidate_cache()
+                self._prune_old_jobs()
+            except Exception as fatal:
+                job_meta["state"] = "failed"
+                job_meta["exit_code"] = 1
+                job_meta["finished_at"] = _utc_now_iso()
+                job_meta["summary"] = str(fatal) or "Arcane job failed unexpectedly."
+                job_meta["diagnostic"] = {
+                    "severity": "bad",
+                    "summary": job_meta["summary"],
+                    "fix_hint": "Check Arcane Manager connectivity and API key permissions.",
+                    "details": [job_meta["summary"]],
+                }
+                self._append_log(job_id, f"[FATAL] {job_meta['summary']}")
+                self._write_meta(job_meta)
+            finally:
+                with self._lock:
+                    self._cancel_events.pop(job_id, None)
+                    self._threads.pop(job_id, None)
+
+        thread = threading.Thread(target=worker, name=f"arcane-job-{job_id}", daemon=True)
+        with self._lock:
+            self._threads[job_id] = thread
+        thread.start()
+        return dict(job_meta)
+
+    def list_jobs(self, limit: int = 30) -> list[dict[str, Any]]:
+        if not self.storage_dir.is_dir():
+            return []
+        records: list[dict[str, Any]] = []
+        for path in self.storage_dir.glob("arcane-*.json"):
+            if not ARCANE_JOB_ID_RE.fullmatch(path.stem):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or not data.get("id"):
+                continue
+            jid = str(data["id"])
+            if data.get("state") in {"running", "pending", "starting"}:
+                with self._lock:
+                    thread = self._threads.get(jid)
+                if thread is None or not thread.is_alive():
+                    data["state"] = "interrupted"
+                    data["finished_at"] = data.get("finished_at") or _utc_now_iso()
+                    data["summary"] = data.get("summary") or "Interrupted when WebUI service restarted."
+                    try:
+                        self._write_meta(data)
+                    except OSError:
+                        pass
+            records.append(data)
+        records.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+        running = [r for r in records if r.get("state") in {"running", "pending", "starting"}]
+        finished = [r for r in records if r.get("state") not in {"running", "pending", "starting"}]
+        merged = running + finished[:max(0, limit - len(running))]
+        merged.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+        return merged
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        if not ARCANE_JOB_ID_RE.fullmatch(job_id):
+            return None
+        path = self._meta_path(job_id)
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def read_log(self, job_id: str, tail_lines: int | None = None) -> str | None:
+        if not ARCANE_JOB_ID_RE.fullmatch(job_id):
+            return None
+        path = self._log_path(job_id)
+        if not path.is_file():
+            return None
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        if tail_lines is not None and tail_lines > 0:
+            lines = raw.splitlines()
+            return "\n".join(lines[-tail_lines:])
+        return raw
+
+    def start_enroll_job(
+        self,
+        cfg: dict[str, Any],
+        target_spec: dict[str, Any],
+        *,
+        agent_name: str,
+        manager_url: str = "",
+        enrollment_token: str = "",
+        transport: str = "auto",
+        install_docker: bool = False,
+        replace_existing: bool = True,
+        auto_map: bool = True,
+        config_path: Path | str | None = None,
+        status_file: Path | str | None = None,
+        initiator: str = "webui",
+        poll_timeout: float = 45.0,
+        poll_interval: float = 2.0,
+        client_factory=None,
+        executor=None,
+    ) -> dict[str, Any]:
+        """Install & enroll the Arcane Agent container on a Proxmox LXC/VM/Host/External target."""
+        if not cfg.get("enabled"):
+            raise ArcaneConfigError("Arcane integration is disabled.")
+        clean_name = validate_agent_name(agent_name)
+        clean_transport = validate_agent_transport(transport)
+        effective_mgr_url = validate_arcane_url(manager_url) if str(manager_url or "").strip() else resolve_arcane_base_url(
+            str(cfg.get("url") or ""), cfg.get("port")
+        )
+        if not effective_mgr_url:
+            raise ArcaneConfigError("Arcane Manager URL must be configured before enrolling an agent.")
+        manual_token = validate_enrollment_token(enrollment_token) if str(enrollment_token or "").strip() else ""
+
+        canonical_target = str(target_spec.get("canonical_id") or target_spec.get("target_id") or "").strip()
+        target_display = str(target_spec.get("display_name") or canonical_target or clean_name)
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        job_id = f"arcane-enroll-{stamp}-{secrets.token_hex(3)}"
+        meta: dict[str, Any] = {
+            "id": job_id,
+            "unit": job_id,
+            "type": "arcane",
+            "action": "enroll",
+            "action_label": "Install & Connect Agent",
+            "state": "running",
+            "initiator": str(initiator or "webui"),
+            "agent_ids": [],
+            "agent_names": {},
+            "target_summary": f"{target_display} -> {clean_name}",
+            "started_at": _utc_now_iso(),
+            "finished_at": None,
+            "exit_code": None,
+            "progress": {
+                "current": 0,
+                "total": 5,
+                "percent": 5,
+                "label": f"Preparing Arcane agent enrollment on {target_display}…",
+            },
+            "summary": "",
+            "results": {},
+            "warnings": [],
+            "errors": [],
+        }
+        cancel_event = threading.Event()
+        self._write_meta(meta)
+        self._append_log(
+            job_id,
+            f"[Arcane] Starting agent installation & enrollment for {target_display} (agent name: {clean_name}, manager: {effective_mgr_url}).",
+        )
+        with self._lock:
+            self._cancel_events[job_id] = cancel_event
+
+        worker = threading.Thread(
+            target=self._run_enroll_job,
+            args=(
+                job_id,
+                dict(cfg),
+                dict(target_spec),
+                clean_name,
+                effective_mgr_url,
+                manual_token,
+                clean_transport,
+                bool(install_docker),
+                bool(replace_existing),
+                bool(auto_map),
+                Path(config_path) if config_path else None,
+                Path(status_file) if status_file else None,
+                str(initiator or "webui"),
+                float(poll_timeout),
+                float(poll_interval),
+                cancel_event,
+                client_factory,
+                executor,
+            ),
+            daemon=True,
+        )
+        with self._lock:
+            self._threads[job_id] = worker
+        worker.start()
+        return meta
+
+    def _run_enroll_job(
+        self,
+        job_id: str,
+        cfg: dict[str, Any],
+        target_spec: dict[str, Any],
+        agent_name: str,
+        manager_url: str,
+        manual_token: str,
+        transport: str,
+        install_docker: bool,
+        replace_existing: bool,
+        auto_map: bool,
+        config_path: Path | None,
+        status_file: Path | None,
+        initiator: str,
+        poll_timeout: float,
+        poll_interval: float,
+        cancel_event: threading.Event,
+        client_factory=None,
+        executor=None,
+    ) -> None:
+        meta = self.get_job(job_id) or {"id": job_id, "unit": job_id, "action": "enroll", "results": {}, "warnings": [], "errors": []}
+        secret_token = manual_token
+
+        def log_safe(msg: str) -> None:
+            self._append_log(job_id, _redact_token_text(msg, secret_token))
+
+        def update_step(step_num: int, pct: int, label: str) -> None:
+            meta["progress"] = {"current": step_num, "total": 5, "percent": pct, "label": label}
+            self._write_meta(meta)
+
+        canonical_target = str(target_spec.get("canonical_id") or target_spec.get("target_id") or "").strip()
+        target_display = str(target_spec.get("display_name") or canonical_target or agent_name)
+
+        try:
+            client = client_factory(cfg) if callable(client_factory) else ArcaneClient.from_config(cfg)
+
+            # Step 1: Snapshot existing agents and obtain enrollment token
+            update_step(1, 15, f"Requesting enrollment token from Arcane Manager…")
+            before_agents = {}
+            try:
+                for a in client.list_agents(force=True):
+                    if isinstance(a, dict) and a.get("id") is not None:
+                        before_agents[str(a["id"]).strip()] = a
+            except ArcaneAPIError as err:
+                log_safe(f"[Arcane] Warning: could not read initial agent list: {err}")
+
+            precreated_agent_id = ""
+            if secret_token:
+                log_safe("[Arcane] Using user-supplied manual enrollment token (arc_etkn_***).")
+            else:
+                token_info = client.create_enrollment_token(
+                    agent_name,
+                    manager_url=manager_url,
+                    initiator=initiator,
+                    log_fn=log_safe,
+                )
+                secret_token = token_info["token"]
+                precreated_agent_id = str(token_info.get("agent_id") or "")
+
+            if cancel_event.is_set():
+                raise InterruptedError("Cancelled by user.")
+
+            # Step 2: Build installer script & execute on target
+            update_step(2, 40, f"Installing arcane-agent container on {target_display}…")
+            artifacts = build_agent_install_artifacts(
+                manager_url,
+                secret_token,
+                agent_name=agent_name,
+                transport=transport,
+                install_docker=install_docker,
+                replace_existing=replace_existing,
+            )
+            run_fn = executor if callable(executor) else execute_target_install_script
+            rc = run_fn(
+                target_spec,
+                artifacts["install_script"],
+                token_to_redact=secret_token,
+                log_fn=log_safe,
+            )
+            if rc != 0:
+                raise RuntimeError(f"Agent installation on {target_display} exited with code {rc}.")
+
+            if cancel_event.is_set():
+                raise InterruptedError("Cancelled by user.")
+
+            # Step 3: Wait for the new agent to appear & come online in Arcane Manager
+            update_step(3, 72, f"Waiting for '{agent_name}' to connect to Arcane Manager…")
+            log_safe(f"[Arcane] Waiting up to {int(poll_timeout)}s for agent '{agent_name}' to register with Arcane Manager...")
+            matched_agent: dict[str, Any] | None = None
+            deadline = time.monotonic() + max(1.0, poll_timeout)
+            norm_name = agent_name.casefold()
+
+            while time.monotonic() < deadline and not cancel_event.is_set():
+                try:
+                    current_agents = client.list_agents(force=True)
+                except ArcaneAPIError:
+                    current_agents = []
+                # Prefer exact pre-created ID, then newly appeared agent, then matching name/hostname
+                for a in current_agents:
+                    if not isinstance(a, dict) or a.get("id") is None:
+                        continue
+                    aid = str(a["id"]).strip()
+                    aname = str(a.get("name") or "").strip().casefold()
+                    ahost = str(a.get("hostname") or "").strip().casefold()
+                    if precreated_agent_id and aid == precreated_agent_id:
+                        matched_agent = a
+                        break
+                    if aid not in before_agents:
+                        matched_agent = a
+                        break
+                    if aname == norm_name or ahost == norm_name:
+                        matched_agent = a
+                if matched_agent is not None:
+                    st = str(matched_agent.get("status") or "").strip().lower()
+                    if st == "online" or matched_agent.get("online") is True or not st:
+                        break
+                time.sleep(max(0.05, poll_interval))
+
+            if cancel_event.is_set():
+                raise InterruptedError("Cancelled by user.")
+
+            # Step 4: Optional auto-mapping in arcane.conf + status.json refresh
+            matched_id = str(matched_agent.get("id")).strip() if matched_agent and matched_agent.get("id") is not None else precreated_agent_id
+            matched_display = str(matched_agent.get("name") or agent_name) if matched_agent else agent_name
+            if matched_id:
+                meta["agent_ids"] = [matched_id]
+                meta["agent_names"] = {matched_id: matched_display}
+                log_safe(f"[Arcane] Agent connected to Arcane Manager: {matched_display} (ID: {matched_id}).")
+                if auto_map and canonical_target and config_path is not None:
+                    update_step(4, 90, f"Mapping Proxmox target {canonical_target} to Arcane agent {matched_id}…")
+                    try:
+                        latest_cfg = load_config(config_path)
+                        mappings = dict(latest_cfg.get("mappings") or {})
+                        mappings[canonical_target] = matched_id
+                        latest_cfg["mappings"] = mappings
+                        save_config(config_path, latest_cfg)
+                        log_safe(f"[Arcane] Saved Proxmox mapping: {canonical_target} -> {matched_id}.")
+                    except Exception as map_err:
+                        warn_msg = f"Agent installed and connected, but could not save mapping: {map_err}"
+                        meta.setdefault("warnings", []).append(warn_msg)
+                        log_safe(f"[Arcane] WARNING: {warn_msg}")
+                if status_file and canonical_target:
+                    try:
+                        snap = client.summarize_agent(matched_id, matched_agent, force=True)
+                        record_docker_status(status_file, canonical_target, snap)
+                    except Exception:
+                        pass
+                meta["results"][matched_id] = {
+                    "status": "completed",
+                    "detail": f"Installed & connected ({matched_display})",
+                }
+                meta["state"] = "completed_with_warnings" if meta.get("warnings") else "completed"
+                meta["exit_code"] = 0
+                meta["summary"] = f"Arcane agent '{matched_display}' installed on {target_display} and connected to Arcane Manager."
+            else:
+                warn_msg = (
+                    f"Container arcane-agent is running on {target_display}, but did not appear in Arcane Manager within {int(poll_timeout)}s. "
+                    "Verify the target can reach the Arcane Manager URL and click Refresh Docker status."
+                )
+                meta.setdefault("warnings", []).append(warn_msg)
+                meta["state"] = "completed_with_warnings"
+                meta["exit_code"] = 0
+                meta["summary"] = warn_msg
+                log_safe(f"[Arcane] WARNING: {warn_msg}")
+
+            invalidate_cache()
+            meta["progress"] = {"current": 5, "total": 5, "percent": 100, "label": "Completed"}
+        except InterruptedError:
+            meta["state"] = "cancelled"
+            meta["exit_code"] = 130
+            meta["summary"] = "Cancelled by user."
+            log_safe("[Arcane] Agent enrollment cancelled by user.")
+        except Exception as exc:
+            err_text = _redact_token_text(str(exc), secret_token) or "Arcane agent installation failed."
+            meta["state"] = "failed"
+            meta["exit_code"] = 1
+            meta["summary"] = err_text
+            meta.setdefault("errors", []).append(err_text)
+            log_safe(f"[Arcane] ERROR: {err_text}")
+        finally:
+            meta["finished_at"] = _utc_now_iso()
+            self._write_meta(meta)
+            with self._lock:
+                self._cancel_events.pop(job_id, None)
+                self._threads.pop(job_id, None)
+            self._prune_old_jobs()
+
+    def cancel_job(self, job_id: str) -> dict[str, Any] | None:
+        job = self.get_job(job_id)
+        if not job:
+            return None
+        with self._lock:
+            ev = self._cancel_events.get(job_id)
+        if ev is not None:
+            ev.set()
+            self._append_log(job_id, "[Arcane] Cancellation requested by user.")
+        elif job.get("state") in {"running", "pending", "starting"}:
+            job["state"] = "cancelled"
+            job["finished_at"] = _utc_now_iso()
+            job["summary"] = "Cancelled by user."
+            self._write_meta(job)
+        return self.get_job(job_id)
+
+    def clear_jobs(self, include_running: bool = False) -> dict[str, Any]:
+        if not self.storage_dir.is_dir():
+            return {"cleared": 0, "stopped": 0, "remaining": 0, "message": "No Arcane jobs to clear."}
+        cleared = 0
+        stopped = 0
+        remaining = 0
+        for job in self.list_jobs(limit=200):
+            jid = str(job.get("id") or "")
+            if not ARCANE_JOB_ID_RE.fullmatch(jid):
+                continue
+            active = job.get("state") in {"running", "pending", "starting"}
+            if active:
+                if not include_running:
+                    remaining += 1
+                    continue
+                self.cancel_job(jid)
+                stopped += 1
+            for p in (self._meta_path(jid), self._log_path(jid)):
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+            cleared += 1
+        if stopped and cleared:
+            msg = f"Stopped {stopped} running Arcane job{'s' if stopped != 1 else ''} and cleared {cleared} job{'s' if cleared != 1 else ''}."
+        elif cleared:
+            msg = f"Cleared {cleared} finished Arcane job{'s' if cleared != 1 else ''}."
+        else:
+            msg = "No Arcane jobs to clear."
+        return {"cleared": cleared, "stopped": stopped, "remaining": remaining, "message": msg}
+
+
 def _cli() -> int:
     parser = argparse.ArgumentParser(description="PorkMox Arcane integration CLI helper.")
     parser.add_argument("--config", type=Path, default=Path(os.environ.get("UU_ARCANE_CONFIG_FILE", str(DEFAULT_ARCANE_CONFIG_FILE))))
@@ -1422,7 +3238,7 @@ def _cli() -> int:
         client = ArcaneClient.from_config(cfg)
         if args.command == "check-target":
             agents = {str(a.get("id")): a for a in client.list_agents(force=True)}
-            client.request("POST", client._agent_path(aid, "images/updates/check"), {}, initiator=args.initiator)
+            client.check_agent_updates(aid, initiator=args.initiator)
             summary = client.summarize_agent(aid, agents.get(aid), force=True)
             if args.status_file:
                 record_docker_status(args.status_file, tid, summary)
