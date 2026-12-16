@@ -122,6 +122,13 @@ ALLOWED_GET_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/all$"),
 )
 
+ALLOWED_GET_QUERY_PATTERNS = (
+    re.compile(
+        rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images\?"
+        r"(?:start=[0-9]{1,5}&limit=[0-9]{1,3}|page=[0-9]{1,4}&limit=[0-9]{1,3}|limit=[0-9]{1,3})$"
+    ),
+)
+
 _CHECK_ACTION_QS = r"action=[A-Za-z][A-Za-z0-9_-]{0,31}"
 
 ALLOWED_POST_PATTERNS = (
@@ -585,6 +592,8 @@ def is_allowed_request(method: str, path: str) -> bool:
     if "?" in path:
         if upper == "POST":
             return any(pattern.fullmatch(path) for pattern in ALLOWED_POST_QUERY_PATTERNS)
+        if upper == "GET":
+            return any(pattern.fullmatch(path) for pattern in ALLOWED_GET_QUERY_PATTERNS)
         return False
     if upper == "GET":
         return any(pattern.fullmatch(path) for pattern in ALLOWED_GET_PATTERNS)
@@ -741,6 +750,36 @@ def _extract_image_names(img: dict[str, Any]) -> list[str]:
             seen.add(val)
             names.append(val)
     return names
+
+
+def _image_valid_tags(img: dict[str, Any]) -> list[str]:
+    """Return valid ``repository:tag`` references, excluding untagged/dangling ``<none>`` entries."""
+    valid: list[str] = []
+    seen: set[str] = set()
+    for key in ("repoTags", "RepoTags", "repo_tags", "tags"):
+        raw = img.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                val = str(item or "").strip()
+                if (
+                    not val
+                    or val in ("<none>", "<none>:<none>")
+                    or val.startswith("<none>:")
+                    or val.endswith(":<none>")
+                    or ":" not in val
+                ):
+                    continue
+                if val not in seen:
+                    seen.add(val)
+                    valid.append(val)
+    repo = str(img.get("repo") or img.get("repository") or "").strip()
+    tag = str(img.get("tag") or "").strip()
+    if repo and repo != "<none>" and tag and tag != "<none>":
+        full = f"{repo}:{tag}"
+        if full not in seen:
+            seen.add(full)
+            valid.append(full)
+    return valid
 
 
 def _has_remote_registry_host(image_ref: str) -> bool:
@@ -2692,6 +2731,92 @@ class ArcaneClient:
             ),
         }
 
+    def fetch_agent_images(
+        self,
+        agent_id: str,
+        *,
+        use_cache: bool = False,
+        max_images: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Fetch all Docker images on an agent, following Arcane pagination when present."""
+        aid = validate_agent_id(agent_id)
+        try:
+            payload = self.request("GET", self._agent_path(aid, "images"), use_cache=use_cache)
+        except ArcaneAPIError:
+            return []
+
+        first_page = [img for img in _extract_list(payload, ("images", "items")) if isinstance(img, dict)]
+        results: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        def _append_batch(batch: list[dict[str, Any]]) -> int:
+            added = 0
+            for item in batch:
+                iid = str(item.get("id") or item.get("imageId") or "").strip()
+                if iid:
+                    if iid in seen_ids:
+                        continue
+                    seen_ids.add(iid)
+                results.append(item)
+                added += 1
+                if len(results) >= max_images:
+                    break
+            return added
+
+        _append_batch(first_page)
+        pagination = payload.get("pagination") if isinstance(payload, dict) else None
+        if not isinstance(pagination, dict):
+            return results
+
+        total_pages = _parse_int(pagination.get("totalPages") or pagination.get("total_pages"), 1)
+        total_items = _parse_int(
+            pagination.get("totalItems") or pagination.get("total_items") or pagination.get("total"),
+            len(results),
+        )
+        per_page = _parse_int(
+            pagination.get("itemsPerPage") or pagination.get("items_per_page") or pagination.get("limit"),
+            len(first_page) or 20,
+        )
+        if total_items <= len(results) and total_pages <= 1:
+            return results
+
+        # Try fetching a larger page window first (Arcane v3 start/limit)
+        target_limit = min(200, max(per_page, total_items or 200))
+        try:
+            wide = self.request(
+                "GET",
+                self._agent_path(aid, f"images?start=0&limit={target_limit}"),
+                use_cache=False,
+            )
+            _append_batch([img for img in _extract_list(wide, ("images", "items")) if isinstance(img, dict)])
+        except ArcaneAPIError:
+            pass
+
+        if len(results) >= min(total_items, max_images) and (total_items > 0 or total_pages <= 1):
+            return results
+
+        # Fall back to page-by-page iteration if needed
+        page_size = max(1, min(100, per_page or 20))
+        max_pages = min(15, max(total_pages, (min(total_items, max_images) + page_size - 1) // page_size))
+        for page_num in range(2, max_pages + 1):
+            if len(results) >= max_images or (total_items > 0 and len(results) >= total_items):
+                break
+            start_offset = (page_num - 1) * page_size
+            added = 0
+            for qs in (f"images?start={start_offset}&limit={page_size}", f"images?page={page_num}&limit={page_size}"):
+                try:
+                    more = self.request("GET", self._agent_path(aid, qs), use_cache=False)
+                    batch = [img for img in _extract_list(more, ("images", "items")) if isinstance(img, dict)]
+                    added = _append_batch(batch)
+                    if added > 0:
+                        break
+                except ArcaneAPIError:
+                    continue
+            if added == 0:
+                break
+
+        return results
+
     def patch_agent_vulnerabilities(
         self,
         agent_id: str,
@@ -2721,6 +2846,7 @@ class ArcaneClient:
         patched = 0
         skipped = 0
         local_skipped: list[str] = []
+        untagged_skipped: list[str] = []
         clean_skipped = 0
         errors: list[str] = []
         bulk_patched = False
@@ -2742,64 +2868,102 @@ class ArcaneClient:
             if error.status_code not in (400, 404, 405, 422):
                 errors.append(str(error))
 
-        # 2. Fallback to per-image patch endpoints for vulnerable registry images
+        # 2. Fallback to per-image patch endpoints for vulnerable tagged registry images
         if not bulk_patched:
-            images: list[dict[str, Any]] = []
-            try:
-                raw_imgs = _extract_list(
-                    self.request("GET", self._agent_path(aid, "images"), use_cache=False),
-                    ("images", "items"),
-                )
-                images = [img for img in raw_imgs if isinstance(img, dict)]
-            except ArcaneAPIError:
-                images = []
+            images = self.fetch_agent_images(aid, use_cache=False)
 
             image_meta: dict[str, dict[str, Any]] = {}
+            all_valid_image_ids: list[str] = []
             for img in images:
                 iid = str(img.get("id") or img.get("imageId") or "").strip()
                 if not iid:
                     continue
-                tags = [str(t) for t in (img.get("repoTags") or []) if isinstance(t, str) and t and t != "<none>:<none>"]
-                label = tags[0] if tags else (str(img.get("repo") or "").strip() or iid[:28])
+                valid_tags = _image_valid_tags(img)
+                raw_repo = str(img.get("repo") or img.get("repository") or "").strip()
+                clean_repo = raw_repo if raw_repo and raw_repo != "<none>" else ""
+                label = valid_tags[0] if valid_tags else (clean_repo or iid[:28])
+                is_untagged = len(valid_tags) == 0
                 image_meta[iid] = {
                     "label": label,
                     "is_local": _is_local_image(img),
-                    "is_dangling": not tags and not str(img.get("repo") or "").strip(),
+                    "is_dangling": is_untagged,
+                    "is_untagged": is_untagged,
                 }
+                if PROJECT_OR_IMAGE_ID_RE.fullmatch(iid):
+                    all_valid_image_ids.append(iid)
 
             vuln_image_ids: list[str] = []
             seen_ids: set[str] = set()
-            for entry in _extract_list(raw_vuln_payload, ("summaries", "images", "vulnerabilities", "items", "results")):
-                if not isinstance(entry, dict):
-                    continue
-                img_id = str(entry.get("imageId") or entry.get("id") or "").strip()
-                if not img_id or img_id in seen_ids or not PROJECT_OR_IMAGE_ID_RE.fullmatch(img_id):
-                    continue
-                sev_total = summarize_vulnerabilities(entry)["total"]
-                if sev_total > 0:
-                    seen_ids.add(img_id)
-                    vuln_image_ids.append(img_id)
 
-            target_image_ids = list(vuln_image_ids)
-            if not target_image_ids:
-                for img in images[:30]:
-                    img_id = str(img.get("id") or img.get("imageId") or "").strip()
+            def _collect_vuln_ids(payload_obj: Any) -> None:
+                for entry in _extract_list(payload_obj, ("summaries", "images", "vulnerabilities", "items", "results")):
+                    if not isinstance(entry, dict):
+                        continue
+                    img_id = str(entry.get("imageId") or entry.get("id") or "").strip()
                     if not img_id or img_id in seen_ids or not PROJECT_OR_IMAGE_ID_RE.fullmatch(img_id):
                         continue
+                    if summarize_vulnerabilities(entry)["total"] > 0:
+                        seen_ids.add(img_id)
+                        vuln_image_ids.append(img_id)
+
+            _collect_vuln_ids(raw_vuln_payload)
+
+            # When /vulnerabilities/summary only returns aggregate totals, query batch per-image
+            # summaries so large hosts (e.g. *arr stacks) target vulnerable tagged images directly.
+            if not vuln_image_ids and all_valid_image_ids:
+                for offset in range(0, min(len(all_valid_image_ids), 300), 100):
+                    batch_ids = all_valid_image_ids[offset : offset + 100]
+                    try:
+                        batch_payload = self.request(
+                            "POST",
+                            self._agent_path(aid, "images/vulnerabilities/summaries"),
+                            {"imageIds": batch_ids},
+                            initiator=initiator,
+                            job_unit=job_unit,
+                        )
+                        _collect_vuln_ids(batch_payload)
+                    except ArcaneAPIError:
+                        break
+
+            # Filter out untagged/dangling images before capping so tagged images are never starved.
+            target_image_ids: list[str] = []
+            if vuln_image_ids:
+                for img_id in vuln_image_ids:
                     meta = image_meta.get(img_id, {})
-                    if meta.get("is_dangling"):
+                    img_label = str(meta.get("label") or img_id[:28])
+                    if meta.get("is_untagged"):
+                        skipped += 1
+                        if img_label not in untagged_skipped:
+                            untagged_skipped.append(img_label)
+                        continue
+                    if meta.get("is_local"):
+                        skipped += 1
+                        if img_label not in local_skipped:
+                            local_skipped.append(img_label)
+                        continue
+                    target_image_ids.append(img_id)
+            else:
+                for img_id in all_valid_image_ids:
+                    if img_id in seen_ids:
                         continue
                     seen_ids.add(img_id)
+                    meta = image_meta.get(img_id, {})
+                    img_label = str(meta.get("label") or img_id[:28])
+                    if meta.get("is_untagged"):
+                        skipped += 1
+                        if img_label not in untagged_skipped:
+                            untagged_skipped.append(img_label)
+                        continue
+                    if meta.get("is_local"):
+                        skipped += 1
+                        if img_label not in local_skipped:
+                            local_skipped.append(img_label)
+                        continue
                     target_image_ids.append(img_id)
 
-            for img_id in target_image_ids[:30]:
+            for img_id in target_image_ids[:150]:
                 meta = image_meta.get(img_id, {})
                 img_label = str(meta.get("label") or img_id[:28])
-                if meta.get("is_local"):
-                    skipped += 1
-                    if img_label not in local_skipped:
-                        local_skipped.append(img_label)
-                    continue
                 encoded_id = quote(img_id, safe=":")
                 img_patched = False
                 last_img_err = ""
@@ -2824,6 +2988,14 @@ class ArcaneClient:
                     skipped += 1
                     low_err = last_img_err.lower()
                     if any(tok in low_err for tok in (
+                        "has no tag",
+                        "only tagged images",
+                        "no tag",
+                        "untagged",
+                    )):
+                        if img_label not in untagged_skipped:
+                            untagged_skipped.append(img_label)
+                    elif any(tok in low_err for tok in (
                         "locally built",
                         "no registry source",
                         "rebuild it to update",
@@ -2846,6 +3018,12 @@ class ArcaneClient:
                         clean_skipped += 1
                     elif last_img_err and last_img_err not in errors:
                         errors.append(last_img_err)
+
+            if untagged_skipped:
+                log(
+                    f"[Arcane] Skipped {len(untagged_skipped)} untagged/dangling image(s) on agent {aid} "
+                    "(Copacetic only patches tagged images; run 'docker image prune -f' on the host to clean unused <none>:<none> images)."
+                )
 
         # 3. Re-scan and refresh CVE summary after patching
         if bulk_patched or patched > 0:
@@ -2875,6 +3053,12 @@ class ArcaneClient:
                 "(Ensure Copacetic patching and containerd image store are enabled on this Arcane agent, "
                 "or run Update Docker to pull newer upstream images.)"
             )
+        elif not bulk_patched and patched == 0 and untagged_skipped and after_vuln["total"] > 0:
+            warning = True
+            message = (
+                f"Skipped {len(untagged_skipped)} untagged/dangling image(s) on agent {aid}; Copacetic can only patch tagged images. "
+                "Run 'docker image prune -f' on the host to remove unused <none>:<none> images (or add explicit :tags in Compose), then rescan."
+            )
         elif not bulk_patched and patched == 0 and local_skipped:
             sample = ", ".join(local_skipped[:3]) + ("…" if len(local_skipped) > 3 else "")
             message = (
@@ -2882,23 +3066,29 @@ class ArcaneClient:
                 "use Rebuild Local Images or Update Docker to refresh them)."
             )
         elif not bulk_patched and patched == 0:
+            untagged_note = (
+                f"; skipped {len(untagged_skipped)} untagged/dangling image(s)"
+                if untagged_skipped
+                else ""
+            )
             message = (
                 f"No patchable OS CVEs found"
                 + (f" (checked {skipped} image(s))" if skipped else "")
-                + f"{cve_suffix}."
+                + f"{cve_suffix}{untagged_note}."
             )
         elif bulk_patched:
             message = f"Arcane CVE patch completed{cve_suffix}."
         else:
-            local_note = (
-                f"; {len(local_skipped)} local/untracked image(s) skipped (use Rebuild Local Images)"
-                if local_skipped
-                else ""
-            )
+            notes: list[str] = []
+            if local_skipped:
+                notes.append(f"{len(local_skipped)} local/untracked image(s) skipped (use Rebuild Local Images)")
+            if untagged_skipped:
+                notes.append(f"{len(untagged_skipped)} untagged/dangling image(s) skipped (prune unused images on host)")
+            extra_note = f"; {'; '.join(notes)}" if notes else ""
             message = (
                 f"Patched {patched} image(s)"
                 + (f", skipped {skipped}" if skipped else "")
-                + f"{cve_suffix}{local_note}."
+                + f"{cve_suffix}{extra_note}."
             )
 
         return {
@@ -2909,6 +3099,7 @@ class ArcaneClient:
             "bulk_patched": bulk_patched,
             "skipped_images": skipped,
             "local_skipped_images": local_skipped,
+            "untagged_skipped_images": untagged_skipped,
             "clean_skipped_images": clean_skipped,
             "before_cves": before_vuln["counts"],
             "after_cves": after_vuln["counts"],
@@ -2929,13 +3120,7 @@ class ArcaneClient:
         aid = validate_agent_id(agent_id)
         img_list = images
         if img_list is None:
-            try:
-                img_list = _extract_list(
-                    self.request("GET", self._agent_path(aid, "images"), use_cache=use_cache),
-                    ("images", "items"),
-                )
-            except ArcaneAPIError:
-                img_list = []
+            img_list = self.fetch_agent_images(aid, use_cache=use_cache)
         vuln_by_key = _extract_vuln_map_by_image(vuln_payload) if vuln_payload is not None else {}
 
         raw_local_imgs = [img for img in (img_list or []) if isinstance(img, dict) and _is_local_image(img)]
@@ -4871,18 +5056,28 @@ class ArcaneJobManager:
                                     if patch_res.get("bulk_patched") and patched_cnt == 0
                                     else f"patched {patched_cnt} image(s)"
                                 )
+                            used_patch_msg_as_summary = False
                             if not summary_bits:
                                 summary_bits.append(patch_res.get("message") or "no patchable images found")
+                                used_patch_msg_as_summary = bool(patch_res.get("message"))
+                            lead = ", ".join(summary_bits)
+                            if lead and lead[0].islower():
+                                lead = lead[0].upper() + lead[1:]
                             combined_msg = (
-                                f"{', '.join(summary_bits).capitalize()} · "
+                                f"{lead} · "
                                 f"{cves.get('critical', 0)} Crit / {cves.get('high', 0)} High CVEs remaining."
                             )
                             if is_warn:
-                                warn_parts = [
-                                    str(r.get("message") or "").strip()
-                                    for r in (reb_res, patch_res)
-                                    if isinstance(r, dict) and r.get("warning") and r.get("message")
-                                ]
+                                warn_parts: list[str] = []
+                                if isinstance(reb_res, dict) and reb_res.get("warning") and reb_res.get("message"):
+                                    warn_parts.append(str(reb_res.get("message")).strip())
+                                if (
+                                    not used_patch_msg_as_summary
+                                    and isinstance(patch_res, dict)
+                                    and patch_res.get("warning")
+                                    and patch_res.get("message")
+                                ):
+                                    warn_parts.append(str(patch_res.get("message")).strip())
                                 if warn_parts:
                                     combined_msg = f"{combined_msg} ({'; '.join(warn_parts)})"
                             self._append_log(job_id, f"[{'WARN' if is_warn else 'OK'}] {label}: {combined_msg}")

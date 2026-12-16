@@ -1926,6 +1926,94 @@ def test_guided_cve_remediation_action_and_ui():
         srv.server_close()
 
 
+def test_paginated_images_and_untagged_patch_skip():
+    # Allowlist permits strictly validated image pagination query strings only
+    assert arcane.is_allowed_request("GET", "/api/agents/agent-105/images?start=0&limit=100")
+    assert arcane.is_allowed_request("GET", "/api/environments/agent-105/images?page=2&limit=20")
+    assert not arcane.is_allowed_request("GET", "/api/agents/agent-105/images?start=0&limit=100&x=1")
+    assert not arcane.is_allowed_request("GET", "/api/agents/agent-105/images?foo=bar")
+
+    # _image_valid_tags accurately rejects <none> / missing tags
+    assert arcane._image_valid_tags({"repoTags": ["<none>:<none>"], "repo": "<none>", "tag": "<none>"}) == []
+    assert arcane._image_valid_tags({"repoTags": [], "repo": "lscr.io/linuxserver/sonarr", "tag": "<none>"}) == []
+    assert arcane._image_valid_tags({"repoTags": ["lscr.io/linuxserver/sonarr:<none>"]}) == []
+    assert arcane._image_valid_tags({"repoTags": ["ghcr.io/getarcaneapp/tools:latest"]}) == ["ghcr.io/getarcaneapp/tools:latest"]
+    assert arcane._image_valid_tags({"repo": "lscr.io/linuxserver/sonarr", "tag": "latest"}) == ["lscr.io/linuxserver/sonarr:latest"]
+
+    # Reproduce docker-arr scenario: 25 untagged/dangling images on page 1, tagged vulnerable images on page 2
+    dangling_page1 = [
+        {"id": f"sha256:dangling{i:02d}", "repoTags": ["<none>:<none>"], "repo": "<none>", "tag": "<none>"}
+        for i in range(20)
+    ]
+    dangling_digest_only = [
+        {"id": f"sha256:notag{i:02d}", "repoTags": [], "repo": "lscr.io/linuxserver/radarr", "tag": "<none>"}
+        for i in range(5)
+    ]
+    tagged_page2 = [
+        {"id": "sha256:tools01", "repoTags": ["ghcr.io/getarcaneapp/tools:latest"], "repoDigests": ["ghcr.io/getarcaneapp/tools@sha256:1"]},
+        {"id": "sha256:sonarr01", "repoTags": ["lscr.io/linuxserver/sonarr:latest"], "repoDigests": ["lscr.io/linuxserver/sonarr@sha256:2"]},
+    ]
+    all_imgs = dangling_page1 + dangling_digest_only + tagged_page2
+    patched_ids: list[str] = []
+    client = arcane.ArcaneClient("http://127.0.0.1:9", "arc_test_key_1234567890", verify_tls=True, cache_ttl=10)
+    client.list_agents = lambda force=False: [{"id": "agent-arr", "name": "docker-arr", "status": "online"}]
+
+    def fake_arr_patch_req(method, path, body=None, **kw):
+        if method == "GET" and path.endswith("/vulnerabilities/summary"):
+            return {"critical": 0 if patched_ids else 5, "high": 0 if patched_ids else 20, "medium": 0, "low": 0}
+        if method == "POST" and path.endswith("/agent-arr/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError("Not Found", status_code=404)
+        if method == "GET" and path.endswith("/images"):
+            return {"data": all_imgs[:20], "pagination": {"totalItems": len(all_imgs), "totalPages": 2, "itemsPerPage": 20}}
+        if method == "GET" and "/images?start=0&limit=" in path:
+            return {"data": all_imgs, "pagination": {"totalItems": len(all_imgs), "totalPages": 1, "itemsPerPage": 100}}
+        if method == "POST" and path.endswith("/images/vulnerabilities/summaries"):
+            return {
+                "summaries": [
+                    {"imageId": "sha256:dangling00", "critical": 3, "high": 10},
+                    {"imageId": "sha256:notag00", "critical": 1, "high": 5},
+                    {"imageId": "sha256:tools01", "critical": 1, "high": 3},
+                    {"imageId": "sha256:sonarr01", "critical": 0, "high": 2},
+                ]
+            }
+        if method == "POST" and "/images/" in path and path.endswith("/vulnerabilities/patch"):
+            assert "dangling" not in path and "notag" not in path, f"Must not send untagged image to Copacetic: {path}"
+            patched_ids.append(path)
+            return {"ok": True}
+        if method == "POST" and path.endswith("/vulnerabilities/scan-all"):
+            return {"ok": True}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_arr_patch_req
+    logs: list[str] = []
+    res = client.patch_agent_vulnerabilities("agent-arr", log_fn=logs.append)
+    assert res["warning"] is False, f"Expected clean patch of tagged images on page 2: {res}"
+    assert res["patched_images"] == 2
+    assert len(res["untagged_skipped_images"]) == 2
+    assert any("sha256:tools01" in p for p in patched_ids)
+    assert any("sha256:sonarr01" in p for p in patched_ids)
+    assert any("docker image prune -f" in line for line in logs)
+
+    # Also verify clear untagged-only warning when only untagged images remain vulnerable
+    def fake_untagged_only_req(method, path, body=None, **kw):
+        if method == "GET" and path.endswith("/vulnerabilities/summary"):
+            return {"critical": 2, "high": 4, "medium": 0, "low": 0}
+        if method == "POST" and path.endswith("/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError("Not Found", status_code=404)
+        if method == "GET" and path.endswith("/images"):
+            return {"data": [{"id": "sha256:dangling99", "repoTags": ["<none>:<none>"], "repo": "<none>", "tag": "<none>"}]}
+        if method == "POST" and path.endswith("/images/vulnerabilities/summaries"):
+            return {"summaries": [{"imageId": "sha256:dangling99", "critical": 2, "high": 4}]}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_untagged_only_req
+    res_untagged = client.patch_agent_vulnerabilities("agent-arr")
+    assert res_untagged["warning"] is True
+    assert res_untagged["patched_images"] == 0
+    assert "docker image prune -f" in res_untagged["message"]
+    assert "containerd image store" not in res_untagged["message"]
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -1942,5 +2030,6 @@ if __name__ == "__main__":
     test_patch_classification_compose_paths_and_fuzzy_mapping()
     test_rebuild_false_positive_filtering_and_mapping_mismatch()
     test_guided_cve_remediation_action_and_ui()
+    test_paginated_images_and_untagged_patch_skip()
     print("OK: all Arcane integration tests passed")
 
