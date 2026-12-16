@@ -61,6 +61,13 @@ class MockArcaneState:
         self.check_action_mode = ""  # "", "body:all", "query:full-check", "503"
         self.openapi_spec: dict | None = None
         self.deleted_agents: list[str] = []
+        self.custom_images: list[dict] | None = None
+        self.custom_containers: list[dict] | None = None
+        self.custom_projects: list[dict] | None = None
+        self.project_details: dict[str, dict] = {}
+        self.build_calls: list[tuple[str, dict]] = []
+        self.deploy_calls: list[str] = []
+        self.clear_cves_on_build = False
 
 
 def start_mock_arcane_server(state: MockArcaneState):
@@ -114,13 +121,16 @@ def start_mock_arcane_server(state: MockArcaneState):
             elif path == "/api/openapi.json" and state.openapi_spec is not None:
                 self._send(200, state.openapi_spec)
             elif path == f"{prefix}/agent-105/containers":
-                self._send(200, {
-                    "data": [
-                        {"id": "c1", "name": "plex", "image": "lscr.io/linuxserver/plex:latest", "state": "running"},
-                        {"id": "c2", "name": "jellyfin", "image": "jellyfin/jellyfin:latest", "state": "running"},
-                        {"id": "c3", "name": "stopped-helper", "image": "alpine:3.20", "state": "exited"},
-                    ]
-                })
+                if state.custom_containers is not None:
+                    self._send(200, {"data": state.custom_containers})
+                else:
+                    self._send(200, {
+                        "data": [
+                            {"id": "c1", "name": "plex", "image": "lscr.io/linuxserver/plex:latest", "state": "running"},
+                            {"id": "c2", "name": "jellyfin", "image": "jellyfin/jellyfin:latest", "state": "running"},
+                            {"id": "c3", "name": "stopped-helper", "image": "alpine:3.20", "state": "exited"},
+                        ]
+                    })
             elif path == f"{prefix}/0/containers":
                 self._send(200, {
                     "data": [
@@ -139,6 +149,7 @@ def start_mock_arcane_server(state: MockArcaneState):
                         "data": [
                             {
                                 "imageId": "sha256:abc123",
+                                "imageName": "local-custom-app:latest",
                                 "critical": state.critical_cves,
                                 "high": state.high_cves,
                                 "medium": 1,
@@ -165,13 +176,23 @@ def start_mock_arcane_server(state: MockArcaneState):
             elif path == f"{prefix}/agent-105/projects":
                 if state.check_action_mode == "503":
                     self._send(503, {"error": "agent offline"})
+                elif state.custom_projects is not None:
+                    self._send(200, {"data": state.custom_projects})
                 else:
                     self._send(200, {"data": [{"id": "proj-media", "name": "media-stack"}]})
+            elif path.startswith(f"{prefix}/agent-105/projects/"):
+                pid = path[len(f"{prefix}/agent-105/projects/"):]
+                if pid in state.project_details:
+                    self._send(200, {"data": state.project_details[pid]})
+                else:
+                    self._send(404, {"error": f"project not found: {pid}"})
             elif path == f"{prefix}/0/projects":
                 self._send(200, {"data": []})
             elif path in (f"{prefix}/agent-105/images", f"{prefix}/0/images"):
                 if state.images_503 and path.startswith(f"{prefix}/agent-105/"):
                     self._send(503, {"error": "agent offline"})
+                elif state.custom_images is not None and path.startswith(f"{prefix}/agent-105/"):
+                    self._send(200, {"data": state.custom_images})
                 else:
                     self._send(200, {"data": [{"id": "sha256:abc123", "repoTags": ["ghcr.io/demo/app:latest"]}]})
             elif path in (f"{prefix}/agent-105/updater/status", f"{prefix}/0/updater/status"):
@@ -240,9 +261,27 @@ def start_mock_arcane_server(state: MockArcaneState):
                     self._send(400, {"error": "imageRef is required"})
                 else:
                     self._send(200, {"data": {"checked": True, "updatesAvailable": state.updates_available}})
-            elif path.endswith("/projects/proj-media/backups"):
+            elif path.endswith("/projects/proj-media/backups") or path.endswith("/backups"):
                 state.backup_calls.append(path)
                 self._send(200, {"data": {"backupId": "bk-1"}})
+            elif re.search(r"/projects/[A-Za-z0-9_.-]+/build$", path):
+                state.build_calls.append((self.path, body_json))
+                if state.clear_cves_on_build:
+                    state.critical_cves = 0
+                    state.high_cves = 0
+                ndjson = (
+                    json.dumps({"log": "Step 1/3 : FROM python:3.12-slim (pulling latest)"}) + "\n"
+                    + json.dumps({"log": "Step 2/3 : RUN apt-get update && apt-get upgrade -y"}) + "\n"
+                    + json.dumps({"log": "Successfully built local-custom-app:latest", "done": True}) + "\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(ndjson)))
+                self.end_headers()
+                self.wfile.write(ndjson)
+            elif re.search(r"/projects/[A-Za-z0-9_.-]+/(?:deploy|up|redeploy)$", path):
+                state.deploy_calls.append(self.path)
+                self._send(200, {"data": {"deployed": True}})
             elif path.endswith("/vulnerabilities/scan-all") or path.endswith("/vulnerabilities/scan"):
                 state.scan_calls.append(path)
                 self._send(200, {"data": {"scanned": True}})
@@ -1349,6 +1388,158 @@ def test_security_gate_guidance_and_bypass():
         srv.server_close()
 
 
+def test_rebuild_local_images_and_allowlist():
+    # 1. Strict route allowlist permits project detail/build/deploy and rejects bad queries/traversal
+    assert arcane.is_allowed_request("GET", "/api/agents/agent-105/projects/proj-custom")
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/projects/proj-custom/build")
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/projects/proj-custom/deploy?action=up")
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/projects/proj-custom/deploy?action=redeploy")
+    assert not arcane.is_allowed_request("POST", "/api/agents/agent-105/projects/proj-custom/deploy?action=exec")
+    assert not arcane.is_allowed_request("POST", "/api/agents/agent-105/projects/../etc/build")
+    assert arcane.validate_compose_working_dir("/opt/stacks/my-app") == "/opt/stacks/my-app"
+    assert arcane.validate_compose_working_dir("/opt/stacks/../root") is None
+    assert arcane.validate_compose_working_dir("/opt/stacks/bad;rm -rf /") is None
+    assert arcane.validate_compose_working_dir("/") is None
+
+    # 2. Local image detection (RepoDigests: [] vs registry RepoDigests, and no false positives when omitted)
+    assert arcane._is_local_image({"id": "sha256:1", "repoTags": ["my-app:latest"], "repoDigests": []}) is True
+    assert arcane._is_local_image({"id": "sha256:2", "repoTags": ["nginx:latest"], "repoDigests": ["nginx@sha256:999"]}) is False
+    assert arcane._is_local_image({"id": "sha256:3", "repoTags": ["custom:1"], "isLocal": True}) is True
+    assert arcane._is_local_image({"id": "sha256:4", "repoTags": ["ghcr.io/demo/app:latest"]}) is False
+
+    # 3. End-to-end Tier 1 (Arcane API NDJSON build + deploy + post-scan) + Tier 2 (Compose fallback) + Tier 3 (standalone)
+    state = MockArcaneState()
+    state.critical_cves = 2
+    state.high_cves = 3
+    state.clear_cves_on_build = True
+    state.custom_images = [
+        {"id": "sha256:abc123", "repoTags": ["local-custom-app:latest"], "repoDigests": []},
+        {"id": "sha256:def456", "repoTags": ["dockge-worker:latest"], "repoDigests": []},
+        {"id": "sha256:ghi789", "repoTags": ["orphan-manual:dev"], "repoDigests": []},
+        {"id": "sha256:reg000", "repoTags": ["lscr.io/linuxserver/plex:latest"], "repoDigests": ["lscr.io/linuxserver/plex@sha256:111"]},
+    ]
+    state.custom_projects = [
+        {"id": "proj-custom", "name": "custom-web"},
+        {"id": "proj-reg", "name": "registry-only"},
+    ]
+    state.project_details = {
+        "proj-custom": {
+            "id": "proj-custom",
+            "name": "custom-web",
+            "composeContent": "services:\n  web:\n    build: .\n    image: local-custom-app:latest\n",
+        },
+        "proj-reg": {
+            "id": "proj-reg",
+            "name": "registry-only",
+            "composeContent": "services:\n  plex:\n    image: lscr.io/linuxserver/plex:latest\n",
+        },
+    }
+    state.custom_containers = [
+        {
+            "id": "c-web",
+            "name": "custom-web",
+            "image": "local-custom-app:latest",
+            "state": "running",
+            "labels": {"com.docker.compose.project.working_dir": "/opt/arcane/projects/custom-web"},
+        },
+        {
+            "id": "c-dockge",
+            "name": "dockge-worker",
+            "image": "dockge-worker:latest",
+            "state": "running",
+            "labels": {"com.docker.compose.project.working_dir": "/opt/stacks/dockge-worker"},
+        },
+    ]
+
+    srv, base_url = start_mock_arcane_server(state)
+    try:
+        arcane.invalidate_cache()
+        client = arcane.ArcaneClient(base_url, state.expected_key, verify_tls=True, cache_ttl=10)
+        # Summary exposes local_images_total and local_images_vulnerable accurately
+        snap = client.summarize_agent("agent-105", {"id": "agent-105", "name": "docker-media", "status": "online"}, force=True)
+        assert snap["local_images_total"] == 3
+        assert snap["local_images_vulnerable"] == 1
+        assert snap["local_images"][0]["name"] == "local-custom-app:latest"
+
+        captured_scripts: list[str] = []
+
+        def fake_executor(target_spec, script, **kwargs):
+            captured_scripts.append(script)
+            log_fn = kwargs.get("log_fn")
+            if callable(log_fn):
+                log_fn("[PorkMox Rebuild] OK: Rebuilt and restarted /opt/stacks/dockge-worker")
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = arcane.ArcaneJobManager(Path(tmp) / "jobs")
+            cfg = {
+                "enabled": True,
+                "url": base_url,
+                "api_key": state.expected_key,
+                "verify_tls": True,
+                "mappings": {"105": "agent-105"},
+                "target_options": {},
+            }
+            target_specs = {
+                "agent-105": {
+                    "canonical_id": "105",
+                    "target_id": "105",
+                    "display_name": "105 (docker-media)",
+                    "runner_kind": "lxc",
+                    "local_target": True,
+                }
+            }
+            job = mgr.start_job(
+                cfg,
+                "rebuild",
+                ["agent-105"],
+                initiator="admin",
+                project_backup=True,
+                no_cache=True,
+                pull=True,
+                target_specs_by_agent=target_specs,
+                executor=fake_executor,
+            )
+            assert arcane.ARCANE_JOB_ID_RE.fullmatch(job["id"])
+            deadline = time.monotonic() + 10.0
+            final = job
+            while time.monotonic() < deadline:
+                final = mgr.get_job(job["id"])
+                if final and final.get("state") != "running":
+                    break
+                time.sleep(0.05)
+            assert final is not None
+            # Completed with warning because orphan-manual:dev has no Compose build: project
+            assert final["state"] == "completed_with_warnings", f"Unexpected rebuild state: {final}"
+            res = final["results"]["agent-105"]
+            assert res["rebuilt_projects"] == ["custom-web"]
+            assert res["rebuilt_compose_dirs"] == ["/opt/stacks/dockge-worker"]
+            assert res["unlinked_local_images"] == ["orphan-manual:dev"]
+            assert res["cve_counts"]["critical"] == 0
+            assert res["cve_counts"]["high"] == 0
+            # Verify Tier 1 called backup + NDJSON build with noCache & pull + deploy?action=up + post-scan
+            assert any(p.endswith("/projects/proj-custom/build") and b == {"noCache": True, "pull": True} for p, b in state.build_calls)
+            assert any(p.endswith("/projects/proj-custom/deploy?action=up") for p in state.deploy_calls)
+            assert any(p.endswith("/vulnerabilities/scan-all") for p in state.scan_calls)
+            # Verify Tier 2 ran safe quoted script for /opt/stacks/dockge-worker
+            assert captured_scripts and "/opt/stacks/dockge-worker" in captured_scripts[0]
+            assert "--pull --no-cache" in captured_scripts[0]
+            log_text = mgr.read_log(job["id"]) or ""
+            assert "Successfully built local-custom-app:latest" in log_text
+            assert "orphan-manual:dev" in log_text
+
+        # 4. Verify UI exposes Rebuild local buttons, local image filter, and local image chip
+        assert 'id="arcane-bulk-rebuild"' in server_mod.PAGE
+        assert "data-ag-rebuild" in server_mod.PAGE
+        assert "data-aj-rebuild-blocked" in server_mod.PAGE
+        assert '<option value="local">Local images</option>' in server_mod.PAGE
+        assert "arcane-local-chip" in server_mod.PAGE
+        assert "projects:build" in server_mod.PAGE
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -1361,4 +1552,5 @@ if __name__ == "__main__":
     test_arcane_v33_action_update_check_openapi_and_503()
     test_remove_offline_arcane_agent()
     test_security_gate_guidance_and_bypass()
+    test_rebuild_local_images_and_allowlist()
     print("OK: all Arcane integration tests passed")

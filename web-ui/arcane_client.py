@@ -42,6 +42,8 @@ MAX_CACHE_TTL_SECONDS = 60.0
 DEFAULT_TIMEOUT_SECONDS = 12.0
 MAX_CONFIG_BYTES = 128 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_BUILD_RESPONSE_BYTES = 8 * 1024 * 1024
+COMPOSE_WORKING_DIR_RE = re.compile(r"^/[A-Za-z0-9._/@+-]{1,255}$")
 
 TARGET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -69,6 +71,7 @@ PHASE_PERMISSIONS = {
         "containers:update",
         "containers:redeploy",
         "images:pull",
+        "projects:build",
         "projects:deploy",
         "projects:backup",
         "updater:run",
@@ -102,6 +105,7 @@ ALLOWED_GET_PATTERNS = (
     re.compile(r"^/api/enrollment-tokens/(?P<tid>[A-Za-z0-9][A-Za-z0-9_-]{0,127})/token$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/containers$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/summary$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/summary$"),
@@ -134,10 +138,16 @@ ALLOWED_POST_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/vulnerabilities/summaries$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/build$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/run$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/backups$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/build$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/deploy$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/up$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/redeploy$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/rebuild$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/scan-all$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/(?P<image>[A-Za-z0-9%][A-Za-z0-9%_.:-]{{0,191}})/vulnerabilities/scan$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/patch$"),
@@ -148,6 +158,8 @@ ALLOWED_POST_PATTERNS = (
 ALLOWED_POST_QUERY_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check\?{_CHECK_ACTION_QS}$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/image-updates/check\?{_CHECK_ACTION_QS}$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/deploy\?action=(?:build|redeploy|up|pull)$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/build\?action=(?:build|rebuild)$"),
 )
 
 # Strictly limited to removing a non-local remote agent (never local agent "0",
@@ -690,6 +702,279 @@ def summarize_vulnerabilities(payload: Any) -> dict[str, Any]:
     }
 
 
+def validate_compose_working_dir(raw: str | None) -> str | None:
+    """Strictly validate a Docker Compose working directory path before remote execution."""
+    text = str(raw or "").strip()
+    if not text or text == "/" or "\n" in text or "\r" in text or "\x00" in text:
+        return None
+    if not COMPOSE_WORKING_DIR_RE.fullmatch(text):
+        return None
+    parts = [p for p in text.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        return None
+    return "/" + "/".join(parts)
+
+
+def _extract_image_names(img: dict[str, Any]) -> list[str]:
+    """Return normalized non-dangling repository:tag names for a Docker image object."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for key in ("repoTags", "RepoTags", "repo_tags", "tags"):
+        raw = img.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                val = str(item or "").strip()
+                if val and val != "<none>:<none>" and not val.startswith("<none>:") and val not in seen:
+                    seen.add(val)
+                    names.append(val)
+    repo = str(img.get("repo") or img.get("repository") or "").strip()
+    tag = str(img.get("tag") or "").strip()
+    if repo and repo != "<none>":
+        full = f"{repo}:{tag}" if tag and tag != "<none>" else repo
+        if full not in seen:
+            seen.add(full)
+            names.append(full)
+    for key in ("name", "image", "imageName", "image_name", "ref"):
+        val = str(img.get(key) or "").strip()
+        if val and val != "<none>:<none>" and not val.startswith("<none>:") and not val.startswith("sha256:") and val not in seen:
+            seen.add(val)
+            names.append(val)
+    return names
+
+
+def _is_local_image(img: dict[str, Any]) -> bool:
+    """Detect whether an Arcane/Docker image object represents a locally built image."""
+    if not isinstance(img, dict):
+        return False
+    for flag in ("isLocal", "is_local", "local", "builtLocally", "built_locally", "isCustom", "is_custom", "locallyBuilt"):
+        if img.get(flag) is True:
+            return True
+    for src_key in ("source", "origin", "buildSource", "updateStatus", "update_status"):
+        src_val = str(img.get(src_key) or "").strip().lower()
+        if src_val in {"local", "local-build", "local_build", "built-locally", "custom"}:
+            return True
+    # Docker leaves RepoDigests empty for locally built images that were never pulled/pushed
+    for digest_key in ("repoDigests", "RepoDigests", "repo_digests"):
+        if digest_key in img:
+            raw_digests = img.get(digest_key)
+            has_digest = isinstance(raw_digests, list) and any(str(d or "").strip() for d in raw_digests)
+            if not has_digest and _extract_image_names(img):
+                return True
+            return False
+    return False
+
+
+def _project_has_build_directive(project: dict[str, Any]) -> bool:
+    """Detect whether an Arcane Compose project builds one or more local images."""
+    if not isinstance(project, dict):
+        return False
+    for flag in ("hasBuild", "has_build", "buildable", "usesBuild", "uses_build", "hasLocalBuild"):
+        if project.get(flag) is True:
+            return True
+    for text_key in ("composeContent", "compose_content", "compose", "composeYaml", "compose_yaml", "yaml", "content", "rawCompose"):
+        raw = project.get(text_key)
+        if isinstance(raw, str) and re.search(r"(?m)^\s+build\s*:", raw):
+            return True
+    services = project.get("services")
+    if isinstance(services, dict):
+        for svc in services.values():
+            if isinstance(svc, dict) and (svc.get("build") or svc.get("buildContext") or svc.get("dockerfile")):
+                return True
+    elif isinstance(services, list):
+        for svc in services:
+            if isinstance(svc, dict) and (svc.get("build") or svc.get("buildContext") or svc.get("dockerfile")):
+                return True
+    return False
+
+
+def _project_image_names(project: dict[str, Any]) -> set[str]:
+    """Extract declared image names from an Arcane project object or Compose YAML."""
+    found: set[str] = set()
+    if not isinstance(project, dict):
+        return found
+    services = project.get("services")
+    if isinstance(services, dict):
+        for svc in services.values():
+            if isinstance(svc, dict) and svc.get("image"):
+                found.add(str(svc["image"]).strip())
+    elif isinstance(services, list):
+        for svc in services:
+            if isinstance(svc, dict) and svc.get("image"):
+                found.add(str(svc["image"]).strip())
+    for text_key in ("composeContent", "compose_content", "compose", "composeYaml", "compose_yaml", "yaml", "content", "rawCompose"):
+        raw = project.get(text_key)
+        if isinstance(raw, str):
+            for match in re.finditer(r"(?m)^\s+image\s*:\s*['\"]?([^'\"\s#]+)['\"]?", raw):
+                found.add(match.group(1).strip())
+    return {n for n in found if n}
+
+
+def _match_image_name(candidate: str, target_names: set[str]) -> bool:
+    """Compare Docker image references tolerating implicit :latest and library/ prefixes."""
+    cand = str(candidate or "").strip()
+    if not cand or not target_names:
+        return False
+    cand_norm = cand if ":" in cand.rsplit("/", 1)[-1] else f"{cand}:latest"
+    cand_short = cand_norm.removeprefix("docker.io/library/").removeprefix("library/")
+    for t in target_names:
+        t_clean = str(t or "").strip()
+        if not t_clean:
+            continue
+        t_norm = t_clean if ":" in t_clean.rsplit("/", 1)[-1] else f"{t_clean}:latest"
+        t_short = t_norm.removeprefix("docker.io/library/").removeprefix("library/")
+        if cand == t_clean or cand_norm == t_norm or cand_short == t_short:
+            return True
+    return False
+
+
+def _extract_vuln_map_by_image(vuln_payload: Any) -> dict[str, dict[str, int]]:
+    """Map image IDs and image names to normalized CVE severity counts."""
+    by_key: dict[str, dict[str, int]] = {}
+    items = _extract_list(vuln_payload, ("summaries", "images", "vulnerabilities", "items", "results"))
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        sub = summarize_vulnerabilities(entry)
+        counts = dict(sub["counts"])
+        counts["total"] = int(sub["total"])
+        keys = []
+        for k in ("imageId", "image_id", "id", "imageName", "image_name", "image", "name", "repoTag", "ref"):
+            v = str(entry.get(k) or "").strip()
+            if v:
+                keys.append(v)
+        for k in keys:
+            prev = by_key.get(k)
+            if prev is None or counts["total"] > prev.get("total", 0):
+                by_key[k] = counts
+    return by_key
+
+
+def _parse_ndjson_or_sse_response(raw: bytes, *, allow_stream: bool = False, log_fn=None) -> Any:
+    """Parse standard JSON or streaming NDJSON/SSE responses returned by Arcane build/deploy endpoints."""
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as first_err:
+        events: list[dict[str, Any]] = []
+        logs: list[str] = []
+        plain_lines: list[str] = []
+        stream_error = ""
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(":") or line.startswith("event:"):
+                continue
+            if line.startswith("data:"):
+                line = line[5:].strip()
+                if not line or line == "[DONE]":
+                    continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                plain_lines.append(line)
+                continue
+            if isinstance(obj, dict):
+                events.append(obj)
+                err_val = obj.get("error") or obj.get("errorDetail")
+                if isinstance(err_val, dict):
+                    err_val = err_val.get("message") or json.dumps(err_val)
+                if err_val:
+                    stream_error = str(err_val).strip()
+                elif str(obj.get("status") or "").strip().lower() in {"error", "failed"}:
+                    stream_error = str(obj.get("message") or obj.get("detail") or "Build stream reported an error.").strip()
+                for msg_key in ("log", "stream", "message", "output", "line", "status"):
+                    msg_val = obj.get(msg_key)
+                    if isinstance(msg_val, str) and msg_val.strip():
+                        clean_msg = msg_val.strip()
+                        logs.append(clean_msg)
+                        if callable(log_fn) and len(logs) <= 80:
+                            log_fn(f"[Arcane build] {clean_msg[:220]}")
+                        break
+        if stream_error:
+            raise ArcaneAPIError(stream_error, code="ARCANE_BUILD_FAILED") from first_err
+        if events:
+            return {"stream": True, "events": events, "logs": logs[-80:]}
+        if allow_stream and plain_lines:
+            if callable(log_fn):
+                for line in plain_lines[-40:]:
+                    log_fn(f"[Arcane build] {line[:220]}")
+            return {"stream": True, "events": [], "logs": plain_lines[-80:]}
+        raise first_err
+
+
+def build_local_compose_rebuild_script(
+    working_dirs: list[str],
+    *,
+    no_cache: bool = True,
+    pull: bool = True,
+) -> str:
+    """Generate a safe, strictly quoted bash script to rebuild Docker Compose stacks with build: directives."""
+    clean_dirs: list[str] = []
+    seen: set[str] = set()
+    for raw in working_dirs:
+        wd = validate_compose_working_dir(raw)
+        if wd and wd not in seen:
+            seen.add(wd)
+            clean_dirs.append(wd)
+    if not clean_dirs:
+        raise ArcaneConfigError("No valid Docker Compose project directories to rebuild.")
+
+    build_flags = []
+    if pull:
+        build_flags.append("--pull")
+    if no_cache:
+        build_flags.append("--no-cache")
+    flags_str = " ".join(build_flags)
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -uo pipefail",
+        'if docker compose version >/dev/null 2>&1; then',
+        '  COMPOSE_CMD="docker compose"',
+        'elif command -v docker-compose >/dev/null 2>&1; then',
+        '  COMPOSE_CMD="docker-compose"',
+        'else',
+        '  echo "[PorkMox Rebuild] ERROR: docker compose is not installed on this host." >&2',
+        '  exit 2',
+        'fi',
+        "REBUILT_COUNT=0",
+        "FAILED_COUNT=0",
+    ]
+    for wd in clean_dirs:
+        q_wd = shlex.quote(wd)
+        lines.extend([
+            f'WD={q_wd}',
+            'if [ ! -d "$WD" ]; then',
+            '  echo "[PorkMox Rebuild] SKIP: Directory not found: $WD"',
+            'else',
+            '  HAS_BUILD=0',
+            '  for cf in "$WD/compose.yaml" "$WD/compose.yml" "$WD/docker-compose.yaml" "$WD/docker-compose.yml"; do',
+            '    if [ -f "$cf" ] && grep -Eq "^[[:space:]]+build[[:space:]]*:" "$cf"; then',
+            '      HAS_BUILD=1',
+            '      break',
+            '    fi',
+            '  done',
+            '  if [ "$HAS_BUILD" -eq 1 ]; then',
+            f'    echo "[PorkMox Rebuild] Rebuilding Compose project in $WD ({flags_str or "default"})..."',
+            f'    if $COMPOSE_CMD --project-directory "$WD" build {flags_str} && $COMPOSE_CMD --project-directory "$WD" up -d; then',
+            '      echo "[PorkMox Rebuild] OK: Rebuilt and restarted $WD"',
+            '      REBUILT_COUNT=$((REBUILT_COUNT + 1))',
+            '    else',
+            '      echo "[PorkMox Rebuild] ERROR: Rebuild failed for $WD" >&2',
+            '      FAILED_COUNT=$((FAILED_COUNT + 1))',
+            '    fi',
+            '  else',
+            '    echo "[PorkMox Rebuild] SKIP: No build: directive found in Compose files under $WD"',
+            '  fi',
+            'fi',
+        ])
+    lines.extend([
+        'echo "[PorkMox Rebuild] Summary: rebuilt=$REBUILT_COUNT failed=$FAILED_COUNT"',
+        'if [ "$FAILED_COUNT" -gt 0 ]; then exit 1; fi',
+        'exit 0',
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def _summarize_image_updates_matched(payload: Any) -> tuple[dict[str, Any], bool]:
     """Normalize image update summary/check/overview payloads and report whether a known shape matched."""
     avail_keys = (
@@ -1003,6 +1288,9 @@ class ArcaneClient:
         use_cache: bool = True,
         initiator: str | None = None,
         job_unit: str | None = None,
+        timeout: float | None = None,
+        allow_stream: bool = False,
+        log_fn=None,
     ) -> Any:
         upper = method.upper()
         if not is_allowed_request(upper, path):
@@ -1017,7 +1305,11 @@ class ArcaneClient:
                     return cached[1]
 
         headers = {
-            "Accept": "application/json",
+            "Accept": (
+                "application/json, application/x-ndjson, text/event-stream, text/plain"
+                if allow_stream
+                else "application/json"
+            ),
             "X-API-Key": self.api_key,
             "User-Agent": "PorkMox-Updater/ArcaneClient",
         }
@@ -1032,11 +1324,13 @@ class ArcaneClient:
             headers["Content-Type"] = "application/json"
             encoded_body = json.dumps(body if body is not None else {}).encode("utf-8")
 
+        req_timeout = max(2.0, min(900.0, float(timeout))) if timeout is not None else self.timeout
+        max_bytes = MAX_BUILD_RESPONSE_BYTES if allow_stream else MAX_RESPONSE_BYTES
         req = Request(f"{self.base_url}{path}", data=encoded_body, headers=headers, method=upper)
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
+            with self._opener.open(req, timeout=req_timeout) as resp:
+                raw = resp.read(max_bytes + 1)
+                if len(raw) > max_bytes:
                     raise ArcaneAPIError("Arcane response exceeded safety size limit.", code="ARCANE_RESPONSE_TOO_LARGE")
                 if not raw:
                     parsed: Any = {}
@@ -1049,7 +1343,12 @@ class ArcaneClient:
                             code="ARCANE_HTML_RESPONSE",
                         )
                     try:
-                        parsed = json.loads(raw.decode("utf-8"))
+                        if allow_stream:
+                            parsed = _parse_ndjson_or_sse_response(raw, allow_stream=True, log_fn=log_fn)
+                        else:
+                            parsed = json.loads(raw.decode("utf-8"))
+                    except ArcaneAPIError:
+                        raise
                     except (UnicodeDecodeError, json.JSONDecodeError) as error:
                         raise ArcaneAPIError(
                             f"Arcane Manager returned non-JSON data at {self.base_url}{path}. "
@@ -2419,6 +2718,515 @@ class ArcaneClient:
             "message": message,
         }
 
+    def inspect_agent_local_images(
+        self,
+        agent_id: str,
+        *,
+        images: list[Any] | None = None,
+        vuln_payload: Any = None,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """Identify locally built Docker images on an agent and pair them with CVE counts."""
+        aid = validate_agent_id(agent_id)
+        img_list = images
+        if img_list is None:
+            try:
+                img_list = _extract_list(
+                    self.request("GET", self._agent_path(aid, "images"), use_cache=use_cache),
+                    ("images", "items"),
+                )
+            except ArcaneAPIError:
+                img_list = []
+        vuln_by_key = _extract_vuln_map_by_image(vuln_payload) if vuln_payload is not None else {}
+
+        raw_local_imgs = [img for img in (img_list or []) if isinstance(img, dict) and _is_local_image(img)]
+        if raw_local_imgs and not vuln_by_key:
+            local_ids = [
+                str(img.get("id") or img.get("imageId") or "").strip()
+                for img in raw_local_imgs[:50]
+                if str(img.get("id") or img.get("imageId") or "").strip()
+            ]
+            per_img_payload: Any = None
+            if local_ids:
+                try:
+                    per_img_payload = self.request(
+                        "POST",
+                        self._agent_path(aid, "images/vulnerabilities/summaries"),
+                        {"imageIds": local_ids},
+                        use_cache=False,
+                    )
+                except ArcaneAPIError:
+                    try:
+                        per_img_payload = self.request(
+                            "GET",
+                            self._agent_path(aid, "images/vulnerabilities/summaries"),
+                            use_cache=use_cache,
+                        )
+                    except ArcaneAPIError:
+                        per_img_payload = None
+            if per_img_payload is not None:
+                vuln_by_key = _extract_vuln_map_by_image(per_img_payload)
+
+        local_items: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for img in raw_local_imgs:
+            names = _extract_image_names(img)
+            img_id = str(img.get("id") or img.get("imageId") or "").strip()
+            display_name = names[0] if names else img_id[:24]
+            if not display_name or display_name in seen_names:
+                continue
+            seen_names.add(display_name)
+
+            counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0, "total": 0}
+            lookup_keys = [img_id, *names]
+            for key in lookup_keys:
+                if key and key in vuln_by_key:
+                    counts = dict(vuln_by_key[key])
+                    break
+            else:
+                # Fallback: inline vulnerability summary embedded on image object itself
+                if any(k in img for k in ("vulnerabilities", "vulnerabilitySummary", "cveCounts", "critical", "high")):
+                    sub = summarize_vulnerabilities(img)
+                    counts = dict(sub["counts"])
+                    counts["total"] = int(sub["total"])
+
+            sev_list = [sev for sev in ("critical", "high", "medium", "low", "unknown") if counts.get(sev, 0) > 0]
+            local_items.append({
+                "id": img_id,
+                "name": display_name[:120],
+                "names": names[:8],
+                "cve_total": int(counts.get("total", 0)),
+                "critical": int(counts.get("critical", 0)),
+                "high": int(counts.get("high", 0)),
+                "medium": int(counts.get("medium", 0)),
+                "low": int(counts.get("low", 0)),
+                "worst_cve": worst_severity(sev_list),
+            })
+
+        local_items.sort(key=lambda item: (
+            -int(item.get("critical", 0)),
+            -int(item.get("high", 0)),
+            -int(item.get("cve_total", 0)),
+            str(item.get("name") or "").lower(),
+        ))
+        vulnerable_count = sum(1 for item in local_items if int(item.get("cve_total", 0)) > 0)
+        high_plus_count = sum(1 for item in local_items if int(item.get("critical", 0)) + int(item.get("high", 0)) > 0)
+        return {
+            "local_images": local_items,
+            "local_images_total": len(local_items),
+            "local_images_vulnerable": vulnerable_count,
+            "local_images_high_plus": high_plus_count,
+        }
+
+    def _build_arcane_project(
+        self,
+        agent_id: str,
+        project_id: str,
+        project_name: str,
+        *,
+        no_cache: bool = True,
+        pull: bool = True,
+        initiator: str = "porkmox",
+        job_unit: str = "",
+        log_fn=None,
+    ) -> dict[str, Any]:
+        """Trigger a build + redeploy for one Arcane Compose project across API variants."""
+        log = log_fn or (lambda _msg: None)
+        body_variants: list[dict[str, Any]] = []
+        full_opts: dict[str, Any] = {}
+        if no_cache:
+            full_opts["noCache"] = True
+        if pull:
+            full_opts["pull"] = True
+        if full_opts:
+            body_variants.append(full_opts)
+        if pull and no_cache:
+            body_variants.append({"pull": True})
+        body_variants.append({})
+
+        build_suffixes = (
+            f"projects/{project_id}/build",
+            f"projects/{project_id}/deploy?action=build",
+            f"projects/{project_id}/rebuild",
+        )
+        built = False
+        used_endpoint = ""
+        last_error: ArcaneAPIError | None = None
+        for suffix in build_suffixes:
+            for payload_body in body_variants:
+                try:
+                    self.request(
+                        "POST",
+                        self._agent_path(agent_id, suffix),
+                        payload_body,
+                        initiator=initiator,
+                        job_unit=job_unit,
+                        timeout=600.0,
+                        allow_stream=True,
+                        log_fn=log,
+                    )
+                    built = True
+                    used_endpoint = suffix
+                    break
+                except ArcaneAPIError as error:
+                    last_error = error
+                    if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE", "ARCANE_BUILD_FAILED"}:
+                        raise
+                    if error.status_code in (400, 422):
+                        continue
+                    if error.status_code in (404, 405):
+                        break
+                    raise
+            if built:
+                break
+
+        if not built:
+            raise last_error or ArcaneAPIError(
+                f"Arcane Manager did not accept a build request for project '{project_name}'.",
+                code="ARCANE_BUILD_UNSUPPORTED",
+            )
+
+        log(f"[Arcane] Built local image(s) for project '{project_name}' via {used_endpoint}.")
+
+        # Redeploy / recreate project containers so running services switch to the freshly built image
+        deployed = False
+        deploy_endpoint = ""
+        deploy_suffixes = (
+            f"projects/{project_id}/deploy?action=up",
+            f"projects/{project_id}/up",
+            f"projects/{project_id}/deploy?action=redeploy",
+            f"projects/{project_id}/redeploy",
+            f"projects/{project_id}/deploy",
+        )
+        for suffix in deploy_suffixes:
+            try:
+                self.request(
+                    "POST",
+                    self._agent_path(agent_id, suffix),
+                    {},
+                    initiator=initiator,
+                    job_unit=job_unit,
+                    timeout=300.0,
+                    allow_stream=True,
+                    log_fn=log,
+                )
+                deployed = True
+                deploy_endpoint = suffix
+                break
+            except ArcaneAPIError as error:
+                if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"}:
+                    raise
+                if error.status_code in (400, 404, 405, 422):
+                    continue
+                log(f"[Arcane] Warning: redeploy step for project '{project_name}' returned: {error}")
+                break
+
+        if deployed:
+            log(f"[Arcane] Redeployed project '{project_name}' with rebuilt image(s) via {deploy_endpoint}.")
+        else:
+            log(
+                f"[Arcane] Note: built project '{project_name}', but Arcane did not expose a separate redeploy endpoint "
+                "(redeploy may already have completed during build)."
+            )
+        return {
+            "project_id": project_id,
+            "project_name": project_name,
+            "build_endpoint": used_endpoint,
+            "deployed": deployed,
+        }
+
+    def rebuild_local_images(
+        self,
+        agent_id: str,
+        *,
+        no_cache: bool = True,
+        pull: bool = True,
+        project_backup: bool = False,
+        target_spec: dict[str, Any] | None = None,
+        initiator: str = "porkmox",
+        job_unit: str = "",
+        log_fn=None,
+        executor=None,
+    ) -> dict[str, Any]:
+        """Rebuild local (custom-built) Docker images via Arcane Projects and mapped Compose stacks."""
+        aid = validate_agent_id(agent_id)
+        log = log_fn or (lambda _msg: None)
+        try:
+            self.list_agents(force=False)
+        except ArcaneAPIError:
+            pass
+
+        before_vuln = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "total": 0, "worst": "none"}
+        raw_vuln_payload: Any = {}
+        try:
+            raw_vuln_payload = self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
+            before_vuln = summarize_vulnerabilities(raw_vuln_payload)
+        except ArcaneAPIError as error:
+            if error.code == "ARCANE_AGENT_UNAVAILABLE":
+                raise
+            log(f"[Arcane] Pre-rebuild vulnerability summary unavailable: {error}")
+
+        images: list[Any] = []
+        try:
+            images = _extract_list(
+                self.request("GET", self._agent_path(aid, "images"), use_cache=False),
+                ("images", "items"),
+            )
+        except ArcaneAPIError as error:
+            if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"}:
+                raise
+            log(f"[Arcane] Could not list images on agent {aid}: {error}")
+
+        local_info = self.inspect_agent_local_images(aid, images=images, vuln_payload=raw_vuln_payload, use_cache=False)
+        local_images = list(local_info["local_images"])
+        local_image_names: set[str] = set()
+        for item in local_images:
+            local_image_names.add(str(item.get("name") or ""))
+            for n in item.get("names") or []:
+                local_image_names.add(str(n))
+        local_image_names = {n for n in local_image_names if n}
+
+        if local_images:
+            sample_desc = ", ".join(
+                f"{item['name']} ({item['cve_total']} CVE{'s' if item['cve_total'] != 1 else ''})"
+                if item.get("cve_total", 0) > 0
+                else str(item["name"])
+                for item in local_images[:6]
+            )
+            log(
+                f"[Arcane] Detected {len(local_images)} local image(s) on agent {aid} "
+                f"({local_info['local_images_vulnerable']} with CVEs): {sample_desc}"
+            )
+        else:
+            log(f"[Arcane] No local-only images detected via RepoDigests on agent {aid}; checking buildable Compose projects...")
+
+        # Inspect Arcane Compose projects
+        projects: list[Any] = []
+        try:
+            projects = _extract_list(
+                self.request("GET", self._agent_path(aid, "projects"), use_cache=False),
+                ("projects", "items"),
+            )
+        except ArcaneAPIError as error:
+            if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"}:
+                raise
+            log(f"[Arcane] Could not list Arcane projects on agent {aid}: {error}")
+
+        buildable_projects: list[dict[str, Any]] = []
+        for proj in projects:
+            if not isinstance(proj, dict):
+                continue
+            pid = str(proj.get("id") or proj.get("projectId") or proj.get("name") or "").strip()
+            if not pid or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", pid):
+                continue
+            pname = str(proj.get("name") or pid).strip()
+            detail = dict(proj)
+            try:
+                fetched = _extract_dict(self.request("GET", self._agent_path(aid, f"projects/{pid}"), use_cache=False))
+                if fetched:
+                    detail.update(fetched)
+            except ArcaneAPIError as error:
+                if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"}:
+                    raise
+            proj_images = _project_image_names(detail)
+            has_build = _project_has_build_directive(detail)
+            matches_local = any(_match_image_name(img_name, local_image_names) for img_name in proj_images)
+            if has_build or matches_local:
+                buildable_projects.append({
+                    "id": pid,
+                    "name": pname,
+                    "images": proj_images,
+                    "has_build": has_build,
+                })
+
+        rebuilt_projects: list[str] = []
+        rebuilt_compose_dirs: list[str] = []
+        covered_local_names: set[str] = set()
+        errors: list[str] = []
+
+        # Tier 1: Rebuild buildable Arcane Compose projects via Arcane Manager API
+        for proj in buildable_projects:
+            pid = proj["id"]
+            pname = proj["name"]
+            if project_backup:
+                try:
+                    self.request(
+                        "POST",
+                        self._agent_path(aid, f"projects/{pid}/backups"),
+                        {},
+                        initiator=initiator,
+                        job_unit=job_unit,
+                    )
+                    log(f"[Arcane] Created pre-rebuild backup for project '{pname}'.")
+                except ArcaneAPIError as b_err:
+                    log(f"[Arcane] Pre-rebuild backup skipped for project '{pname}': {b_err}")
+            try:
+                log(
+                    f"[Arcane] Rebuilding Compose project '{pname}' "
+                    f"(pull base images: {'yes' if pull else 'no'}, no-cache: {'yes' if no_cache else 'no'})..."
+                )
+                self._build_arcane_project(
+                    aid,
+                    pid,
+                    pname,
+                    no_cache=no_cache,
+                    pull=pull,
+                    initiator=initiator,
+                    job_unit=job_unit,
+                    log_fn=log,
+                )
+                rebuilt_projects.append(pname)
+                covered_local_names.update(proj["images"])
+            except ArcaneAPIError as error:
+                if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"}:
+                    raise
+                errors.append(f"Project '{pname}': {error}")
+                log(f"[Arcane] WARNING: Could not rebuild Arcane project '{pname}': {error}")
+
+        # Tier 2: Inspect running container Compose labels for local images not managed by Arcane Projects
+        containers: list[Any] = []
+        try:
+            containers = _extract_list(
+                self.request("GET", self._agent_path(aid, "containers"), use_cache=False),
+                ("containers", "items"),
+            )
+        except ArcaneAPIError:
+            containers = []
+
+        compose_dirs_by_dir: dict[str, set[str]] = {}
+        for cont in containers:
+            if not isinstance(cont, dict):
+                continue
+            c_img = str(cont.get("image") or cont.get("Image") or "").strip()
+            if not c_img:
+                continue
+            if local_image_names and not _match_image_name(c_img, local_image_names):
+                continue
+            if covered_local_names and _match_image_name(c_img, covered_local_names):
+                continue
+            labels = cont.get("labels") or cont.get("Labels") or {}
+            if not isinstance(labels, dict):
+                continue
+            raw_wd = labels.get("com.docker.compose.project.working_dir")
+            wd = validate_compose_working_dir(raw_wd)
+            if wd:
+                compose_dirs_by_dir.setdefault(wd, set()).add(c_img)
+
+        unmapped_compose_dirs: list[str] = []
+        if compose_dirs_by_dir:
+            target_dirs = sorted(compose_dirs_by_dir.keys())
+            if target_spec:
+                target_label = str(target_spec.get("display_name") or target_spec.get("canonical_id") or aid)
+                log(
+                    f"[Arcane] Found {len(target_dirs)} local Compose stack director{'y' if len(target_dirs) == 1 else 'ies'} "
+                    f"outside Arcane Projects on {target_label}: {', '.join(target_dirs)}"
+                )
+                script = build_local_compose_rebuild_script(target_dirs, no_cache=no_cache, pull=pull)
+                run_fn = executor if callable(executor) else execute_target_install_script
+                rc = run_fn(target_spec, script, log_fn=log, timeout=600)
+                if rc == 0:
+                    rebuilt_compose_dirs.extend(target_dirs)
+                    for wd in target_dirs:
+                        covered_local_names.update(compose_dirs_by_dir[wd])
+                else:
+                    msg = f"Remote Docker Compose rebuild on {target_label} exited with code {rc}."
+                    errors.append(msg)
+                    log(f"[Arcane] WARNING: {msg}")
+            else:
+                unmapped_compose_dirs = target_dirs
+                log(
+                    f"[Arcane] WARNING: Local image(s) belong to Compose director{'y' if len(target_dirs) == 1 else 'ies'} "
+                    f"{', '.join(target_dirs)}, which are outside Arcane Projects and this agent is not mapped to a Proxmox host/LXC/VM. "
+                    "Map this agent in Connection & Settings (or import the stack into Arcane Projects) so PorkMox can rebuild it automatically."
+                )
+
+        # Tier 3: Identify any remaining local images with no Compose build definition
+        unlinked_local: list[dict[str, Any]] = []
+        for item in local_images:
+            item_names = set(item.get("names") or []) | {str(item.get("name") or "")}
+            if any(_match_image_name(n, covered_local_names) for n in item_names if n):
+                continue
+            # Also mark covered if any Arcane project with build: succeeded and we didn't get image names from YAML
+            if rebuilt_projects and all(not p["images"] for p in buildable_projects):
+                continue
+            unlinked_local.append(item)
+
+        if unlinked_local:
+            names_preview = ", ".join(
+                f"{item['name']} ({item['cve_total']} CVEs)" if item.get("cve_total", 0) > 0 else str(item["name"])
+                for item in unlinked_local[:6]
+            )
+            log(
+                f"[Arcane] Note: {len(unlinked_local)} standalone local image(s) have no linked Compose build: project "
+                f"({names_preview}). Rebuild from their Dockerfile directory with: docker build --pull --no-cache -t <image> ."
+            )
+
+        rebuilt_total = len(rebuilt_projects) + len(rebuilt_compose_dirs)
+        if rebuilt_total > 0:
+            log(f"[Arcane] Running post-rebuild Trivy vulnerability scan on agent {aid}...")
+            try:
+                self.scan_agent_vulnerabilities(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
+            except ArcaneAPIError as scan_err:
+                log(f"[Arcane] Post-rebuild Trivy scan skipped: {scan_err}")
+
+        after_vuln = before_vuln
+        try:
+            after_vuln = summarize_vulnerabilities(
+                self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
+            )
+        except ArcaneAPIError:
+            pass
+
+        warning = False
+        if errors and rebuilt_total == 0:
+            warning = True
+            message = f"Failed to rebuild local images on agent {aid}: {errors[0]}"
+        elif rebuilt_total > 0:
+            parts = []
+            if rebuilt_projects:
+                parts.append(f"{len(rebuilt_projects)} Arcane project{'s' if len(rebuilt_projects) != 1 else ''}")
+            if rebuilt_compose_dirs:
+                parts.append(f"{len(rebuilt_compose_dirs)} Compose stack{'s' if len(rebuilt_compose_dirs) != 1 else ''}")
+            message = (
+                f"Rebuilt {' + '.join(parts)} with fresh base layers "
+                f"({before_vuln['total']} → {after_vuln['total']} total CVEs)."
+            )
+            if errors or unlinked_local:
+                warning = True
+                if unlinked_local:
+                    message += f" {len(unlinked_local)} standalone local image(s) still require manual docker build."
+        elif unmapped_compose_dirs:
+            warning = True
+            message = (
+                f"Detected local Compose stack(s) ({', '.join(unmapped_compose_dirs[:3])}), but this agent is not mapped "
+                "to a Proxmox target and the stack is not in Arcane Projects. Map the agent in Connection & Settings to enable automatic rebuilds."
+            )
+        elif unlinked_local:
+            warning = True
+            names_preview = ", ".join(str(item["name"]) for item in unlinked_local[:4])
+            message = (
+                f"Detected {len(unlinked_local)} standalone local image(s) ({names_preview}) with no Compose build: project. "
+                "Rebuild manually with 'docker build --pull --no-cache' from their Dockerfile directory."
+            )
+        else:
+            message = "No local (custom-built) Docker images or buildable Compose projects found on this agent."
+
+        return {
+            "agent_id": aid,
+            "status": "completed_with_warnings" if warning else "success",
+            "warning": warning,
+            "rebuilt_count": rebuilt_total,
+            "rebuilt_projects": rebuilt_projects,
+            "rebuilt_compose_dirs": rebuilt_compose_dirs,
+            "local_images_detected": len(local_images),
+            "unlinked_local_images": [str(item["name"]) for item in unlinked_local],
+            "before_cves": before_vuln["counts"],
+            "after_cves": after_vuln["counts"],
+            "cve_counts": after_vuln["counts"],
+            "worst_cve": after_vuln["worst"],
+            "message": message,
+        }
+
     def summarize_agent(self, agent_id: str, agent_meta: dict[str, Any] | None = None, *, force: bool = False) -> dict[str, Any]:
         """Collect read-only Phase 1 inventory, update summary, and CVE summary for one agent."""
         aid = validate_agent_id(agent_id)
@@ -2451,6 +3259,8 @@ class ArcaneClient:
         containers_sample: list[dict[str, str]] = []
         updates_available = 0
         vuln_summary = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "total": 0, "worst": "none"}
+        vuln_payload: Any = None
+        local_info = {"local_images": [], "local_images_total": 0, "local_images_vulnerable": 0, "local_images_high_plus": 0}
         errors: list[str] = []
         if health_err:
             errors.append(health_err)
@@ -2498,6 +3308,11 @@ class ArcaneClient:
             except ArcaneAPIError as error:
                 errors.append(str(error))
 
+            try:
+                local_info = self.inspect_agent_local_images(aid, vuln_payload=vuln_payload, use_cache=not force)
+            except ArcaneAPIError:
+                pass
+
         return {
             "agent_id": aid,
             "agent_name": agent_name,
@@ -2510,6 +3325,9 @@ class ArcaneClient:
             "worst_cve": vuln_summary["worst"],
             "cve_counts": vuln_summary["counts"],
             "cve_total": vuln_summary["total"],
+            "local_images_total": local_info["local_images_total"],
+            "local_images_vulnerable": local_info["local_images_vulnerable"],
+            "local_images": local_info["local_images"][:20],
             "deep_link": agent_deep_link(self.base_url, aid, self._resource_prefix),
             "checked_at": _utc_now_iso(),
             "error": errors[0] if errors else None,
@@ -2581,6 +3399,8 @@ class ArcaneClient:
         total_high = 0
         total_containers_running = 0
         total_containers = 0
+        total_local_images = 0
+        total_local_vulnerable = 0
         online_count = 0
         offline_count = 0
         attention_count = 0
@@ -2605,11 +3425,15 @@ class ArcaneClient:
             upd = int(snap.get("updates_available") or 0)
             crit = int((snap.get("cve_counts") or {}).get("critical", 0))
             high = int((snap.get("cve_counts") or {}).get("high", 0))
+            loc_tot = int(snap.get("local_images_total") or 0)
+            loc_vuln = int(snap.get("local_images_vulnerable") or 0)
             total_containers_running += c_run
             total_containers += c_tot
             total_updates += upd
             total_critical += crit
             total_high += high
+            total_local_images += loc_tot
+            total_local_vulnerable += loc_vuln
             if (not is_online) or upd > 0 or crit > 0 or high > 0 or snap.get("error"):
                 attention_count += 1
 
@@ -2650,6 +3474,8 @@ class ArcaneClient:
                 "updates_available": total_updates,
                 "critical_cves": total_critical,
                 "high_cves": total_high,
+                "local_images_total": total_local_images,
+                "local_images_vulnerable": total_local_vulnerable,
                 "needs_attention": attention_count,
             },
         }
@@ -3269,8 +4095,8 @@ def execute_target_install_script(
     return int(proc.returncode)
 
 
-ARCANE_JOB_ID_RE = re.compile(r"^arcane-(?:check|update|scan|patch|enroll)-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$")
-ARCANE_JOB_ACTIONS = frozenset({"check", "update", "scan", "patch"})
+ARCANE_JOB_ID_RE = re.compile(r"^arcane-(?:check|update|scan|patch|rebuild|enroll)-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$")
+ARCANE_JOB_ACTIONS = frozenset({"check", "update", "scan", "patch", "rebuild"})
 MAX_STORED_ARCANE_JOBS = 50
 
 
@@ -3358,9 +4184,13 @@ class ArcaneJobManager:
         initiator: str = "webui",
         project_backup: str | bool = "auto",
         bypass_security_gate: bool = False,
+        no_cache: bool = True,
+        pull: bool = True,
+        target_specs_by_agent: dict[str, dict[str, Any]] | None = None,
         status_file: Path | str | None = None,
         agent_names: dict[str, str] | None = None,
         client_factory=None,
+        executor=None,
     ) -> dict[str, Any]:
         clean_action = str(action or "").strip().lower()
         if clean_action not in ARCANE_JOB_ACTIONS:
@@ -3419,6 +4249,7 @@ class ArcaneJobManager:
             "update": "Updating Docker containers",
             "scan": "Scanning Docker images (Trivy)",
             "patch": "Patching Docker CVEs (Copacetic)",
+            "rebuild": "Rebuilding local Docker images",
         }
         job_meta: dict[str, Any] = {
             "id": job_id,
@@ -3474,8 +4305,10 @@ class ArcaneJobManager:
             failed = 0
             total_updates_found = 0
             total_patched = 0
+            total_rebuilt = 0
             total_crit = 0
             total_high = 0
+            specs_map = dict(target_specs_by_agent or {})
             error_samples: list[str] = []
             warning_samples: list[str] = []
             try:
@@ -3653,6 +4486,44 @@ class ArcaneJobManager:
                             else:
                                 succeeded += 1
 
+                        elif clean_action == "rebuild":
+                            reb_res = client.rebuild_local_images(
+                                aid,
+                                no_cache=bool(no_cache),
+                                pull=bool(pull),
+                                project_backup=do_backup,
+                                target_spec=specs_map.get(aid),
+                                initiator=initiator,
+                                job_unit=job_id,
+                                log_fn=lambda m: self._append_log(job_id, m),
+                                executor=executor,
+                            )
+                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            cves = reb_res.get("cve_counts") or snap.get("cve_counts") or {}
+                            total_rebuilt += int(reb_res.get("rebuilt_count") or 0)
+                            total_crit += int(cves.get("critical", 0))
+                            total_high += int(cves.get("high", 0))
+                            if mapped_tid and status_file:
+                                record_docker_status(status_file, mapped_tid, snap)
+                            is_warn = bool(reb_res.get("warning"))
+                            self._append_log(job_id, f"[{'WARN' if is_warn else 'OK'}] {label}: {reb_res['message']}")
+                            job_meta["results"][aid] = {
+                                "agent_id": aid,
+                                "agent_name": label,
+                                "status": "completed_with_warnings" if is_warn else "completed",
+                                "rebuilt_count": reb_res.get("rebuilt_count", 0),
+                                "rebuilt_projects": reb_res.get("rebuilt_projects", []),
+                                "rebuilt_compose_dirs": reb_res.get("rebuilt_compose_dirs", []),
+                                "unlinked_local_images": reb_res.get("unlinked_local_images", []),
+                                "cve_counts": cves,
+                                "message": reb_res["message"],
+                            }
+                            if is_warn:
+                                warned += 1
+                                warning_samples.append(f"{label}: {reb_res['message']}")
+                            else:
+                                succeeded += 1
+
                     except Exception as error:
                         failed += 1
                         err_text = str(error) or "Unknown Arcane error"
@@ -3700,6 +4571,11 @@ class ArcaneJobManager:
                         summary_msg = f"Scanned {total}/{total} agent{'s' if total != 1 else ''} · {total_crit} Critical, {total_high} High CVEs."
                     elif clean_action == "patch":
                         summary_msg = f"Patched {total}/{total} agent{'s' if total != 1 else ''} ({total_patched} image{'s' if total_patched != 1 else ''} patched)."
+                    elif clean_action == "rebuild":
+                        summary_msg = (
+                            f"Rebuilt local images across {total}/{total} agent{'s' if total != 1 else ''} "
+                            f"({total_rebuilt} project{'s' if total_rebuilt != 1 else ''}/stack{'s' if total_rebuilt != 1 else ''} rebuilt)."
+                        )
                     else:
                         summary_msg = f"Updated {total}/{total} agent{'s' if total != 1 else ''} via Arcane."
 
