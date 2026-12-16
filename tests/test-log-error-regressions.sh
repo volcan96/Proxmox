@@ -75,7 +75,7 @@ HARNESS
 bash "$WORK_DIR/test-dpkg-xtrace.sh" "$WORK_DIR/dpkg-repair.sh" "$WORK_DIR"
 echo 'dpkg repair under set -x: PASS'
 
-# 3. APT refresh clock-skew retry (Max-FutureTime=900) and extended lock retry (>3 attempts)
+# 3. APT refresh clock-skew retry (Check-Date=false / Max-FutureTime=604800) and extended lock retry (>3 attempts)
 mkdir -p "$WORK_DIR/fake-bin"
 cat > "$WORK_DIR/fake-bin/sleep" <<'SH'
 #!/usr/bin/env bash
@@ -95,10 +95,10 @@ printf '%s\n' "$n" > "$count_file"
 printf '%s\n' "$*" >> "$APT_ARGS_LOG"
 case "${APT_SCENARIO:-ok}" in
   clock_skew)
-    if [[ "$*" == *"Acquire::Max-FutureTime=900"* ]]; then
+    if [[ "$*" == *"Acquire::Check-Date=false"* && "$*" == *"Acquire::Max-FutureTime=604800"* ]]; then
       exit 0
     fi
-    printf 'E: Release file for http://archive.ubuntu.com/ubuntu/dists/noble-updates/InRelease is not valid yet (invalid for another 2min 15s). Updates for this repository will not be applied.\n' >&2
+    printf 'E: Release file for http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease is not valid yet (invalid for another 7h 11min 41s). Updates for this repository will not be applied.\n' >&2
     exit 100
     ;;
   lock_contention)
@@ -134,7 +134,8 @@ chmod 755 "$WORK_DIR/apt-count.sh"
   export APT_SCENARIO=clock_skew APT_STATE_FILE="$WORK_DIR/c1" APT_ARGS_LOG="$WORK_DIR/a1"
   : > "$APT_ARGS_LOG"
   REFRESH_APT_PACKAGE_LISTS
-  grep -Fq 'Acquire::Max-FutureTime=900' "$APT_ARGS_LOG"
+  grep -Fq 'Acquire::Check-Date=false' "$APT_ARGS_LOG"
+  grep -Fq 'Acquire::Max-FutureTime=604800' "$APT_ARGS_LOG"
   [[ "$(cat "$APT_STATE_FILE")" -eq 2 ]]
 
   # Local REFRESH_APT_PACKAGE_LISTS lock contention recovery (5 attempts > old limit of 3)
@@ -149,7 +150,8 @@ chmod 755 "$WORK_DIR/apt-count.sh"
   : > "$APT_ARGS_LOG"
   out=$(bash -c "$remote_cmd")
   [[ "$out" == 'APT_COUNTS|0|0|0|true' ]]
-  grep -Fq 'Acquire::Max-FutureTime=900' "$APT_ARGS_LOG"
+  grep -Fq 'Acquire::Check-Date=false' "$APT_ARGS_LOG"
+  grep -Fq 'Acquire::Max-FutureTime=604800' "$APT_ARGS_LOG"
 
   # Remote APT_COUNT_REMOTE_COMMAND lock contention recovery (5 attempts)
   export APT_SCENARIO=lock_contention APT_STATE_FILE="$WORK_DIR/c4" APT_ARGS_LOG="$WORK_DIR/a4"

@@ -161,7 +161,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lxc_res.returncode == 0, lxc_res.stderr + lxc_res.stdout
     pct_recorded = pct_log.read_text(encoding="utf-8")
     assert "pct-exec 104:" in pct_recorded
-    assert "Acquire::Max-FutureTime=900" in pct_recorded
+    assert "Acquire::Check-Date=false" in pct_recorded
+    assert "Acquire::Max-FutureTime=604800" in pct_recorded
     assert "DPkg::Lock::Timeout=60" in pct_recorded
 
     # 5d. Verify clear-apt-locks refuses to remove actively locked files

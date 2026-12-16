@@ -1622,6 +1622,89 @@ def test_rebuild_local_images_and_allowlist():
         srv.server_close()
 
 
+def test_patch_classification_compose_paths_and_fuzzy_mapping():
+    # 1. Typo-tolerant mapping suggestion matches docker-huggin -> docker-huginn / huginn
+    suggestions = arcane.suggest_agent_mappings(
+        [{"id": "agent-huggin", "name": "docker-huggin", "hostname": "docker-huggin", "status": "online"}],
+        proxmox_resources=[
+            {"type": "lxc", "vmid": 141, "name": "docker-huginn", "node": "pve1"},
+            {"type": "lxc", "vmid": 142, "name": "postgres", "node": "pve1"},
+        ],
+    )
+    assert len(suggestions) == 1
+    assert suggestions[0]["suggested_target_id"] == "141"
+    assert suggestions[0]["confidence"] >= 80
+
+    # 2. Compose rebuild script checks Debian /usr/lib and /root plugin paths and gives actionable install hint
+    script = arcane.build_local_compose_rebuild_script(["/opt/stacks/demo"])
+    assert "/usr/lib/docker/cli-plugins/docker-compose" in script
+    assert "/root/.docker/cli-plugins/docker-compose" in script
+    assert "docker-compose-plugin" in script
+
+    # 3. patch_agent_vulnerabilities does not emit false Copacetic [WARN] on locally built or no-fixable-CVE images,
+    #    but DOES still warn on real Copacetic/containerd errors.
+    client = arcane.ArcaneClient("http://127.0.0.1:9", "arc_test_key_1234567890", verify_tls=True, cache_ttl=10)
+    client.list_agents = lambda force=False: [{"id": "agent-local", "name": "dockge", "status": "online"}]
+    client.fetch_agent_vulnerabilities = lambda aid, **kw: {
+        "summaries": [
+            {"imageId": "sha256:aaa111", "summary": {"critical": 0, "high": 1, "medium": 0, "low": 0}},
+        ]
+    }
+    client.scan_agent_vulnerabilities = lambda aid, **kw: {"bulk": True}
+
+    def fake_request_local(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/vulnerabilities/patch"):
+            if "/images/" in path:
+                raise arcane.ArcaneAPIError(
+                    "locally built image has no registry source to patch from; rebuild it to update its packages",
+                    code="ARCANE_HTTP_ERROR",
+                    status_code=400,
+                )
+            raise arcane.ArcaneAPIError("not found", code="ARCANE_HTTP_ERROR", status_code=404)
+        if method == "POST" and path.endswith("/patch"):
+            raise arcane.ArcaneAPIError(
+                "locally built image has no registry source to patch from; rebuild it to update its packages",
+                code="ARCANE_HTTP_ERROR",
+                status_code=400,
+            )
+        if method == "GET" and path.endswith("/images"):
+            return {
+                "images": [
+                    {"id": "sha256:aaa111", "repoTags": ["custom-dockge:latest"]},
+                    {"id": "sha256:bbb222", "repoTags": ["local-only:latest"], "repoDigests": []},
+                ]
+            }
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_request_local
+    res_local = client.patch_agent_vulnerabilities("agent-local", initiator="admin")
+    assert res_local["warning"] is False, f"Unexpected false warning: {res_local}"
+    assert res_local["status"] == "success"
+    assert "custom-dockge:latest" in res_local["local_skipped_images"]
+    assert "Rebuild Local Images" in res_local["message"]
+    assert "Ensure Copacetic patching" not in res_local["message"]
+
+    # Real Copacetic / containerd failure must still warn!
+    def fake_request_real_err(method, path, body=None, **kw):
+        if method == "POST" and "/images/" not in path and path.endswith("/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError("not found", code="ARCANE_HTTP_ERROR", status_code=404)
+        if method == "POST" and "/images/" in path:
+            raise arcane.ArcaneAPIError(
+                "copacetic requires containerd image store enabled",
+                code="ARCANE_HTTP_ERROR",
+                status_code=500,
+            )
+        if method == "GET" and path.endswith("/images"):
+            return {"images": [{"id": "sha256:aaa111", "repoTags": ["nginx:latest"], "repoDigests": ["nginx@sha256:1"]}]}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_request_real_err
+    res_err = client.patch_agent_vulnerabilities("agent-local", initiator="admin")
+    assert res_err["warning"] is True
+    assert res_err["status"] == "completed_with_warnings"
+    assert "containerd image store" in res_err["message"]
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -1635,4 +1718,5 @@ if __name__ == "__main__":
     test_remove_offline_arcane_agent()
     test_security_gate_guidance_and_bypass()
     test_rebuild_local_images_and_allowlist()
+    test_patch_classification_compose_paths_and_fuzzy_mapping()
     print("OK: all Arcane integration tests passed")

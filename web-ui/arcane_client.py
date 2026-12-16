@@ -13,6 +13,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import difflib
 from http.client import HTTPException
 import json
 import os
@@ -1004,14 +1005,20 @@ def build_local_compose_rebuild_script(
         "  COMPOSE_ARR=(docker-compose)",
         "elif [ -x /usr/libexec/docker/cli-plugins/docker-compose ]; then",
         "  COMPOSE_ARR=(/usr/libexec/docker/cli-plugins/docker-compose)",
+        "elif [ -x /usr/lib/docker/cli-plugins/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/lib/docker/cli-plugins/docker-compose)",
         "elif [ -x /usr/local/lib/docker/cli-plugins/docker-compose ]; then",
         "  COMPOSE_ARR=(/usr/local/lib/docker/cli-plugins/docker-compose)",
+        "elif [ -x /root/.docker/cli-plugins/docker-compose ]; then",
+        "  COMPOSE_ARR=(/root/.docker/cli-plugins/docker-compose)",
+        'elif [ -n "${HOME:-}" ] && [ -x "${HOME}/.docker/cli-plugins/docker-compose" ]; then',
+        '  COMPOSE_ARR=("${HOME}/.docker/cli-plugins/docker-compose")',
         "elif [ -x /usr/local/bin/docker-compose ]; then",
         "  COMPOSE_ARR=(/usr/local/bin/docker-compose)",
         "elif [ -x /usr/bin/docker-compose ]; then",
         "  COMPOSE_ARR=(/usr/bin/docker-compose)",
         "else",
-        '  echo "[PorkMox Rebuild] ERROR: docker compose is not installed on this host." >&2',
+        '  echo "[PorkMox Rebuild] ERROR: docker compose is not installed on this host (install with: apt-get install -y docker-compose-plugin)." >&2',
         "  exit 2",
         "fi",
         'for idx in "${!BUILDABLE_DIRS[@]}"; do',
@@ -1240,6 +1247,12 @@ def suggest_agent_mappings(
     def norm(value: str) -> str:
         return re.sub(r"[^a-z0-9]+", "", value.lower())
 
+    def strip_common_prefix(value: str) -> str:
+        for prefix in ("docker", "lxc", "pve", "vm"):
+            if value.startswith(prefix) and len(value) - len(prefix) >= 3:
+                return value[len(prefix):]
+        return value
+
     suggestions = []
     for agent in agents:
         if not isinstance(agent, dict):
@@ -1253,6 +1266,7 @@ def suggest_agent_mappings(
             if agent.get(field)
         ]
         agent_norms = {norm(n.split(".", 1)[0]) for n in agent_names if norm(n)}
+        agent_cores = {strip_common_prefix(an) for an in agent_norms if an}
         best_match = None
         best_score = 0
         for cand in candidates:
@@ -1260,11 +1274,24 @@ def suggest_agent_mappings(
             cnorm = norm(cname.split(".", 1)[0])
             if not cnorm:
                 continue
+            ccore = strip_common_prefix(cnorm)
             score = 0
             if cnorm in agent_norms:
                 score = 100
+            elif ccore in agent_cores and len(ccore) >= 4:
+                score = 90
             elif any(cnorm in an or an in cnorm for an in agent_norms if len(an) >= 3 and len(cnorm) >= 3):
-                score = 70
+                score = 75
+            else:
+                best_ratio = 0.0
+                for an in agent_norms:
+                    if len(an) >= 4 and len(cnorm) >= 4:
+                        best_ratio = max(best_ratio, difflib.SequenceMatcher(None, an, cnorm).ratio())
+                for ac in agent_cores:
+                    if len(ac) >= 4 and len(ccore) >= 4:
+                        best_ratio = max(best_ratio, difflib.SequenceMatcher(None, ac, ccore).ratio())
+                if best_ratio >= 0.80:
+                    score = int(round(best_ratio * 88))
             if score > best_score:
                 best_score = score
                 best_match = cand
@@ -2668,6 +2695,8 @@ class ArcaneClient:
 
         patched = 0
         skipped = 0
+        local_skipped: list[str] = []
+        clean_skipped = 0
         errors: list[str] = []
         bulk_patched = False
 
@@ -2688,9 +2717,32 @@ class ArcaneClient:
             if error.status_code not in (400, 404, 405, 422):
                 errors.append(str(error))
 
-        # 2. Fallback to per-image patch endpoints for vulnerable images
+        # 2. Fallback to per-image patch endpoints for vulnerable registry images
         if not bulk_patched:
-            target_image_ids: list[str] = []
+            images: list[dict[str, Any]] = []
+            try:
+                raw_imgs = _extract_list(
+                    self.request("GET", self._agent_path(aid, "images"), use_cache=False),
+                    ("images", "items"),
+                )
+                images = [img for img in raw_imgs if isinstance(img, dict)]
+            except ArcaneAPIError:
+                images = []
+
+            image_meta: dict[str, dict[str, Any]] = {}
+            for img in images:
+                iid = str(img.get("id") or img.get("imageId") or "").strip()
+                if not iid:
+                    continue
+                tags = [str(t) for t in (img.get("repoTags") or []) if isinstance(t, str) and t and t != "<none>:<none>"]
+                label = tags[0] if tags else (str(img.get("repo") or "").strip() or iid[:28])
+                image_meta[iid] = {
+                    "label": label,
+                    "is_local": _is_local_image(img),
+                    "is_dangling": not tags and not str(img.get("repo") or "").strip(),
+                }
+
+            vuln_image_ids: list[str] = []
             seen_ids: set[str] = set()
             for entry in _extract_list(raw_vuln_payload, ("summaries", "images", "vulnerabilities", "items", "results")):
                 if not isinstance(entry, dict):
@@ -2698,28 +2750,31 @@ class ArcaneClient:
                 img_id = str(entry.get("imageId") or entry.get("id") or "").strip()
                 if not img_id or img_id in seen_ids or not PROJECT_OR_IMAGE_ID_RE.fullmatch(img_id):
                     continue
-                sev_total = sum(
-                    _parse_int(entry.get(k) or entry.get(f"{k}Count") or entry.get(f"{k}_count"), 0)
-                    for k in ("critical", "high", "medium", "low")
-                )
+                sev_total = summarize_vulnerabilities(entry)["total"]
                 if sev_total > 0:
+                    seen_ids.add(img_id)
+                    vuln_image_ids.append(img_id)
+
+            target_image_ids = list(vuln_image_ids)
+            if not target_image_ids:
+                for img in images[:30]:
+                    img_id = str(img.get("id") or img.get("imageId") or "").strip()
+                    if not img_id or img_id in seen_ids or not PROJECT_OR_IMAGE_ID_RE.fullmatch(img_id):
+                        continue
+                    meta = image_meta.get(img_id, {})
+                    if meta.get("is_dangling"):
+                        continue
                     seen_ids.add(img_id)
                     target_image_ids.append(img_id)
 
-            if not target_image_ids:
-                images = _extract_list(
-                    self.request("GET", self._agent_path(aid, "images"), use_cache=False),
-                    ("images", "items"),
-                )
-                for img in images[:30]:
-                    if not isinstance(img, dict):
-                        continue
-                    img_id = str(img.get("id") or img.get("imageId") or "").strip()
-                    if img_id and img_id not in seen_ids and PROJECT_OR_IMAGE_ID_RE.fullmatch(img_id):
-                        seen_ids.add(img_id)
-                        target_image_ids.append(img_id)
-
             for img_id in target_image_ids[:30]:
+                meta = image_meta.get(img_id, {})
+                img_label = str(meta.get("label") or img_id[:28])
+                if meta.get("is_local"):
+                    skipped += 1
+                    if img_label not in local_skipped:
+                        local_skipped.append(img_label)
+                    continue
                 encoded_id = quote(img_id, safe=":")
                 img_patched = False
                 last_img_err = ""
@@ -2734,7 +2789,7 @@ class ArcaneClient:
                         )
                         img_patched = True
                         patched += 1
-                        log(f"[Arcane] Patched image {img_id[:28]} on agent {aid}.")
+                        log(f"[Arcane] Patched image {img_label} on agent {aid}.")
                         break
                     except ArcaneAPIError as error:
                         if error.code == "ARCANE_AUTH_FAILED":
@@ -2742,7 +2797,29 @@ class ArcaneClient:
                         last_img_err = str(error)
                 if not img_patched:
                     skipped += 1
-                    if last_img_err and last_img_err not in errors:
+                    low_err = last_img_err.lower()
+                    if any(tok in low_err for tok in (
+                        "locally built",
+                        "no registry source",
+                        "rebuild it to update",
+                        "local image",
+                    )):
+                        if img_label not in local_skipped:
+                            local_skipped.append(img_label)
+                    elif any(tok in low_err for tok in (
+                        "no fixable",
+                        "no vulnerabilities",
+                        "nothing to patch",
+                        "already patched",
+                        "up to date",
+                        "no patches",
+                        "not supported",
+                        "unsupported",
+                        "no os packages",
+                        "no package manager",
+                    )):
+                        clean_skipped += 1
+                    elif last_img_err and last_img_err not in errors:
                         errors.append(last_img_err)
 
         # 3. Re-scan and refresh CVE summary after patching
@@ -2761,6 +2838,11 @@ class ArcaneClient:
             pass
 
         warning = False
+        cve_suffix = (
+            f" ({before_vuln['total']} → {after_vuln['total']} total CVEs)"
+            if (before_vuln["total"] > 0 or after_vuln["total"] > 0)
+            else ""
+        )
         if not bulk_patched and patched == 0 and errors:
             warning = True
             message = (
@@ -2768,15 +2850,30 @@ class ArcaneClient:
                 "(Ensure Copacetic patching and containerd image store are enabled on this Arcane agent, "
                 "or run Update Docker to pull newer upstream images.)"
             )
-        elif bulk_patched:
+        elif not bulk_patched and patched == 0 and local_skipped:
+            sample = ", ".join(local_skipped[:3]) + ("…" if len(local_skipped) > 3 else "")
             message = (
-                f"Arcane CVE patch completed ({before_vuln['total']} → {after_vuln['total']} total CVEs)."
+                f"No registry-patchable images found (skipped {len(local_skipped)} local/untracked image(s): {sample}; "
+                "use Rebuild Local Images or Update Docker to refresh them)."
             )
+        elif not bulk_patched and patched == 0:
+            message = (
+                f"No patchable OS CVEs found"
+                + (f" (checked {skipped} image(s))" if skipped else "")
+                + f"{cve_suffix}."
+            )
+        elif bulk_patched:
+            message = f"Arcane CVE patch completed{cve_suffix}."
         else:
+            local_note = (
+                f"; {len(local_skipped)} local/untracked image(s) skipped (use Rebuild Local Images)"
+                if local_skipped
+                else ""
+            )
             message = (
                 f"Patched {patched} image(s)"
                 + (f", skipped {skipped}" if skipped else "")
-                + f" ({before_vuln['total']} → {after_vuln['total']} total CVEs)."
+                + f"{cve_suffix}{local_note}."
             )
 
         return {
@@ -2786,6 +2883,8 @@ class ArcaneClient:
             "patched_images": patched,
             "bulk_patched": bulk_patched,
             "skipped_images": skipped,
+            "local_skipped_images": local_skipped,
+            "clean_skipped_images": clean_skipped,
             "before_cves": before_vuln["counts"],
             "after_cves": after_vuln["counts"],
             "cve_counts": after_vuln["counts"],

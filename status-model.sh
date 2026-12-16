@@ -368,7 +368,7 @@ print(json.dumps(metadata, separators=(",", ":")))
 PY
     ) || _sm_rc=$?
     if [[ "$_sm_rc" -ne 0 ]]; then
-      [[ "$_sm_had_xtrace" == true ]] && set -x
+      if [[ "$_sm_had_xtrace" == true ]]; then set -x; fi
       return "$_sm_rc"
     fi
   fi
@@ -396,7 +396,7 @@ PY
   if [[ "$_sm_rc" -eq 0 ]]; then
     printf '\n' >> "$STATUS_MODEL_RECORD_FILE" || _sm_rc=$?
   fi
-  [[ "$_sm_had_xtrace" == true ]] && set -x
+  if [[ "$_sm_had_xtrace" == true ]]; then set -x; fi
   return "$_sm_rc"
 }
 

@@ -78,7 +78,7 @@ REFRESH_APT_PACKAGE_LISTS() {
     refresh_rc=0
     refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
       env DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 "${extra_opts[@]}" 2>&1) || refresh_rc=$?
-    [[ "$_apt_had_xtrace" == true ]] && set -x
+    if [[ "$_apt_had_xtrace" == true ]]; then set -x; fi
     if [[ "$refresh_rc" -eq 0 ]]; then
       [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
         printf '%s\n' "$refresh_output"
@@ -88,7 +88,7 @@ REFRESH_APT_PACKAGE_LISTS() {
       *"is not valid yet"*)
         if [[ "$clock_retried" -eq 0 ]]; then
           clock_retried=1
-          extra_opts=(-o Acquire::Max-FutureTime=900)
+          extra_opts=(-o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800)
           continue
         fi
         ;;
@@ -120,7 +120,7 @@ REFRESH_APT_PACKAGE_LISTS() {
             -o "Dir::State::lists=$tmp_lists" \
             -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= \
             $sandbox_opt "${extra_opts[@]}" 2>&1) || refresh_rc=$?
-          [[ "$_apt_had_xtrace" == true ]] && set -x
+          if [[ "$_apt_had_xtrace" == true ]]; then set -x; fi
           if [[ "$refresh_rc" -eq 0 ]]; then
             UU_APT_LISTS_DIR="$tmp_lists"
             [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
@@ -205,7 +205,7 @@ PARSE_PACKAGE_DETAILS() {
     PACKAGE_DETAILS_JSON='[]'
   fi
   if [[ -z "$encoded" ]]; then
-    [[ "$_pd_had_xtrace" == true ]] && set -x
+    if [[ "$_pd_had_xtrace" == true ]]; then set -x; fi
     return 0
   fi
   normalized=$(printf '%s' "$encoded" | python3 -c '
@@ -232,12 +232,12 @@ try:
 except (ValueError, TypeError, UnicodeError, json.JSONDecodeError, base64.binascii.Error):
     raise SystemExit(1)
 ' "$total" 2>/dev/null) || {
-    [[ "$_pd_had_xtrace" == true ]] && set -x
+    if [[ "$_pd_had_xtrace" == true ]]; then set -x; fi
     return 0
   }
   # shellcheck disable=SC2034  # consumed by the caller after parsing
   PACKAGE_DETAILS_JSON="$normalized"
-  [[ "$_pd_had_xtrace" == true ]] && set -x
+  if [[ "$_pd_had_xtrace" == true ]]; then set -x; fi
 }
 
 APT_COUNT_REMOTE_COMMAND() {
@@ -262,25 +262,25 @@ APT_COUNT_REMOTE_COMMAND() {
     # directory for this read-only check so live update counts still succeed
     # without interfering with the concurrent apt process.
     # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-    refresh_command='_uu_la=1; _uu_da=1; _uu_clk=0; _uu_extra=""; _uu_tmp_lists=""; UU_APT_LISTS_DIR=""; trap '\''[ -n "${_uu_tmp_lists:-}" ] && rm -rf -- "$_uu_tmp_lists"'\'' EXIT; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"is not valid yet"*) if [ "$_uu_clk" -eq 0 ]; then _uu_clk=1; _uu_extra="-o Acquire::Max-FutureTime=900"; continue; fi ;; *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*) if [ "$_uu_la" -lt 6 ]; then _uu_la=$((_uu_la + 1)); sleep 5; continue; fi; _uu_tmp_lists=$(mktemp -d "${TMPDIR:-/tmp}/uu-apt-lists.XXXXXX" 2>/dev/null || true); if [ -n "$_uu_tmp_lists" ]; then chmod 0755 "$_uu_tmp_lists" 2>/dev/null || true; mkdir -p "$_uu_tmp_lists/partial" 2>/dev/null || true; chmod 0777 "$_uu_tmp_lists/partial" 2>/dev/null || true; if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o Dir::State::lists="$_uu_tmp_lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o APT::Sandbox::User=root $_uu_extra 2>&1); else _uu_out=$(sudo -n apt-get update -y -o Dir::State::lists="$_uu_tmp_lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= $_uu_extra 2>&1); fi; _uu_rc=$?; if [ "$_uu_rc" -eq 0 ]; then UU_APT_LISTS_DIR="$_uu_tmp_lists"; export UU_APT_LISTS_DIR; break; fi; rm -rf -- "$_uu_tmp_lists" 2>/dev/null || true; _uu_tmp_lists=""; fi ;; *"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_da" -lt 3 ]; then _uu_da=$((_uu_da + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
+    refresh_command='_uu_la=1; _uu_da=1; _uu_clk=0; _uu_extra=""; _uu_tmp_lists=""; UU_APT_LISTS_DIR=""; trap '\''[ -n "${_uu_tmp_lists:-}" ] && rm -rf -- "$_uu_tmp_lists"'\'' EXIT; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"is not valid yet"*) if [ "$_uu_clk" -eq 0 ]; then _uu_clk=1; _uu_extra="-o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"; continue; fi ;; *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*) if [ "$_uu_la" -lt 6 ]; then _uu_la=$((_uu_la + 1)); sleep 5; continue; fi; _uu_tmp_lists=$(mktemp -d "${TMPDIR:-/tmp}/uu-apt-lists.XXXXXX" 2>/dev/null || true); if [ -n "$_uu_tmp_lists" ]; then chmod 0755 "$_uu_tmp_lists" 2>/dev/null || true; mkdir -p "$_uu_tmp_lists/partial" 2>/dev/null || true; chmod 0777 "$_uu_tmp_lists/partial" 2>/dev/null || true; if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o Dir::State::lists="$_uu_tmp_lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o APT::Sandbox::User=root $_uu_extra 2>&1); else _uu_out=$(sudo -n apt-get update -y -o Dir::State::lists="$_uu_tmp_lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= $_uu_extra 2>&1); fi; _uu_rc=$?; if [ "$_uu_rc" -eq 0 ]; then UU_APT_LISTS_DIR="$_uu_tmp_lists"; export UU_APT_LISTS_DIR; break; fi; rm -rf -- "$_uu_tmp_lists" 2>/dev/null || true; _uu_tmp_lists=""; fi ;; *"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_da" -lt 3 ]; then _uu_da=$((_uu_da + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
   fi
   if [[ ! -f "$shell_script" ]]; then
     if ! python_encoded=$(base64 -w0 "$python_script"); then
-      [[ "$_apt_cmd_had_xtrace" == true ]] && set -x
+      if [[ "$_apt_cmd_had_xtrace" == true ]]; then set -x; fi
       return 1
     fi
     printf '%s && UU_APT_LISTS_DIR="${UU_APT_LISTS_DIR:-}" UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' python3 -c %q' \
       "$refresh_command" "import base64;exec(base64.b64decode('$python_encoded'))"
-    [[ "$_apt_cmd_had_xtrace" == true ]] && set -x
+    if [[ "$_apt_cmd_had_xtrace" == true ]]; then set -x; fi
     return 0
   fi
   if ! shell_encoded=$(base64 -w0 "$shell_script") || ! python_encoded=$(base64 -w0 "$python_script"); then
-    [[ "$_apt_cmd_had_xtrace" == true ]] && set -x
+    if [[ "$_apt_cmd_had_xtrace" == true ]]; then set -x; fi
     return 1
   fi
   printf '%s && printf %%s %q | base64 -d | UU_APT_LISTS_DIR="${UU_APT_LISTS_DIR:-}" UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' APT_COUNT_PYTHON_B64=%q sh -s' \
     "$refresh_command" "$shell_encoded" "$python_encoded"
-  [[ "$_apt_cmd_had_xtrace" == true ]] && set -x
+  if [[ "$_apt_cmd_had_xtrace" == true ]]; then set -x; fi
 }
 
 READ_RPM_UPDATE_COUNTS() {
@@ -324,11 +324,11 @@ RPM_COUNT_REMOTE_COMMAND() {
   local script="${RPM_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/rpm-count.py}"
   local encoded
   if ! encoded=$(base64 -w0 "$script"); then
-    [[ "$_rpm_cmd_had_xtrace" == true ]] && set -x
+    if [[ "$_rpm_cmd_had_xtrace" == true ]]; then set -x; fi
     return 1
   fi
   printf 'python3 -c %q' "import base64;exec(base64.b64decode('$encoded'))"
-  [[ "$_rpm_cmd_had_xtrace" == true ]] && set -x
+  if [[ "$_rpm_cmd_had_xtrace" == true ]]; then set -x; fi
 }
 
 PARSE_PACKAGE_UPDATE_COUNTS() {
@@ -360,11 +360,11 @@ PACKAGE_COUNT_REMOTE_COMMAND() {
   local manager="$1" script="${PACKAGE_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/package-count.sh}"
   local encoded
   if ! encoded=$(base64 -w0 "$script"); then
-    [[ "$_pkg_cmd_had_xtrace" == true ]] && set -x
+    if [[ "$_pkg_cmd_had_xtrace" == true ]]; then set -x; fi
     return 1
   fi
   printf 'printf %%s %q | base64 -d | sh -s -- %q' "$encoded" "$manager"
-  [[ "$_pkg_cmd_had_xtrace" == true ]] && set -x
+  if [[ "$_pkg_cmd_had_xtrace" == true ]]; then set -x; fi
 }
 
 CLASSIFY_SSH_EXIT() {

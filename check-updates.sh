@@ -47,7 +47,7 @@ else
       refresh_rc=0
       refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
         env DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 "${extra_opts[@]}" 2>&1) || refresh_rc=$?
-      [[ "$_apt_had_xtrace" == true ]] && set -x
+      if [[ "$_apt_had_xtrace" == true ]]; then set -x; fi
       if [[ "$refresh_rc" -eq 0 ]]; then
         [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
         return 0
@@ -56,7 +56,7 @@ else
         *"is not valid yet"*)
           if [[ "$clock_retried" -eq 0 ]]; then
             clock_retried=1
-            extra_opts=(-o Acquire::Max-FutureTime=900)
+            extra_opts=(-o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800)
             continue
           fi
           ;;
@@ -85,7 +85,7 @@ else
               -o "Dir::State::lists=$tmp_lists" \
               -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= \
               $sandbox_opt "${extra_opts[@]}" 2>&1) || refresh_rc=$?
-            [[ "$_apt_had_xtrace" == true ]] && set -x
+            if [[ "$_apt_had_xtrace" == true ]]; then set -x; fi
             if [[ "$refresh_rc" -eq 0 ]]; then
               UU_APT_LISTS_DIR="$tmp_lists"
               [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
@@ -2225,7 +2225,7 @@ CHECK_VM () {
   else
     ssh_error=$(RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "true" 2>&1) || ssh_probe_rc=$?
   fi
-  [[ "$_ssh_had_xtrace" == true ]] && set -x
+  if [[ "$_ssh_had_xtrace" == true ]]; then set -x; fi
   if [[ "$ssh_probe_rc" -ne 0 ]]; then
     ssh_error=$(printf '%s' "$ssh_error" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-300)
     # SSH_TRANSPORT remains the classification for the first failed leg;

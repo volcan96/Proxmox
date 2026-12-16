@@ -847,7 +847,7 @@ DPKG_REPAIR_PREPARE() {
   fi
   audit_rc=0
   audit_output=$("$runner" audit "$@" 2>&1) || audit_rc=$?
-  [[ "$_dpkg_had_xtrace" == true ]] && set -x
+  if [[ "$_dpkg_had_xtrace" == true ]]; then set -x; fi
   if [[ "$audit_rc" -ne 0 ]]; then
     # An unavailable read-only probe is not proof of a broken dpkg state.
     # Leave the normal APT error handling in charge and never repair blindly.
@@ -875,7 +875,7 @@ DPKG_REPAIR_PREPARE() {
   fi
   audit_rc=0
   audit_output=$("$runner" audit "$@" 2>&1) || audit_rc=$?
-  [[ "$_dpkg_had_xtrace" == true ]] && set -x
+  if [[ "$_dpkg_had_xtrace" == true ]]; then set -x; fi
   if [[ "$audit_rc" -ne 0 || -n "${audit_output//[[:space:]]/}" ]]; then
     DPKG_REPAIR_ERROR="DPKG_REPAIR_FAILED"
     printf '%s: %s (dpkg audit still reports an interrupted state)\n' \
@@ -2371,17 +2371,37 @@ try:
     record = next(item for item in payload.get("targets", [])
                   if isinstance(item, dict) and str(item.get("id")) == target)
     last_update = record.get("last_update")
-    if not isinstance(last_update, dict) or last_update.get("status") != "success":
+    if not isinstance(last_update, dict):
         raise ValueError
-    if last_update.get("reboot_required") is not True:
-        raise SystemExit(1)
+    status = str(last_update.get("status") or "")
+    skip_reason = last_update.get("skip_reason")
+    skip_code = skip_reason.get("code") if isinstance(skip_reason, dict) else ""
+    allowed_status = (
+        status == "success"
+        or (status == "skipped" and skip_code == "NO_UPDATES_AVAILABLE")
+    )
+    if not allowed_status:
+        raise ValueError
     stamp = datetime.fromisoformat(str(last_update.get("timestamp", "")).replace("Z", "+00:00"))
     run_start = datetime.fromisoformat(started.replace("Z", "+00:00"))
     if stamp.tzinfo is None or run_start.tzinfo is None or stamp < run_start:
         raise SystemExit(1)
+    explicit_reboot = last_update.get("reboot_required")
+    if explicit_reboot is False:
+        raise SystemExit(1)
+    if explicit_reboot is True:
+        raise SystemExit(0)
+    # Linux LXC/VM/host updates record last_update without an inline reboot flag
+    # and then confirm reboot_required at top level via the post-update check.
+    if record.get("reboot_required") is True:
+        check_ts = record.get("last_check") or record.get("package_checked_at") or ""
+        check_stamp = datetime.fromisoformat(str(check_ts).replace("Z", "+00:00"))
+        if check_stamp.tzinfo is None or check_stamp < run_start:
+            raise SystemExit(1)
+        raise SystemExit(0)
+    raise SystemExit(1)
 except (OSError, ValueError, StopIteration, TypeError, KeyError, json.JSONDecodeError):
     raise SystemExit(2)
-raise SystemExit(0)
 PY
 }
 
@@ -2421,6 +2441,47 @@ AUTO_REBOOT_GUEST() {
   echo -e "${GN:-}Automatic reboot requested for $target.${CL:-}"
   declare -f STATUS_MODEL_CLEAR_REBOOT_REQUIRED >/dev/null 2>&1 &&
     STATUS_MODEL_CLEAR_REBOOT_REQUIRED "$target" "$kind" || true
+  return 0
+}
+
+QUEUE_AUTO_REBOOT_HOST() {
+  local target="$1"
+  [[ "${REBOOT_IF_NEEDED:-false}" == true ]] || return 0
+  if ! UPDATE_REBOOT_STATUS_FRESH "$target"; then
+    return 0
+  fi
+  if [[ "${UU_API_ACTION:-}" == update || "${UU_API_REBOOT_ALLOWED:-true}" != true ]]; then
+    echo -e "${OR:-}Reboot required for $target; automatic reboot is disabled for API updates.${CL:-}"
+    return 0
+  fi
+  AUTO_REBOOT_HOST_PENDING=true
+  AUTO_REBOOT_HOST_TARGET="$target"
+  echo -e "${OR:-}Host reboot required for $target; automatic host reboot will be triggered after this update run completes.${CL:-}"
+  return 0
+}
+
+EXECUTE_PENDING_HOST_REBOOT() {
+  local exit_code="${1:-0}" warning_rc="${2:-10}" delay=5
+  [[ "${AUTO_REBOOT_HOST_PENDING:-false}" == true ]] || return 0
+  [[ "${REBOOT_IF_NEEDED:-false}" == true ]] || return 0
+  [[ "${UPDATE_FAILURE:-false}" != true ]] || return 0
+  [[ "$exit_code" == 0 || "$exit_code" == "$warning_rc" ]] || return 0
+  if [[ "${UU_API_ACTION:-}" == update || "${UU_API_REBOOT_ALLOWED:-true}" != true ]]; then
+    return 0
+  fi
+  [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]] && delay=15
+  echo -e "${OR:-}--- AUTOMATIC HOST REBOOT ---${CL:-}"
+  declare -f STATUS_MODEL_CLEAR_REBOOT_REQUIRED >/dev/null 2>&1 &&
+    STATUS_MODEL_CLEAR_REBOOT_REQUIRED "${AUTO_REBOOT_HOST_TARGET:-local-host}" host || true
+  echo -e "${GN:-}Automatic host reboot scheduled for ${AUTO_REBOOT_HOST_TARGET:-local-host} in ${delay}s (REBOOT_IF_NEEDED=true).${CL:-}"
+  if declare -F RUN_HOST_REBOOT_COMMAND >/dev/null 2>&1; then
+    RUN_HOST_REBOOT_COMMAND "${AUTO_REBOOT_HOST_TARGET:-local-host}" "$delay"
+  elif command -v systemctl >/dev/null 2>&1; then
+    nohup sh -c "sleep $delay; systemctl reboot >/dev/null 2>&1 || /sbin/reboot" >/dev/null 2>&1 </dev/null &
+  else
+    nohup sh -c "sleep $delay; /sbin/reboot || reboot" >/dev/null 2>&1 </dev/null &
+  fi
+  AUTO_REBOOT_HOST_PENDING=false
   return 0
 }
 
@@ -2881,9 +2942,11 @@ UPDATE_HOST_ITSELF () {
         RECORD_UPDATE_RESULT "$host_target" success 0 || { CHOST=""; return 1; }
       fi
       CHOST=""
+      declare -F QUEUE_AUTO_REBOOT_HOST >/dev/null 2>&1 && QUEUE_AUTO_REBOOT_HOST "$host_target" || true
       return 0
     fi
     RECORD_UPDATE_RESULT "$host_target" success 0 || return 1
+    declare -F QUEUE_AUTO_REBOOT_HOST >/dev/null 2>&1 && QUEUE_AUTO_REBOOT_HOST "$host_target" || true
     return 0
   fi
   REQUIRE_PACKAGE_DATA_INVALIDATION || return 1
@@ -2934,6 +2997,10 @@ UPDATE_HOST_ITSELF () {
   }
   CHOST="true"
   UPDATE_CHECK
+  if [[ "$WELCOME_SCREEN" != true ]] && declare -F CAPTURE_POST_UPDATE_STATUS >/dev/null 2>&1; then
+    CAPTURE_POST_UPDATE_STATUS "$host_target" chost
+  fi
+  declare -F QUEUE_AUTO_REBOOT_HOST >/dev/null 2>&1 && QUEUE_AUTO_REBOOT_HOST "$host_target" || true
   CHOST=""
 }
 
@@ -3165,9 +3232,21 @@ UPDATE_CONTAINER () {
     if pct exec "$CONTAINER" -- bash -c "grep -rnw /etc/apt -e unifi >/dev/null 2>&1"; then
       UNIFI="true"
       # --allow-releaseinfo-change needed because Unifi regularly changes repository metadata between versions
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 --allow-releaseinfo-change" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 --allow-releaseinfo-change" || {
+        if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
+          RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800 --allow-releaseinfo-change"
+        else
+          false
+        fi
+      } || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     else
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60" || {
+        if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
+          RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
+        else
+          false
+        fi
+      } || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     fi
     if [[ $ERROR_CODE != "" ]]; then return; fi
 
@@ -3706,7 +3785,13 @@ UPDATE_VM () {
           fi
         fi
         echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
-        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60" || {
+          if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
+            RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
+          else
+            false
+          fi
+        } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
         local vm_apt_upgrade
@@ -3839,7 +3924,7 @@ UPDATE_VM_QEMU () {
       echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
       RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y" || {
         if [[ "$QEMU_EXEC_OUTPUT" == *"is not valid yet"* ]]; then
-          RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Max-FutureTime=900"
+          RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
         elif [[ "$QEMU_EXEC_OUTPUT" == *"Could not get lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to acquire"* || "$QEMU_EXEC_OUTPUT" == *"is held by process"* ]]; then
           sleep 10
           RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60"
@@ -4403,6 +4488,9 @@ EXIT () {
         fi
       fi
     fi
+  fi
+  if declare -F EXECUTE_PENDING_HOST_REBOOT >/dev/null 2>&1; then
+    EXECUTE_PENDING_HOST_REBOOT "$EXIT_CODE" "$warning_rc"
   fi
   sleep 3
   rm -f -- "${TEMP_STATE_DIR:?}/var"

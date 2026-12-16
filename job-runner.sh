@@ -2252,7 +2252,7 @@ REPAIR_EOF
 set -e
 export DEBIAN_FRONTEND=noninteractive
 echo "=== Repair: Refresh APT package lists (clock-skew & lock tolerant) ==="
-apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Max-FutureTime=900
+apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800
 REPAIR_EOF
       ;;
     apt-clean)
@@ -2300,7 +2300,7 @@ dpkg --configure -a --force-confdef --force-confold
 echo "=== Step 3/4: apt-get -f install ==="
 apt-get -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -f install -y
 echo "=== Step 4/4: apt-get update (clock-skew tolerant) ==="
-apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Max-FutureTime=900
+apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800
 echo "=== Repair complete ==="
 REPAIR_EOF
       ;;
