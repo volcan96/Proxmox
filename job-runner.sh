@@ -139,16 +139,37 @@ configured_headless_enabled() {
   [[ "${value,,}" == true || "${value,,}" == 1 || "${value,,}" == yes ]]
 }
 
+systemd_major_version() {
+  local version="" bin=""
+  # On Debian/Proxmox hosts, the systemd binary lives under /usr/lib/systemd/systemd
+  # or /lib/systemd/systemd rather than $PATH. Probe `systemd` first (preserving
+  # overrides/test mocks), then standard PATH tools (`systemctl`, `systemd-run`),
+  # then the canonical system binary locations.
+  for bin in systemd systemctl systemd-run /usr/lib/systemd/systemd /lib/systemd/systemd; do
+    if [[ "$bin" == /* ]]; then
+      [[ -x "$bin" ]] || continue
+    else
+      command -v "$bin" >/dev/null 2>&1 || continue
+    fi
+    version=$("$bin" --version 2>/dev/null | awk 'NR == 1 && $1 == "systemd" { print $2; exit }')
+    if [[ "$version" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$version"
+      return 0
+    fi
+  done
+  return 1
+}
+
 systemd_supports_log_rate_limit() {
   local version
-  version=$(systemd --version 2>/dev/null | awk 'NR == 1 { print $2; exit }')
-  [[ "$version" =~ ^[0-9]+$ ]] && (( version >= 240 ))
+  version=$(systemd_major_version) || return 1
+  (( version >= 240 ))
 }
 
 systemd_supports_log_filter_patterns() {
   local version
-  version=$(systemd --version 2>/dev/null | awk 'NR == 1 { print $2; exit }')
-  [[ "$version" =~ ^[0-9]+$ ]] && (( version >= 253 ))
+  version=$(systemd_major_version) || return 1
+  (( version >= 253 ))
 }
 
 prepare_systemd_log_filters() {

@@ -308,6 +308,11 @@ PY
 }
 
 STATUS_MODEL_RECORD() {
+  local _sm_had_xtrace=false _sm_rc=0
+  if [[ $- == *x* ]]; then
+    _sm_had_xtrace=true
+    set +x
+  fi
   local id="$1" type="$2" transport="$3" reachable="$4" os="$5"
   local updater="$6" updates="$7" reboot_required="$8" check_status="$9"
   local error_code="${10:-}" error_message="${11:-}"
@@ -361,7 +366,11 @@ if package_details_json:
         metadata["packages"] = package_details_json
 print(json.dumps(metadata, separators=(",", ":")))
 PY
-    ) || return 1
+    ) || _sm_rc=$?
+    if [[ "$_sm_rc" -ne 0 ]]; then
+      [[ "$_sm_had_xtrace" == true ]] && set -x
+      return "$_sm_rc"
+    fi
   fi
 
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
@@ -380,11 +389,15 @@ PY
     "$(STATUS_MODEL_B64 "$name")" \
     "$(STATUS_MODEL_B64 "$normal_updates")" \
     "$(STATUS_MODEL_B64 "$security_updates")" \
-    "$(STATUS_MODEL_B64 "$windows_update")" >> "$STATUS_MODEL_RECORD_FILE"
-  if [[ -n "$status_metadata" ]]; then
-    printf '\t%s' "$(STATUS_MODEL_B64 "$status_metadata")" >> "$STATUS_MODEL_RECORD_FILE"
+    "$(STATUS_MODEL_B64 "$windows_update")" >> "$STATUS_MODEL_RECORD_FILE" || _sm_rc=$?
+  if [[ "$_sm_rc" -eq 0 && -n "$status_metadata" ]]; then
+    printf '\t%s' "$(STATUS_MODEL_B64 "$status_metadata")" >> "$STATUS_MODEL_RECORD_FILE" || _sm_rc=$?
   fi
-  printf '\n' >> "$STATUS_MODEL_RECORD_FILE"
+  if [[ "$_sm_rc" -eq 0 ]]; then
+    printf '\n' >> "$STATUS_MODEL_RECORD_FILE" || _sm_rc=$?
+  fi
+  [[ "$_sm_had_xtrace" == true ]] && set -x
+  return "$_sm_rc"
 }
 
 STATUS_MODEL_IMPORT_FILE() {
@@ -506,7 +519,7 @@ STATUS_MODEL_FINISH() {
     exec {status_lock_fd}>&-
     return 1
   fi
-  python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" <<'PY'
+  python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" "${UU_GLOBAL_CHECK:-false}" <<'PY'
 import base64
 import copy
 import json
@@ -516,7 +529,8 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-record_file, status_file, partial = sys.argv[1:]
+record_file, status_file, partial, global_check = sys.argv[1:]
+allow_guest_node_migration = global_check == "true"
 generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 targets = {}
 existing_targets = {}
@@ -791,6 +805,7 @@ with open(record_file, encoding="utf-8") as records:
             error = None
         record = targets.setdefault(target_id, {})
         existing_record = existing_targets.get(target_id, {})
+        guest_node_migrated = False
         if isinstance(existing_record, dict):
             existing_type = existing_record.get("type")
             existing_node = existing_record.get("node")
@@ -798,8 +813,25 @@ with open(record_file, encoding="utf-8") as records:
                 raise ValueError(f"target identity mismatch for {target_id}: type")
             if existing_type == "external" and target_type == "external" and existing_node not in (None, ""):
                 raise ValueError(f"target identity mismatch for {target_id}: external node")
-            if existing_node and check_status != "history_only" and (not node or existing_node != node):
-                raise ValueError(f"target identity mismatch for {target_id}: node")
+            if existing_node and check_status != "history_only":
+                if not node:
+                    raise ValueError(f"target identity mismatch for {target_id}: node")
+                if existing_node != node:
+                    # Proxmox cluster guests (LXC/VM) keep the same cluster-unique
+                    # VMID when migrated between nodes. Allow authoritative cluster
+                    # checks and unreserved guest checks to update the current owner
+                    # node instead of failing the entire status model finalization,
+                    # while keeping fail-closed rejection for hosts and active
+                    # mutation reservations.
+                    existing_mutation_reserved = (
+                        existing_record.get("package_mutation_in_progress") is True
+                    )
+                    if target_type in ("lxc", "vm") and (
+                        allow_guest_node_migration or not existing_mutation_reserved
+                    ):
+                        guest_node_migrated = True
+                    else:
+                        raise ValueError(f"target identity mismatch for {target_id}: node")
         record.update({
             "id": target_id,
             "type": target_type or None,
@@ -925,6 +957,7 @@ with open(record_file, encoding="utf-8") as records:
         # persisted operation ID, exact target identity (checked above), and
         # an explicit inactive/validated source result.
         remote_operation_completion = (
+            not guest_node_migrated and
             imported_status_metadata and package_result_ok and
             existing_operation_present and operation_matches and
             imported_package_check_generation_present and valid_generation(incoming_generation) and

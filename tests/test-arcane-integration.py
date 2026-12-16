@@ -1401,11 +1401,70 @@ def test_rebuild_local_images_and_allowlist():
     assert arcane.validate_compose_working_dir("/opt/stacks/bad;rm -rf /") is None
     assert arcane.validate_compose_working_dir("/") is None
 
-    # 2. Local image detection (RepoDigests: [] vs registry RepoDigests, and no false positives when omitted)
+    # 2. Local image detection (RepoDigests, updateInfo, :local tag, and no false positives when omitted)
     assert arcane._is_local_image({"id": "sha256:1", "repoTags": ["my-app:latest"], "repoDigests": []}) is True
     assert arcane._is_local_image({"id": "sha256:2", "repoTags": ["nginx:latest"], "repoDigests": ["nginx@sha256:999"]}) is False
     assert arcane._is_local_image({"id": "sha256:3", "repoTags": ["custom:1"], "isLocal": True}) is True
     assert arcane._is_local_image({"id": "sha256:4", "repoTags": ["ghcr.io/demo/app:latest"]}) is False
+    assert arcane._is_local_image({"id": "sha256:5", "repoTags": ["app:latest"], "updateInfo": {"updateType": "local-build"}}) is True
+    assert arcane._is_local_image({"id": "sha256:6", "repoTags": ["app:latest"], "updateInfo": {"reason": "Skipped: locally built image"}}) is True
+    assert arcane._is_local_image({"id": "sha256:7", "repoTags": ["my-stack/web:local"]}) is True
+    assert arcane._is_local_image({"id": "sha256:8", "repo": "my-stack/web", "tag": "local"}) is True
+
+    # 2b. Verify build_local_compose_rebuild_script bash syntax, two-pass skip, and service-only rebuilds
+    with tempfile.TemporaryDirectory() as script_tmp:
+        st = Path(script_tmp)
+        reg_dir = st / "registry-only"
+        reg_dir.mkdir()
+        (reg_dir / "compose.yaml").write_text("services:\n  nginx:\n    image: nginx:latest\n", encoding="utf-8")
+
+        mix_dir = st / "mixed-stack"
+        mix_dir.mkdir()
+        (mix_dir / "docker-compose.yml").write_text(
+            "services:\n"
+            "  db:\n"
+            "    image: postgres:16\n"
+            "  web:\n"
+            "    build: .\n"
+            "    image: myapp:local\n"
+            "  \"api-2\":\n"
+            "    image: myapi:latest\n"
+            "    build:\n"
+            "      context: ./api\n",
+            encoding="utf-8",
+        )
+
+        script = arcane.build_local_compose_rebuild_script([str(reg_dir), str(mix_dir)], no_cache=True, pull=True)
+        chk = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+        assert chk.returncode == 0, f"Generated rebuild script failed bash -n:\n{chk.stderr}"
+
+        reg_script = arcane.build_local_compose_rebuild_script([str(reg_dir)])
+        r_reg = subprocess.run(["bash"], input=reg_script, text=True, capture_output=True)
+        assert r_reg.returncode == 0, f"Registry-only skip failed:\n{r_reg.stderr}"
+        assert "Summary: rebuilt=0 failed=0" in r_reg.stdout
+
+        fake_bin = st / "bin"
+        fake_bin.mkdir()
+        docker_log = st / "docker.log"
+        docker_stub = fake_bin / "docker"
+        docker_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [ \"$1\" = \"compose\" ] && [ \"$2\" = \"version\" ]; then echo 'v2.29.0'; exit 0; fi\n"
+            f"echo \"$*\" >> {docker_log}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        docker_stub.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        r_mix = subprocess.run(["bash"], input=script, text=True, capture_output=True, env=env)
+        assert r_mix.returncode == 0, f"Mixed Compose rebuild failed:\n{r_mix.stdout}\n{r_mix.stderr}"
+        assert f"OK: Rebuilt and restarted {mix_dir}" in r_mix.stdout
+        assert "Summary: rebuilt=1 failed=0" in r_mix.stdout
+        dlog = docker_log.read_text(encoding="utf-8")
+        assert f"compose --project-directory {mix_dir} build --pull --no-cache web api-2" in dlog
+        assert f"compose --project-directory {mix_dir} up -d --no-deps web api-2" in dlog
+        assert " db" not in dlog
 
     # 3. End-to-end Tier 1 (Arcane API NDJSON build + deploy + post-scan) + Tier 2 (Compose fallback) + Tier 3 (standalone)
     state = MockArcaneState()
@@ -1527,6 +1586,29 @@ def test_rebuild_local_images_and_allowlist():
             log_text = mgr.read_log(job["id"]) or ""
             assert "Successfully built local-custom-app:latest" in log_text
             assert "orphan-manual:dev" in log_text
+
+        # 3b. When Arcane omits repoDigests on /images, Tier 2 still probes mapped Compose working_dir labels
+        state.custom_images = [{"id": "sha256:nodig", "repoTags": ["stealth-local:latest"]}]
+        state.custom_projects = []
+        state.custom_containers = [
+            {
+                "id": "c-stealth",
+                "name": "stealth-local",
+                "image": "stealth-local:latest",
+                "state": "running",
+                "labels": {"com.docker.compose.project.working_dir": "/opt/stacks/stealth-local"},
+            }
+        ]
+        probe_logs: list[str] = []
+        res_probe = client.rebuild_local_images(
+            "agent-105",
+            target_spec={"canonical_id": "105", "target_id": "105", "display_name": "105 (docker-media)", "runner_kind": "lxc"},
+            log_fn=probe_logs.append,
+            executor=lambda _spec, _script, **kw: (kw["log_fn"]("[PorkMox Rebuild] Summary: rebuilt=0 failed=0") or 0),
+        )
+        assert res_probe["status"] == "success"
+        assert res_probe["rebuilt_count"] == 0
+        assert "checked 1 stack directory" in res_probe["message"]
 
         # 4. Verify UI exposes Rebuild local buttons, local image filter, and local image chip
         assert 'id="arcane-bulk-rebuild"' in server_mod.PAGE

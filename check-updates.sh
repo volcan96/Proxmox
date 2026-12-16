@@ -418,9 +418,6 @@ STATUS_MODEL_DIAGNOSTIC() {
 CENTRAL_REMOTE_PHASE() {
   local message="$*"
   STATUS_MODEL_DIAGNOSTIC "$message"
-  if [[ "${DEBUG:-false}" == true && -z "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
-    printf '%s\n' "$message" >&2
-  fi
 }
 
 # Explicitly opt-in trace for one controlled remote-check run. This records
@@ -428,7 +425,9 @@ CENTRAL_REMOTE_PHASE() {
 REMOTE_TRACE() {
   [[ "${UU_REMOTE_TRACE:-false}" == true ]] || return 0
   STATUS_MODEL_DIAGNOSTIC "REMOTE_TRACE $*"
-  [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]] || printf 'REMOTE_TRACE %s\n' "$*" >&2
+  if [[ "${DEBUG:-false}" != true && -z "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
+    printf 'REMOTE_TRACE %s\n' "$*" >&2
+  fi
 }
 
 # Tag filter
@@ -1123,7 +1122,7 @@ CHECK_HOST () {
   local remote_done_found=false remote_done_transport_rc=0 remote_status_transport_rc=0
   local remote_diagnostics_found=false remote_diagnostics_size=0 remote_diagnostics_transport_rc=0
   local remote_status_found=false remote_status_size=0 remote_json_result=not-checked
-  local remote_node_status_ok=false
+  local remote_node_status_ok=false remote_has_target_failures=false
   local remote_job_timeout="${UU_CHECK_REMOTE_JOB_TIMEOUT:-300}"
   local remote_cleanup_state=pending remote_diag_level=success remote_failure_class=none
   local remote_guest_helper_env=""
@@ -1369,7 +1368,8 @@ CHECK_HOST () {
     else
       remote_json_result=valid
       REMOTE_TRACE "host=host:$HOST_NODE step=result_import rc=0"
-      if python3 - "$remote_status_file" "$HOST_NODE" <<'PY'
+      local remote_status_probe=""
+      remote_status_probe=$(python3 - "$remote_status_file" "$HOST_NODE" <<'PY'
 import json
 import sys
 
@@ -1380,18 +1380,21 @@ except (OSError, ValueError, TypeError):
     raise SystemExit(1)
 
 node_id = f"host:{sys.argv[2]}"
+node_ok = False
+has_failures = False
 for target in payload.get("targets", []):
     if not isinstance(target, dict):
         continue
+    if target.get("check_status") in ("error", "offline"):
+        has_failures = True
     target_id = str(target.get("id") or "")
     is_node = target_id == node_id or target.get("type") == "host" and str(target.get("node") or "") == sys.argv[2]
     if is_node and target.get("reachable") is True and target.get("check_status") in ("ok", "updates_available"):
-        raise SystemExit(0)
-raise SystemExit(1)
+        node_ok = True
+print(f"{'true' if node_ok else 'false'} {'true' if has_failures else 'false'}")
 PY
-      then
-        remote_node_status_ok=true
-      fi
+      ) || remote_status_probe="false false"
+      read -r remote_node_status_ok remote_has_target_failures <<< "$remote_status_probe"
       if [[ "$remote_status" -ne 0 && "${DEBUG:-false}" == true ]]; then
         REMOTE_STATUS_FAILURE_SUMMARY "$remote_status_file" "$HOST_NODE"
       fi
@@ -1479,6 +1482,15 @@ except Exception:
     "$remote_diagnostics_found" "$remote_diagnostics_size" "$remote_diagnostics_transport_rc"
   if [[ "$remote_status" -ne 0 && "$remote_node_status_ok" != true ]]; then
     STATUS_MODEL_RECORD "$HOST_ID" host ssh true "" "" "null" "null" error REMOTE_CHECK_FAILED "$HOST_NODE ($HOST): remote check exited with $remote_status" "$HOST_NODE"
+  elif [[ "$remote_status" -ne 0 && "$remote_has_target_failures" != true ]]; then
+    local remote_fail_code=REMOTE_CHECK_FAILED
+    local remote_fail_msg="$HOST_NODE ($HOST): remote check did not complete cleanly (exit $remote_status)"
+    if [[ "$remote_status" -eq 124 ]]; then
+      remote_fail_code=REMOTE_CHECK_TIMEOUT
+      remote_fail_msg="$HOST_NODE ($HOST): remote check timed out after ${remote_job_timeout}s"
+    fi
+    echo -e "${RD}$remote_fail_msg${CL}" >&2
+    STATUS_MODEL_RECORD "$HOST_ID" host ssh true "" "" "null" "null" error "$remote_fail_code" "$remote_fail_msg" "$HOST_NODE"
   fi
   REMOTE_TRACE "host=host:$HOST_NODE step=result_emitted value=$remote_node_status_ok"
   CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=$remote_status phase=complete cleanup_rc=$remote_cleanup_rc"
@@ -2595,6 +2607,8 @@ print(data.get("id") or "")
       QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- bash -c '[ -f /var/run/reboot-required.pkgs ]'
       if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
         echo -e "${RD}QEMU reboot check failed for VM $VM: ${QEMU_EXEC_OUTPUT}${CL}"
+        STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apt "null" "null" error QGA_TRANSPORT \
+          "QEMU reboot check failed for VM $VM: ${QEMU_EXEC_OUTPUT}" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
         return 1
       fi
       EXITCODE=$QEMU_EXEC_EXITCODE
@@ -3185,6 +3199,10 @@ if [[ "$STATUS_MODEL_ENABLED" == true && "${UU_REMOTE_DEFER_STATUS_FINISH:-false
   status_finish_size=0
   if [[ "$status_finish_exists" == true ]]; then
     status_finish_size=$(stat -c '%s' "$STATUS_MODEL_FILE" 2>/dev/null || printf '0')
+  fi
+  if [[ "$status_finish_rc" -ne 0 ]]; then
+    printf 'Status model finalization failed (exit %s): %s\n' \
+      "$status_finish_rc" "$status_finish_reason" >&2
   fi
   STATUS_MODEL_DIAGNOSTIC "STATUS_MODEL_FINISH node=${STATUS_MODEL_NODE:-${HOSTNAME:-unknown}} file=${STATUS_MODEL_FILE:-unknown} records=${STATUS_MODEL_RECORD_FILE:-unknown} rc=$status_finish_rc exists=$status_finish_exists size=$status_finish_size reason=$status_finish_reason"
   rm -f -- "$status_finish_error_file"

@@ -753,6 +753,17 @@ def _is_local_image(img: dict[str, Any]) -> bool:
         src_val = str(img.get(src_key) or "").strip().lower()
         if src_val in {"local", "local-build", "local_build", "built-locally", "custom"}:
             return True
+    # Arcane v3 attaches updateInfo with local-build markers when registry checks are skipped
+    update_info = img.get("updateInfo") or img.get("update_info")
+    if isinstance(update_info, dict):
+        for ui_key in ("updateType", "update_type", "type", "status", "reason", "message", "error", "detail"):
+            ui_val = str(update_info.get(ui_key) or "").strip().lower()
+            if not ui_val:
+                continue
+            if ui_val in {"local", "local-build", "local_build", "built-locally", "built_locally"}:
+                return True
+            if "local build" in ui_val or "locally built" in ui_val or "built locally" in ui_val:
+                return True
     # Docker leaves RepoDigests empty for locally built images that were never pulled/pushed
     for digest_key in ("repoDigests", "RepoDigests", "repo_digests"):
         if digest_key in img:
@@ -761,6 +772,13 @@ def _is_local_image(img: dict[str, Any]) -> bool:
             if not has_digest and _extract_image_names(img):
                 return True
             return False
+    # Fallback when Arcane omits repoDigests from list payloads: detect explicit :local tag
+    if str(img.get("tag") or "").strip().lower() == "local":
+        return True
+    for name in _extract_image_names(img):
+        last_seg = name.rsplit("/", 1)[-1]
+        if ":" in last_seg and last_seg.rsplit(":", 1)[-1].strip().lower() == "local":
+            return True
     return False
 
 
@@ -907,7 +925,7 @@ def build_local_compose_rebuild_script(
     no_cache: bool = True,
     pull: bool = True,
 ) -> str:
-    """Generate a safe, strictly quoted bash script to rebuild Docker Compose stacks with build: directives."""
+    """Generate a safe, strictly quoted bash script to rebuild Docker Compose services with build: directives."""
     clean_dirs: list[str] = []
     seen: set[str] = set()
     for raw in working_dirs:
@@ -924,53 +942,110 @@ def build_local_compose_rebuild_script(
     if no_cache:
         build_flags.append("--no-cache")
     flags_str = " ".join(build_flags)
+    build_flag_part = f" {flags_str}" if flags_str else ""
+
+    awk_extract_build_svcs = (
+        'BEGIN{in_svc=0;svc_ind=-1;prop_ind=-1;cur=""} '
+        '{line=$0; sub(/\\r$/,"",line); '
+        'if(line~/^[ \\t]*$/ || line~/^[ \\t]*#/) next; '
+        'match(line,/^[ \\t]*/); ind=RLENGTH; rest=substr(line,ind+1); '
+        'if(ind==0){if(rest~/^services[ \\t]*:([ \\t]*(#.*)?)?$/){in_svc=1;svc_ind=-1;prop_ind=-1;cur=""}else{in_svc=0;cur=""} next} '
+        'if(!in_svc) next; '
+        'if(svc_ind==-1) svc_ind=ind; '
+        'if(ind==svc_ind){prop_ind=-1; cur=""; '
+        'if(rest~/^["\']?[A-Za-z0-9_.-]+["\']?[ \\t]*:([ \\t]*(#.*)?)?$/){'
+        'cur=rest; sub(/[ \\t]*:.*$/,"",cur); gsub(/^["\']|["\']$/,"",cur)} next} '
+        'if(ind>svc_ind && cur!=""){if(prop_ind==-1) prop_ind=ind; '
+        'if(ind==prop_ind && rest~/^build[ \\t]*:([ \\t]|$|#)/ && !(cur in seen)){seen[cur]=1; print cur}}}'
+    )
 
     lines = [
         "#!/usr/bin/env bash",
         "set -uo pipefail",
-        'if docker compose version >/dev/null 2>&1; then',
-        '  COMPOSE_CMD="docker compose"',
-        'elif command -v docker-compose >/dev/null 2>&1; then',
-        '  COMPOSE_CMD="docker-compose"',
-        'else',
-        '  echo "[PorkMox Rebuild] ERROR: docker compose is not installed on this host." >&2',
-        '  exit 2',
-        'fi',
+        'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"',
         "REBUILT_COUNT=0",
         "FAILED_COUNT=0",
+        "BUILDABLE_DIRS=()",
+        "BUILDABLE_FILES=()",
     ]
+    # Pass 1: inspect Compose directories for build: directives BEFORE requiring docker compose
     for wd in clean_dirs:
         q_wd = shlex.quote(wd)
         lines.extend([
-            f'WD={q_wd}',
+            f"WD={q_wd}",
             'if [ ! -d "$WD" ]; then',
             '  echo "[PorkMox Rebuild] SKIP: Directory not found: $WD"',
-            'else',
-            '  HAS_BUILD=0',
+            "else",
+            '  FOUND_CF=""',
             '  for cf in "$WD/compose.yaml" "$WD/compose.yml" "$WD/docker-compose.yaml" "$WD/docker-compose.yml"; do',
             '    if [ -f "$cf" ] && grep -Eq "^[[:space:]]+build[[:space:]]*:" "$cf"; then',
-            '      HAS_BUILD=1',
-            '      break',
-            '    fi',
-            '  done',
-            '  if [ "$HAS_BUILD" -eq 1 ]; then',
-            f'    echo "[PorkMox Rebuild] Rebuilding Compose project in $WD ({flags_str or "default"})..."',
-            f'    if $COMPOSE_CMD --project-directory "$WD" build {flags_str} && $COMPOSE_CMD --project-directory "$WD" up -d; then',
-            '      echo "[PorkMox Rebuild] OK: Rebuilt and restarted $WD"',
-            '      REBUILT_COUNT=$((REBUILT_COUNT + 1))',
-            '    else',
-            '      echo "[PorkMox Rebuild] ERROR: Rebuild failed for $WD" >&2',
-            '      FAILED_COUNT=$((FAILED_COUNT + 1))',
-            '    fi',
-            '  else',
+            '      FOUND_CF="$cf"',
+            "      break",
+            "    fi",
+            "  done",
+            '  if [ -n "$FOUND_CF" ]; then',
+            '    BUILDABLE_DIRS+=("$WD")',
+            '    BUILDABLE_FILES+=("$FOUND_CF")',
+            "  else",
             '    echo "[PorkMox Rebuild] SKIP: No build: directive found in Compose files under $WD"',
-            '  fi',
-            'fi',
+            "  fi",
+            "fi",
         ])
+
     lines.extend([
+        'if [ "${#BUILDABLE_DIRS[@]}" -eq 0 ]; then',
+        '  echo "[PorkMox Rebuild] Summary: rebuilt=0 failed=0"',
+        "  exit 0",
+        "fi",
+        "COMPOSE_ARR=()",
+        "if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then",
+        "  COMPOSE_ARR=(docker compose)",
+        "elif command -v docker-compose >/dev/null 2>&1; then",
+        "  COMPOSE_ARR=(docker-compose)",
+        "elif [ -x /usr/libexec/docker/cli-plugins/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/libexec/docker/cli-plugins/docker-compose)",
+        "elif [ -x /usr/local/lib/docker/cli-plugins/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/local/lib/docker/cli-plugins/docker-compose)",
+        "elif [ -x /usr/local/bin/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/local/bin/docker-compose)",
+        "elif [ -x /usr/bin/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/bin/docker-compose)",
+        "else",
+        '  echo "[PorkMox Rebuild] ERROR: docker compose is not installed on this host." >&2',
+        "  exit 2",
+        "fi",
+        'for idx in "${!BUILDABLE_DIRS[@]}"; do',
+        '  WD="${BUILDABLE_DIRS[$idx]}"',
+        '  CF="${BUILDABLE_FILES[$idx]}"',
+        "  BUILD_SVCS=()",
+        "  while IFS= read -r svc; do",
+        '    if [[ "$svc" =~ ^[A-Za-z0-9_.-]+$ ]]; then',
+        '      BUILD_SVCS+=("$svc")',
+        "    fi",
+        f'  done < <(awk {shlex.quote(awk_extract_build_svcs)} "$CF")',
+        '  if [ "${#BUILD_SVCS[@]}" -gt 0 ]; then',
+        f'    echo "[PorkMox Rebuild] Rebuilding Compose service(s) (${{BUILD_SVCS[*]}}) in $WD ({flags_str or "default"})..."',
+        f'    if "${{COMPOSE_ARR[@]}}" --project-directory "$WD" build{build_flag_part} "${{BUILD_SVCS[@]}}" && "${{COMPOSE_ARR[@]}}" --project-directory "$WD" up -d --no-deps "${{BUILD_SVCS[@]}}"; then',
+        '      echo "[PorkMox Rebuild] OK: Rebuilt and restarted $WD"',
+        "      REBUILT_COUNT=$((REBUILT_COUNT + 1))",
+        "    else",
+        '      echo "[PorkMox Rebuild] ERROR: Rebuild failed for $WD" >&2',
+        "      FAILED_COUNT=$((FAILED_COUNT + 1))",
+        "    fi",
+        "  else",
+        f'    echo "[PorkMox Rebuild] Rebuilding Compose project in $WD ({flags_str or "default"})..."',
+        f'    if "${{COMPOSE_ARR[@]}}" --project-directory "$WD" build{build_flag_part} && "${{COMPOSE_ARR[@]}}" --project-directory "$WD" up -d; then',
+        '      echo "[PorkMox Rebuild] OK: Rebuilt and restarted $WD"',
+        "      REBUILT_COUNT=$((REBUILT_COUNT + 1))",
+        "    else",
+        '      echo "[PorkMox Rebuild] ERROR: Rebuild failed for $WD" >&2',
+        "      FAILED_COUNT=$((FAILED_COUNT + 1))",
+        "    fi",
+        "  fi",
+        "done",
         'echo "[PorkMox Rebuild] Summary: rebuilt=$REBUILT_COUNT failed=$FAILED_COUNT"',
         'if [ "$FAILED_COUNT" -gt 0 ]; then exit 1; fi',
-        'exit 0',
+        "exit 0",
     ])
     return "\n".join(lines) + "\n"
 
@@ -3113,31 +3188,55 @@ class ArcaneClient:
                 compose_dirs_by_dir.setdefault(wd, set()).add(c_img)
 
         unmapped_compose_dirs: list[str] = []
+        checked_compose_dirs = 0
         if compose_dirs_by_dir:
             target_dirs = sorted(compose_dirs_by_dir.keys())
             if target_spec:
+                checked_compose_dirs = len(target_dirs)
                 target_label = str(target_spec.get("display_name") or target_spec.get("canonical_id") or aid)
-                log(
-                    f"[Arcane] Found {len(target_dirs)} local Compose stack director{'y' if len(target_dirs) == 1 else 'ies'} "
-                    f"outside Arcane Projects on {target_label}: {', '.join(target_dirs)}"
-                )
+                dir_word = "directory" if len(target_dirs) == 1 else "directories"
+                if local_image_names:
+                    log(
+                        f"[Arcane] Found {len(target_dirs)} local Compose stack {dir_word} "
+                        f"outside Arcane Projects on {target_label}: {', '.join(target_dirs)}"
+                    )
+                else:
+                    log(
+                        f"[Arcane] Checking {len(target_dirs)} Compose stack {dir_word} "
+                        f"outside Arcane Projects on {target_label} for build: directives: {', '.join(target_dirs)}"
+                    )
                 script = build_local_compose_rebuild_script(target_dirs, no_cache=no_cache, pull=pull)
                 run_fn = executor if callable(executor) else execute_target_install_script
-                rc = run_fn(target_spec, script, log_fn=log, timeout=600)
-                if rc == 0:
-                    rebuilt_compose_dirs.extend(target_dirs)
-                    for wd in target_dirs:
-                        covered_local_names.update(compose_dirs_by_dir[wd])
-                else:
+                reported_rebuilt: list[str] = []
+
+                def capture_log(line: str) -> None:
+                    log(line)
+                    text = str(line or "").strip()
+                    prefix = "[PorkMox Rebuild] OK: Rebuilt and restarted "
+                    if text.startswith(prefix):
+                        wd_done = text[len(prefix):].strip()
+                        if wd_done in compose_dirs_by_dir and wd_done not in reported_rebuilt:
+                            reported_rebuilt.append(wd_done)
+
+                rc = run_fn(target_spec, script, log_fn=capture_log, timeout=600)
+                for wd in reported_rebuilt:
+                    rebuilt_compose_dirs.append(wd)
+                    covered_local_names.update(compose_dirs_by_dir[wd])
+                if rc != 0:
                     msg = f"Remote Docker Compose rebuild on {target_label} exited with code {rc}."
                     errors.append(msg)
                     log(f"[Arcane] WARNING: {msg}")
-            else:
+            elif local_image_names:
                 unmapped_compose_dirs = target_dirs
                 log(
                     f"[Arcane] WARNING: Local image(s) belong to Compose director{'y' if len(target_dirs) == 1 else 'ies'} "
                     f"{', '.join(target_dirs)}, which are outside Arcane Projects and this agent is not mapped to a Proxmox host/LXC/VM. "
                     "Map this agent in Connection & Settings (or import the stack into Arcane Projects) so PorkMox can rebuild it automatically."
+                )
+            else:
+                log(
+                    f"[Arcane] Skipping Compose directory probe on unmapped agent {aid} "
+                    "(no local-only images detected; map this agent in Connection & Settings to inspect external Compose stacks)."
                 )
 
         # Tier 3: Identify any remaining local images with no Compose build definition
@@ -3162,20 +3261,19 @@ class ArcaneClient:
             )
 
         rebuilt_total = len(rebuilt_projects) + len(rebuilt_compose_dirs)
+        after_vuln = before_vuln
         if rebuilt_total > 0:
             log(f"[Arcane] Running post-rebuild Trivy vulnerability scan on agent {aid}...")
             try:
                 self.scan_agent_vulnerabilities(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
             except ArcaneAPIError as scan_err:
                 log(f"[Arcane] Post-rebuild Trivy scan skipped: {scan_err}")
-
-        after_vuln = before_vuln
-        try:
-            after_vuln = summarize_vulnerabilities(
-                self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
-            )
-        except ArcaneAPIError:
-            pass
+            try:
+                after_vuln = summarize_vulnerabilities(
+                    self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
+                )
+            except ArcaneAPIError:
+                pass
 
         warning = False
         if errors and rebuilt_total == 0:
@@ -3187,10 +3285,16 @@ class ArcaneClient:
                 parts.append(f"{len(rebuilt_projects)} Arcane project{'s' if len(rebuilt_projects) != 1 else ''}")
             if rebuilt_compose_dirs:
                 parts.append(f"{len(rebuilt_compose_dirs)} Compose stack{'s' if len(rebuilt_compose_dirs) != 1 else ''}")
-            message = (
-                f"Rebuilt {' + '.join(parts)} with fresh base layers "
-                f"({before_vuln['total']} → {after_vuln['total']} total CVEs)."
-            )
+            if after_vuln["total"] == 0 and before_vuln["total"] > 0:
+                message = (
+                    f"Rebuilt {' + '.join(parts)} with fresh base layers; post-rebuild Trivy scan started "
+                    f"(was {before_vuln['total']} CVEs — refresh shortly for updated counts)."
+                )
+            else:
+                message = (
+                    f"Rebuilt {' + '.join(parts)} with fresh base layers "
+                    f"({before_vuln['total']} → {after_vuln['total']} total CVEs)."
+                )
             if errors or unlinked_local:
                 warning = True
                 if unlinked_local:
@@ -3207,6 +3311,11 @@ class ArcaneClient:
             message = (
                 f"Detected {len(unlinked_local)} standalone local image(s) ({names_preview}) with no Compose build: project. "
                 "Rebuild manually with 'docker build --pull --no-cache' from their Dockerfile directory."
+            )
+        elif checked_compose_dirs > 0:
+            message = (
+                f"No buildable local Compose projects found "
+                f"(checked {checked_compose_dirs} stack director{'y' if checked_compose_dirs == 1 else 'ies'})."
             )
         else:
             message = "No local (custom-built) Docker images or buildable Compose projects found on this agent."

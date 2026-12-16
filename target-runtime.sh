@@ -194,12 +194,20 @@ PARSE_APT_UPDATE_COUNTS() {
 }
 
 PARSE_PACKAGE_DETAILS() {
+  local _pd_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _pd_had_xtrace=true
+    set +x
+  fi
   local encoded="${1:-}" total="${2:-}" normalized
   PACKAGE_DETAILS_JSON=""
   if [[ "$total" == 0 ]]; then
     PACKAGE_DETAILS_JSON='[]'
   fi
-  [[ -n "$encoded" ]] || return 0
+  if [[ -z "$encoded" ]]; then
+    [[ "$_pd_had_xtrace" == true ]] && set -x
+    return 0
+  fi
   normalized=$(printf '%s' "$encoded" | python3 -c '
 import base64
 import json
@@ -223,12 +231,21 @@ try:
     print(json.dumps(normalized, ensure_ascii=False, separators=(",", ":")))
 except (ValueError, TypeError, UnicodeError, json.JSONDecodeError, base64.binascii.Error):
     raise SystemExit(1)
-' "$total" 2>/dev/null) || return 0
+' "$total" 2>/dev/null) || {
+    [[ "$_pd_had_xtrace" == true ]] && set -x
+    return 0
+  }
   # shellcheck disable=SC2034  # consumed by the caller after parsing
   PACKAGE_DETAILS_JSON="$normalized"
+  [[ "$_pd_had_xtrace" == true ]] && set -x
 }
 
 APT_COUNT_REMOTE_COMMAND() {
+  local _apt_cmd_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _apt_cmd_had_xtrace=true
+    set +x
+  fi
   local shell_script="${APT_COUNT_SHELL_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.sh}"
   local python_script="${APT_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.py}"
   local shell_encoded python_encoded refresh_command phased_flag=false
@@ -248,15 +265,22 @@ APT_COUNT_REMOTE_COMMAND() {
     refresh_command='_uu_la=1; _uu_da=1; _uu_clk=0; _uu_extra=""; _uu_tmp_lists=""; UU_APT_LISTS_DIR=""; trap '\''[ -n "${_uu_tmp_lists:-}" ] && rm -rf -- "$_uu_tmp_lists"'\'' EXIT; while :; do if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); elif command -v sudo >/dev/null 2>&1; then _uu_out=$(sudo -n apt-get update -y -o DPkg::Lock::Timeout=60 $_uu_extra 2>&1); else exit 126; fi; _uu_rc=$?; [ "$_uu_rc" -eq 0 ] && break; case "$_uu_out" in *"is not valid yet"*) if [ "$_uu_clk" -eq 0 ]; then _uu_clk=1; _uu_extra="-o Acquire::Max-FutureTime=900"; continue; fi ;; *"Could not get lock"*|*"Unable to lock"*|*"Unable to acquire"*|*"is held by process"*) if [ "$_uu_la" -lt 6 ]; then _uu_la=$((_uu_la + 1)); sleep 5; continue; fi; _uu_tmp_lists=$(mktemp -d "${TMPDIR:-/tmp}/uu-apt-lists.XXXXXX" 2>/dev/null || true); if [ -n "$_uu_tmp_lists" ]; then chmod 0755 "$_uu_tmp_lists" 2>/dev/null || true; mkdir -p "$_uu_tmp_lists/partial" 2>/dev/null || true; chmod 0777 "$_uu_tmp_lists/partial" 2>/dev/null || true; if [ "$(id -u)" -eq 0 ]; then _uu_out=$(DEBIAN_FRONTEND=noninteractive apt-get update -y -o Dir::State::lists="$_uu_tmp_lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -o APT::Sandbox::User=root $_uu_extra 2>&1); else _uu_out=$(sudo -n apt-get update -y -o Dir::State::lists="$_uu_tmp_lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= $_uu_extra 2>&1); fi; _uu_rc=$?; if [ "$_uu_rc" -eq 0 ]; then UU_APT_LISTS_DIR="$_uu_tmp_lists"; export UU_APT_LISTS_DIR; break; fi; rm -rf -- "$_uu_tmp_lists" 2>/dev/null || true; _uu_tmp_lists=""; fi ;; *"Temporary failure resolving"*|*"Could not resolve"*) if [ "$_uu_da" -lt 3 ]; then _uu_da=$((_uu_da + 1)); sleep 5; continue; fi ;; esac; [ -n "$_uu_out" ] && printf "%s\n" "$_uu_out" | tail -n 6 >&2; exit "$_uu_rc"; done'
   fi
   if [[ ! -f "$shell_script" ]]; then
-    python_encoded=$(base64 -w0 "$python_script") || return 1
+    if ! python_encoded=$(base64 -w0 "$python_script"); then
+      [[ "$_apt_cmd_had_xtrace" == true ]] && set -x
+      return 1
+    fi
     printf '%s && UU_APT_LISTS_DIR="${UU_APT_LISTS_DIR:-}" UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' python3 -c %q' \
       "$refresh_command" "import base64;exec(base64.b64decode('$python_encoded'))"
+    [[ "$_apt_cmd_had_xtrace" == true ]] && set -x
     return 0
   fi
-  shell_encoded=$(base64 -w0 "$shell_script") || return 1
-  python_encoded=$(base64 -w0 "$python_script") || return 1
+  if ! shell_encoded=$(base64 -w0 "$shell_script") || ! python_encoded=$(base64 -w0 "$python_script"); then
+    [[ "$_apt_cmd_had_xtrace" == true ]] && set -x
+    return 1
+  fi
   printf '%s && printf %%s %q | base64 -d | UU_APT_LISTS_DIR="${UU_APT_LISTS_DIR:-}" UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' APT_COUNT_PYTHON_B64=%q sh -s' \
     "$refresh_command" "$shell_encoded" "$python_encoded"
+  [[ "$_apt_cmd_had_xtrace" == true ]] && set -x
 }
 
 READ_RPM_UPDATE_COUNTS() {
@@ -292,10 +316,19 @@ PARSE_RPM_UPDATE_COUNTS() {
 }
 
 RPM_COUNT_REMOTE_COMMAND() {
+  local _rpm_cmd_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _rpm_cmd_had_xtrace=true
+    set +x
+  fi
   local script="${RPM_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/rpm-count.py}"
   local encoded
-  encoded=$(base64 -w0 "$script") || return 1
+  if ! encoded=$(base64 -w0 "$script"); then
+    [[ "$_rpm_cmd_had_xtrace" == true ]] && set -x
+    return 1
+  fi
   printf 'python3 -c %q' "import base64;exec(base64.b64decode('$encoded'))"
+  [[ "$_rpm_cmd_had_xtrace" == true ]] && set -x
 }
 
 PARSE_PACKAGE_UPDATE_COUNTS() {
@@ -319,10 +352,19 @@ PARSE_PACKAGE_UPDATE_COUNTS() {
 }
 
 PACKAGE_COUNT_REMOTE_COMMAND() {
+  local _pkg_cmd_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _pkg_cmd_had_xtrace=true
+    set +x
+  fi
   local manager="$1" script="${PACKAGE_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/package-count.sh}"
   local encoded
-  encoded=$(base64 -w0 "$script") || return 1
+  if ! encoded=$(base64 -w0 "$script"); then
+    [[ "$_pkg_cmd_had_xtrace" == true ]] && set -x
+    return 1
+  fi
   printf 'printf %%s %q | base64 -d | sh -s -- %q' "$encoded" "$manager"
+  [[ "$_pkg_cmd_had_xtrace" == true ]] && set -x
 }
 
 CLASSIFY_SSH_EXIT() {
