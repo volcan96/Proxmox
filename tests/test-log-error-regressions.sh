@@ -194,4 +194,131 @@ grep -Fq 'ServerAliveCountMax=6' "$ROOT_DIR/target-runtime.sh"
 grep -Fq "remote_update_env+='UU_DEFER_UPDATE_MAIL=true '" "$ROOT_DIR/update.sh"
 [[ "$(grep -Fc '"$RICM" != true && "${SELF_UPDATE_RUN:-false}" != true' "$ROOT_DIR/update.sh")" -eq 3 ]]
 
+# 7. APT 404 stale-index recovery refreshes lists without cache and retries once
+awk '
+  /^APT_OUTPUT_IS_STALE_FETCH\(\) \{/ { capture=1 }
+  capture { print; if (/^\}$/) { capture=0 } }
+' "$ROOT_DIR/update.sh" > "$WORK_DIR/stale-fetch-helper.sh"
+
+awk '
+  /^UPDATE_CONTAINER \(\) \{/ { copy=1 }
+  /^# VM Update Start/ { if (copy) exit }
+  copy
+' "$ROOT_DIR/update.sh" > "$WORK_DIR/update-container.sh"
+
+(
+  set +u
+  source "$WORK_DIR/stale-fetch-helper.sh"
+  source "$WORK_DIR/update-container.sh"
+
+  # Unit assertions on APT_OUTPUT_IS_STALE_FETCH
+  APT_OUTPUT_IS_STALE_FETCH "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/v/vim/vim.deb  404  Not Found"
+  APT_OUTPUT_IS_STALE_FETCH "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?"
+  APT_OUTPUT_IS_STALE_FETCH "E: Hash Sum mismatch"
+  ! APT_OUTPUT_IS_STALE_FETCH "dpkg: error processing package foo (--configure): subprocess returned error exit status 1"
+
+  # Mocked LXC 100 dist-upgrade: 1st dist-upgrade fails 404, cache-busting update + 2nd dist-upgrade succeeds
+  TEMP_STATE_DIR="$WORK_DIR/state"
+  mkdir -p "$TEMP_STATE_DIR"
+  CHECK_DIST=false
+  HEADLESS=true
+  IN_HEADLESS_MODE=true
+  INCLUDE_PHASED_UPDATES=false
+  DPKG_OPTIONS_STRING="-o Dpkg::Options::=--force-confdef"
+  ERROR_CODE=""
+  OS="ubuntu"
+  UNIFI=""
+  DIST_COUNT_FILE="$WORK_DIR/dist-attempts"
+  printf '0\n' > "$DIST_COUNT_FILE"
+  PCT_LOG="$WORK_DIR/pct-stale.log"
+  : > "$PCT_LOG"
+
+  EFFECTIVE_HEADLESS() { return 0; }
+  APT_FRONTEND_PREFIX() { printf 'DEBIAN_FRONTEND=noninteractive '; }
+  CONTAINER_BACKUP() { return 0; }
+  SCRIPT_ONLY_ENABLED() { return 1; }
+  API_UPDATE_REJECT_UNSAFE_SCRIPT_PATH() { return 0; }
+  REQUIRE_PACKAGE_DATA_INVALIDATION() { return 0; }
+  MARK_PACKAGE_DATA_INVALIDATED() { return 0; }
+  UPDATE_GUEST_INTERNET_RETRY() { return 0; }
+  CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE() { return 0; }
+  DPKG_REPAIR_PREPARE() { return 0; }
+  EXTRAS() { return 0; }
+  TRIM_FILESYSTEM() { return 0; }
+  UPDATE_CHECK() { return 0; }
+  RECORD_UPDATE_RESULT() { return 0; }
+  MARK_PACKAGE_DATA_MUTATION_COMPLETE() { return 0; }
+  ERROR() { printf 'UNEXPECTED_ERROR:%s:%s\n' "$ERROR_CODE" "$ERROR_MSG" >> "$PCT_LOG"; }
+  RUN_UPDATE_COMMAND() {
+    local rc=0
+    UPDATE_STEP_OUTPUT=$("$@" 2>&1) || rc=$?
+    return "$rc"
+  }
+  pct() {
+    if [[ "${1:-}" == config ]]; then
+      printf 'ostype: ubuntu\n'
+      return 0
+    fi
+    if [[ "${3:-}" == hostname ]]; then
+      printf 'GymMane\n'
+      return 0
+    fi
+    local cmd="${6:-}"
+    printf '%s\n' "$cmd" >> "$PCT_LOG"
+    if [[ "$cmd" == *"grep -rnw /etc/apt -e unifi"* ]]; then
+      return 1
+    elif [[ "$cmd" == *"dist-upgrade"* ]]; then
+      local n
+      n=$(cat "$DIST_COUNT_FILE")
+      n=$((n + 1))
+      printf '%s\n' "$n" > "$DIST_COUNT_FILE"
+      if [[ "$n" -eq 1 ]]; then
+        printf 'E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/r/rsync/rsync_3.2.8.deb  404  Not Found\nE: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?\n'
+        return 100
+      fi
+      return 0
+    fi
+    return 0
+  }
+
+  UPDATE_CONTAINER 100 >/dev/null
+  [[ -z "$ERROR_CODE" ]] || { echo "expected LXC 100 stale-404 retry to succeed, got ERROR_CODE=$ERROR_CODE" >&2; exit 1; }
+  [[ "$(cat "$DIST_COUNT_FILE")" -eq 2 ]] || { echo "expected 2 dist-upgrade attempts, got $(cat "$DIST_COUNT_FILE")" >&2; exit 1; }
+  grep -Fq 'Acquire::http::No-Cache=true' "$PCT_LOG"
+  grep -Fq 'find /var/lib/apt/lists -maxdepth 1 -type f -delete' "$PCT_LOG"
+  ! grep -Fq 'UNEXPECTED_ERROR:' "$PCT_LOG"
+
+  # Non-fetch error (e.g. exit 100 broken dep) must NOT retry and must preserve exit code 100
+  ERROR_CODE=""
+  printf '0\n' > "$DIST_COUNT_FILE"
+  : > "$PCT_LOG"
+  pct() {
+    if [[ "${1:-}" == config ]]; then
+      printf 'ostype: ubuntu\n'
+      return 0
+    fi
+    if [[ "${3:-}" == hostname ]]; then
+      printf 'GymMane\n'
+      return 0
+    fi
+    local cmd="${6:-}"
+    printf '%s\n' "$cmd" >> "$PCT_LOG"
+    if [[ "$cmd" == *"grep -rnw /etc/apt -e unifi"* ]]; then
+      return 1
+    elif [[ "$cmd" == *"dist-upgrade"* ]]; then
+      local n
+      n=$(cat "$DIST_COUNT_FILE")
+      n=$((n + 1))
+      printf '%s\n' "$n" > "$DIST_COUNT_FILE"
+      printf 'E: Sub-process /usr/bin/dpkg returned an error code (1)\n'
+      return 100
+    fi
+    return 0
+  }
+  UPDATE_CONTAINER 100 >/dev/null
+  [[ "$(cat "$DIST_COUNT_FILE")" -eq 1 ]] || { echo "non-fetch error must not retry, got $(cat "$DIST_COUNT_FILE") attempts" >&2; exit 1; }
+  [[ "$ERROR_CODE" == "100" ]] || { echo "expected preserved exit code 100, got $ERROR_CODE" >&2; exit 1; }
+)
+echo 'APT 404 stale-index retry recovery: PASS'
+
 echo 'All log error regression tests: PASS'

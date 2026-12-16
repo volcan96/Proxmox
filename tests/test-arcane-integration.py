@@ -1705,6 +1705,143 @@ def test_patch_classification_compose_paths_and_fuzzy_mapping():
     assert "containerd image store" in res_err["message"]
 
 
+def test_rebuild_false_positive_filtering_and_mapping_mismatch():
+    # 1. Dangling untagged images and explicit remote-registry images must NOT be flagged as local builds
+    assert arcane._is_local_image({
+        "id": "sha256:1154be0f037a59767",
+        "repoTags": ["<none>:<none>"],
+        "repoDigests": [],
+        "updateInfo": {"error": "locally built image has no registry source"},
+    }) is False
+    assert arcane._is_local_image({
+        "id": "sha256:aaa",
+        "repoTags": ["ghcr.io/getarcaneapp/agent:latest"],
+        "repoDigests": [],
+        "updateInfo": {"reason": "Skipped: locally built image"},
+    }) is False
+    assert arcane._is_local_image({
+        "id": "sha256:bbb",
+        "repoTags": ["lscr.io/linuxserver/beets:latest"],
+        "repoDigests": [],
+    }) is False
+    assert arcane._is_local_image({
+        "id": "sha256:ccc",
+        "repoTags": ["registry.gitlab.com/bockiii/deemix-docker:latest"],
+        "repoDigests": [],
+    }) is False
+    assert arcane._is_local_image({
+        "id": "sha256:ddd",
+        "repoTags": ["postgres:17"],
+        "repoDigests": ["postgres@sha256:123456"],
+        "updateInfo": {"error": "locally built image"},
+    }) is False
+    # Local registry images (localhost) without digest remain local
+    assert arcane._is_local_image({
+        "id": "sha256:eee",
+        "repoTags": ["localhost:5000/my-app:latest"],
+        "repoDigests": [],
+    }) is True
+
+    # 2. Compose directory verified as having no build: directive clears Docker Hub images (warning=False)
+    client = arcane.ArcaneClient("http://127.0.0.1:9", "arc_test_key_1234567890", verify_tls=True, cache_ttl=10)
+    client.list_agents = lambda force=False: [{"id": "agent-dockge", "name": "dockge", "status": "online"}]
+    client.fetch_agent_vulnerabilities = lambda aid, **kw: {"summaries": []}
+
+    def fake_dockge_req(method, path, body=None, **kw):
+        if path.endswith("/images"):
+            return {
+                "images": [
+                    {"id": "sha256:1", "repoTags": ["ghcr.io/getarcaneapp/agent:latest"], "repoDigests": []},
+                    {"id": "sha256:2", "repoTags": ["louislam/dockge:1"], "repoDigests": []},
+                ]
+            }
+        if path.endswith("/projects"):
+            return {"projects": []}
+        if path.endswith("/containers"):
+            return {
+                "containers": [
+                    {
+                        "id": "c1",
+                        "image": "louislam/dockge:1",
+                        "labels": {"com.docker.compose.project.working_dir": "/opt/dockge"},
+                    }
+                ]
+            }
+        if path.endswith("/images/vulnerabilities/summaries"):
+            return {"summaries": []}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_dockge_req
+    res_ok = client.rebuild_local_images(
+        "agent-dockge",
+        target_spec={"canonical_id": "109", "target_id": "109", "display_name": "109 (dockge)", "runner_kind": "lxc"},
+        executor=lambda _spec, _script, **kw: (
+            kw["log_fn"]("[PorkMox Rebuild] SKIP: No build: directive found in Compose files under /opt/dockge")
+            or kw["log_fn"]("[PorkMox Rebuild] Summary: rebuilt=0 failed=0")
+            or 0
+        ),
+    )
+    assert res_ok["warning"] is False, f"Expected clean success for registry-only Compose stack: {res_ok}"
+    assert res_ok["status"] == "success"
+    assert res_ok["unlinked_local_images"] == []
+    assert "pre-built registry images" in res_ok["message"]
+
+    # 3. All probed Compose dirs missing on mapped target surfaces a clear mapping-mismatch warning
+    res_miss = client.rebuild_local_images(
+        "agent-dockge",
+        target_spec={"canonical_id": "122", "target_id": "122", "display_name": "122 (n8n)", "runner_kind": "lxc"},
+        executor=lambda _spec, _script, **kw: (
+            kw["log_fn"]("[PorkMox Rebuild] SKIP: Directory not found: /opt/dockge")
+            or kw["log_fn"]("[PorkMox Rebuild] Summary: rebuilt=0 failed=0")
+            or 0
+        ),
+    )
+    assert res_miss["warning"] is True
+    assert res_miss["status"] == "completed_with_warnings"
+    assert res_miss["unlinked_local_images"] == []
+    assert "exist on 122 (n8n)" in res_miss["message"]
+    assert "Connection & Settings" in res_miss["message"]
+    assert "docker build" not in res_miss["message"]
+
+    # 4. Dangling <none>:<none> images do not block probing/rebuilding real Compose stacks (docker-arr case)
+    def fake_arr_req(method, path, body=None, **kw):
+        if path.endswith("/images"):
+            return {
+                "images": [
+                    {"id": "sha256:1154be0f037a59767", "repoTags": ["<none>:<none>"], "repoDigests": [], "updateInfo": {"error": "locally built"}},
+                    {"id": "sha256:22222222222222222", "repoTags": ["media-req:latest"]},
+                ]
+            }
+        if path.endswith("/projects"):
+            return {"projects": []}
+        if path.endswith("/containers"):
+            return {
+                "containers": [
+                    {
+                        "id": "c-media",
+                        "image": "media-req:latest",
+                        "labels": {"com.docker.compose.project.working_dir": "/opt/media-req"},
+                    }
+                ]
+            }
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_arr_req
+    client.scan_agent_vulnerabilities = lambda aid, **kw: {"bulk": True}
+    res_arr = client.rebuild_local_images(
+        "agent-dockge",
+        target_spec={"canonical_id": "130", "target_id": "130", "display_name": "130 (docker-arr)", "runner_kind": "lxc"},
+        executor=lambda _spec, _script, **kw: (
+            kw["log_fn"]("[PorkMox Rebuild] OK: Rebuilt and restarted /opt/media-req")
+            or kw["log_fn"]("[PorkMox Rebuild] Summary: rebuilt=1 failed=0")
+            or 0
+        ),
+    )
+    assert res_arr["warning"] is False, f"Dangling images should not cause warning: {res_arr}"
+    assert res_arr["rebuilt_compose_dirs"] == ["/opt/media-req"]
+    assert res_arr["unlinked_local_images"] == []
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -1719,4 +1856,5 @@ if __name__ == "__main__":
     test_security_gate_guidance_and_bypass()
     test_rebuild_local_images_and_allowlist()
     test_patch_classification_compose_paths_and_fuzzy_mapping()
+    test_rebuild_false_positive_filtering_and_mapping_mismatch()
     print("OK: all Arcane integration tests passed")

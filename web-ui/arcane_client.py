@@ -743,13 +743,47 @@ def _extract_image_names(img: dict[str, Any]) -> list[str]:
     return names
 
 
+def _has_remote_registry_host(image_ref: str) -> bool:
+    """Return True when image_ref specifies an explicit remote registry hostname (excluding localhost)."""
+    ref = str(image_ref or "").strip()
+    if "/" not in ref:
+        return False
+    first_seg = ref.split("/", 1)[0].strip().lower()
+    if not first_seg or ("." not in first_seg and ":" not in first_seg):
+        return False
+    host_only = first_seg.split(":", 1)[0]
+    return host_only not in {"localhost", "127.0.0.1", "::1"}
+
+
 def _is_local_image(img: dict[str, Any]) -> bool:
     """Detect whether an Arcane/Docker image object represents a locally built image."""
     if not isinstance(img, dict):
         return False
+    # Dangling/untagged layers (<none>:<none>, raw sha256 IDs) cannot be rebuilt with docker build
+    names = _extract_image_names(img)
+    if not names:
+        return False
+    has_local_tag = str(img.get("tag") or "").strip().lower() == "local" or any(
+        ":" in name.rsplit("/", 1)[-1] and name.rsplit("/", 1)[-1].rsplit(":", 1)[-1].strip().lower() == "local"
+        for name in names
+    )
     for flag in ("isLocal", "is_local", "local", "builtLocally", "built_locally", "isCustom", "is_custom", "locallyBuilt"):
         if img.get(flag) is True:
             return True
+    # Check RepoDigests before generic updateInfo errors: an image with a registry digest was pulled upstream
+    has_digest_key = False
+    for digest_key in ("repoDigests", "RepoDigests", "repo_digests"):
+        if digest_key in img:
+            has_digest_key = True
+            raw_digests = img.get(digest_key)
+            has_digest = isinstance(raw_digests, list) and any(str(d or "").strip() for d in raw_digests)
+            if has_digest:
+                return False
+            break
+    # Images pointing at an explicit remote registry (ghcr.io, lscr.io, registry.gitlab.com, etc.)
+    # are upstream registry images unless explicitly tagged :local
+    if not has_local_tag and all(_has_remote_registry_host(n) for n in names):
+        return False
     for src_key in ("source", "origin", "buildSource", "updateStatus", "update_status"):
         src_val = str(img.get(src_key) or "").strip().lower()
         if src_val in {"local", "local-build", "local_build", "built-locally", "custom"}:
@@ -766,20 +800,11 @@ def _is_local_image(img: dict[str, Any]) -> bool:
             if "local build" in ui_val or "locally built" in ui_val or "built locally" in ui_val:
                 return True
     # Docker leaves RepoDigests empty for locally built images that were never pulled/pushed
-    for digest_key in ("repoDigests", "RepoDigests", "repo_digests"):
-        if digest_key in img:
-            raw_digests = img.get(digest_key)
-            has_digest = isinstance(raw_digests, list) and any(str(d or "").strip() for d in raw_digests)
-            if not has_digest and _extract_image_names(img):
-                return True
-            return False
-    # Fallback when Arcane omits repoDigests from list payloads: detect explicit :local tag
-    if str(img.get("tag") or "").strip().lower() == "local":
+    if has_digest_key:
         return True
-    for name in _extract_image_names(img):
-        last_seg = name.rsplit("/", 1)[-1]
-        if ":" in last_seg and last_seg.rsplit(":", 1)[-1].strip().lower() == "local":
-            return True
+    # Fallback when Arcane omits repoDigests from list payloads: detect explicit :local tag
+    if has_local_tag:
+        return True
     return False
 
 
@@ -3187,6 +3212,7 @@ class ArcaneClient:
             log(f"[Arcane] Could not list Arcane projects on agent {aid}: {error}")
 
         buildable_projects: list[dict[str, Any]] = []
+        verified_project_registry_images: set[str] = set()
         for proj in projects:
             if not isinstance(proj, dict):
                 continue
@@ -3204,18 +3230,25 @@ class ArcaneClient:
                     raise
             proj_images = _project_image_names(detail)
             has_build = _project_has_build_directive(detail)
+            has_compose_yaml = any(
+                isinstance(detail.get(k), str) and str(detail.get(k)).strip()
+                for k in ("composeContent", "compose_content", "compose", "composeYaml", "compose_yaml", "yaml", "content", "rawCompose")
+            )
             matches_local = any(_match_image_name(img_name, local_image_names) for img_name in proj_images)
-            if has_build or matches_local:
+            if has_build or (matches_local and not has_compose_yaml):
                 buildable_projects.append({
                     "id": pid,
                     "name": pname,
                     "images": proj_images,
                     "has_build": has_build,
                 })
+            elif matches_local and has_compose_yaml and proj_images:
+                # Project YAML was inspected and confirmed to use image: without build:
+                verified_project_registry_images.update(proj_images)
 
         rebuilt_projects: list[str] = []
         rebuilt_compose_dirs: list[str] = []
-        covered_local_names: set[str] = set()
+        covered_local_names: set[str] = set(verified_project_registry_images)
         errors: list[str] = []
 
         # Tier 1: Rebuild buildable Arcane Compose projects via Arcane Manager API
@@ -3287,7 +3320,10 @@ class ArcaneClient:
                 compose_dirs_by_dir.setdefault(wd, set()).add(c_img)
 
         unmapped_compose_dirs: list[str] = []
+        missing_compose_dirs: list[str] = []
+        verified_no_build_dirs: list[str] = []
         checked_compose_dirs = 0
+        target_label = aid
         if compose_dirs_by_dir:
             target_dirs = sorted(compose_dirs_by_dir.keys())
             if target_spec:
@@ -3307,26 +3343,53 @@ class ArcaneClient:
                 script = build_local_compose_rebuild_script(target_dirs, no_cache=no_cache, pull=pull)
                 run_fn = executor if callable(executor) else execute_target_install_script
                 reported_rebuilt: list[str] = []
+                reported_no_build: list[str] = []
+                reported_missing: list[str] = []
 
                 def capture_log(line: str) -> None:
                     log(line)
                     text = str(line or "").strip()
-                    prefix = "[PorkMox Rebuild] OK: Rebuilt and restarted "
-                    if text.startswith(prefix):
-                        wd_done = text[len(prefix):].strip()
+                    prefix_ok = "[PorkMox Rebuild] OK: Rebuilt and restarted "
+                    prefix_no_build = "[PorkMox Rebuild] SKIP: No build: directive found in Compose files under "
+                    prefix_missing = "[PorkMox Rebuild] SKIP: Directory not found: "
+                    if text.startswith(prefix_ok):
+                        wd_done = text[len(prefix_ok):].strip()
                         if wd_done in compose_dirs_by_dir and wd_done not in reported_rebuilt:
                             reported_rebuilt.append(wd_done)
+                    elif text.startswith(prefix_no_build):
+                        wd_skip = text[len(prefix_no_build):].strip()
+                        if wd_skip in compose_dirs_by_dir and wd_skip not in reported_no_build:
+                            reported_no_build.append(wd_skip)
+                    elif text.startswith(prefix_missing):
+                        wd_miss = text[len(prefix_missing):].strip()
+                        if wd_miss in compose_dirs_by_dir and wd_miss not in reported_missing:
+                            reported_missing.append(wd_miss)
 
                 rc = run_fn(target_spec, script, log_fn=capture_log, timeout=600)
                 for wd in reported_rebuilt:
                     rebuilt_compose_dirs.append(wd)
                     covered_local_names.update(compose_dirs_by_dir[wd])
+                for wd in reported_no_build:
+                    verified_no_build_dirs.append(wd)
+                    covered_local_names.update(compose_dirs_by_dir[wd])
+                if reported_missing and len(reported_missing) == len(target_dirs):
+                    missing_compose_dirs = list(reported_missing)
+                    for wd in reported_missing:
+                        covered_local_names.update(compose_dirs_by_dir[wd])
+                    miss_word = "directory" if len(missing_compose_dirs) == 1 else "directories"
+                    log(
+                        f"[Arcane] WARNING: None of the {len(missing_compose_dirs)} Compose {miss_word} "
+                        f"({', '.join(missing_compose_dirs[:4])}) exist on {target_label}. "
+                        "Verify this Arcane agent is mapped to the correct Proxmox LXC/VM in Connection & Settings."
+                    )
                 if rc != 0:
                     msg = f"Remote Docker Compose rebuild on {target_label} exited with code {rc}."
                     errors.append(msg)
                     log(f"[Arcane] WARNING: {msg}")
             elif local_image_names:
                 unmapped_compose_dirs = target_dirs
+                for wd in target_dirs:
+                    covered_local_names.update(compose_dirs_by_dir[wd])
                 log(
                     f"[Arcane] WARNING: Local image(s) belong to Compose director{'y' if len(target_dirs) == 1 else 'ies'} "
                     f"{', '.join(target_dirs)}, which are outside Arcane Projects and this agent is not mapped to a Proxmox host/LXC/VM. "
@@ -3394,10 +3457,19 @@ class ArcaneClient:
                     f"Rebuilt {' + '.join(parts)} with fresh base layers "
                     f"({before_vuln['total']} → {after_vuln['total']} total CVEs)."
                 )
-            if errors or unlinked_local:
+            if errors or unlinked_local or missing_compose_dirs:
                 warning = True
                 if unlinked_local:
                     message += f" {len(unlinked_local)} standalone local image(s) still require manual docker build."
+                if missing_compose_dirs:
+                    message += f" Could not find Compose directories on {target_label}; verify agent mapping."
+        elif missing_compose_dirs:
+            warning = True
+            miss_word = "directory" if len(missing_compose_dirs) == 1 else "directories"
+            message = (
+                f"None of the {len(missing_compose_dirs)} Compose {miss_word} ({', '.join(missing_compose_dirs[:3])}) "
+                f"exist on {target_label}. Verify this agent is mapped to the right Proxmox LXC/VM in Connection & Settings."
+            )
         elif unmapped_compose_dirs:
             warning = True
             message = (
@@ -3412,10 +3484,17 @@ class ArcaneClient:
                 "Rebuild manually with 'docker build --pull --no-cache' from their Dockerfile directory."
             )
         elif checked_compose_dirs > 0:
-            message = (
-                f"No buildable local Compose projects found "
-                f"(checked {checked_compose_dirs} stack director{'y' if checked_compose_dirs == 1 else 'ies'})."
-            )
+            dir_word = "directory" if checked_compose_dirs == 1 else "directories"
+            if verified_no_build_dirs:
+                message = (
+                    f"No buildable local Compose projects found "
+                    f"(checked {checked_compose_dirs} stack {dir_word}; all use pre-built registry images)."
+                )
+            else:
+                message = (
+                    f"No buildable local Compose projects found "
+                    f"(checked {checked_compose_dirs} stack {dir_word})."
+                )
         else:
             message = "No local (custom-built) Docker images or buildable Compose projects found on this agent."
 

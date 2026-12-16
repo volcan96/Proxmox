@@ -752,6 +752,15 @@ APT_COMMAND() {
   fi
 }
 
+APT_OUTPUT_IS_STALE_FETCH() {
+  local output="${1:-}"
+  [[ "$output" == *"Failed to fetch"* ||
+     "$output" == *"404  Not Found"* ||
+     "$output" == *"404 Not Found"* ||
+     "$output" == *"Unable to fetch some archives"* ||
+     "$output" == *"Hash Sum mismatch"* ]]
+}
+
 # Optional dpkg repair is deliberately a preflight, not a generic APT error
 # retry. dpkg --audit is read-only and only a non-empty successful result is
 # considered proof of an interrupted package configuration. Every transport
@@ -2964,25 +2973,35 @@ UPDATE_HOST_ITSELF () {
     ERROR
     return
   fi
+  local -a host_apt_args=()
   if EFFECTIVE_HEADLESS; then
-    echo -e "\n${OR:-}--- APT UPGRADE HEADLESS ---${CL:-}" && \
+    echo -e "\n${OR:-}--- APT UPGRADE HEADLESS ---${CL:-}"
     if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-      RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      host_apt_args=("${DPKG_OPTIONS[@]}" dist-upgrade -y)
     else
-      RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      host_apt_args=("${DPKG_OPTIONS[@]}" -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y)
     fi
-    if [[ $ERROR_CODE != "" ]]; then return; fi
   else
+    echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
     if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-      echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}" && \
-      RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-      if [[ $ERROR_CODE != "" ]]; then return; fi
+      host_apt_args=("${DPKG_OPTIONS[@]}" dist-upgrade -y)
     else
-      echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}" && \
-      RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-      if [[ $ERROR_CODE != "" ]]; then return; fi
+      host_apt_args=("${DPKG_OPTIONS[@]}" -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y)
     fi
   fi
+  RUN_UPDATE_COMMAND APT_COMMAND "${host_apt_args[@]}" || {
+    local _apt_rc=$?
+    if declare -F APT_OUTPUT_IS_STALE_FETCH >/dev/null 2>&1 && APT_OUTPUT_IS_STALE_FETCH "$UPDATE_STEP_OUTPUT"; then
+      echo -e "${OR:-}APT archive fetch failed (stale mirror index / 404); refreshing APT lists without cache and retrying once...${CL:-}"
+      find /var/lib/apt/lists -maxdepth 1 -type f -delete 2>/dev/null || true
+      rm -rf /var/lib/apt/lists/partial/* 2>/dev/null || true
+      RUN_UPDATE_COMMAND APT_COMMAND update -y -o DPkg::Lock::Timeout=60 -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true -o Acquire::BrokenProxy=true -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800 &&
+      RUN_UPDATE_COMMAND APT_COMMAND "${host_apt_args[@]}"
+    else
+      (exit "$_apt_rc")
+    fi
+  } || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+  if [[ $ERROR_CODE != "" ]]; then return; fi
   echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}" && \
   RUN_UPDATE_COMMAND APT_COMMAND --purge autoremove -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
   if [[ $ERROR_CODE != "" ]]; then return; fi
@@ -3280,35 +3299,46 @@ UPDATE_CONTAINER () {
       return 1
     fi
     # Check END
+    local lxc_apt_cmd="" lxc_unifi_refresh=""
+    if [[ "$UNIFI" == true ]]; then
+      lxc_unifi_refresh=" --allow-releaseinfo-change"
+    fi
     if EFFECTIVE_HEADLESS; then
       echo -e "\n${OR:-}--- APT UPGRADE HEADLESS ---${CL:-}"
       if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        lxc_apt_cmd="$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y"
       else
-        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        lxc_apt_cmd="$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y"
       fi
       UNIFI=""
-      if [[ $ERROR_CODE != "" ]]; then return; fi
     elif [[ "$UNIFI" == true ]]; then
       echo -e "\n${OR:-}--- APT UPGRADE HEADLESS (Unifi) ---${CL:-}"
       # Use --force-confdef/--force-confold to suppress Unifi interactive prompts
       if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        lxc_apt_cmd="DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING dist-upgrade -y"
       else
-        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        lxc_apt_cmd="DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y"
       fi
       UNIFI=""
-      if [[ $ERROR_CODE != "" ]]; then return; fi
     else
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
       if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-        if [[ $ERROR_CODE != "" ]]; then return; fi
+        lxc_apt_cmd="$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y"
       else
-        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-        if [[ $ERROR_CODE != "" ]]; then return; fi
+        lxc_apt_cmd="$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y"
       fi
     fi
+    RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$lxc_apt_cmd" || {
+      local _apt_rc=$?
+      if declare -F APT_OUTPUT_IS_STALE_FETCH >/dev/null 2>&1 && APT_OUTPUT_IS_STALE_FETCH "$UPDATE_STEP_OUTPUT"; then
+        echo -e "${OR:-}APT archive fetch failed (stale mirror index / 404); refreshing APT lists without cache and retrying once...${CL:-}"
+        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "find /var/lib/apt/lists -maxdepth 1 -type f -delete 2>/dev/null || true; rm -rf /var/lib/apt/lists/partial/* 2>/dev/null || true; DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true -o Acquire::BrokenProxy=true -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800${lxc_unifi_refresh}" &&
+        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$lxc_apt_cmd"
+      else
+        (exit "$_apt_rc")
+      fi
+    } || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+    if [[ $ERROR_CODE != "" ]]; then return; fi
       echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
       RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get --purge autoremove -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
@@ -3794,15 +3824,24 @@ UPDATE_VM () {
         } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
-        local vm_apt_upgrade
+        local vm_apt_upgrade vm_ssh_cmd
         vm_apt_upgrade=$(VM_APT_UPGRADE_VERB)
         if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-          RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" "${apt_prefix}apt-get ${DPKG_OPTIONS_STRING} ${vm_apt_upgrade} -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-          if [[ $ERROR_CODE != "" ]]; then return; fi
+          vm_ssh_cmd="${apt_prefix}apt-get ${DPKG_OPTIONS_STRING} ${vm_apt_upgrade} -y"
         else
-          RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get ${DPKG_OPTIONS_STRING} -o APT::Get::Always-Include-Phased-Updates=true ${vm_apt_upgrade} -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-          if [[ $ERROR_CODE != "" ]]; then return; fi
+          vm_ssh_cmd="${apt_prefix}apt-get ${DPKG_OPTIONS_STRING} -o APT::Get::Always-Include-Phased-Updates=true ${vm_apt_upgrade} -y"
         fi
+        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "$vm_ssh_cmd" || {
+          local _apt_rc=$?
+          if declare -F APT_OUTPUT_IS_STALE_FETCH >/dev/null 2>&1 && APT_OUTPUT_IS_STALE_FETCH "$UPDATE_STEP_OUTPUT"; then
+            echo -e "${OR:-}APT archive fetch failed (stale mirror index / 404); refreshing APT lists without cache and retrying once...${CL:-}"
+            RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${UPDATE_USER}find /var/lib/apt/lists -maxdepth 1 -type f -delete 2>/dev/null || true; ${UPDATE_USER}rm -rf /var/lib/apt/lists/partial/* 2>/dev/null || true; ${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true -o Acquire::BrokenProxy=true -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800" &&
+            RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "$vm_ssh_cmd"
+          else
+            (exit "$_apt_rc")
+          fi
+        } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        if [[ $ERROR_CODE != "" ]]; then return; fi
         echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
         RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get --purge autoremove -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
@@ -3934,15 +3973,24 @@ UPDATE_VM_QEMU () {
       } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
-      local vm_apt_upgrade
+      local vm_apt_upgrade vm_qga_cmd
       vm_apt_upgrade=$(VM_APT_UPGRADE_VERB)
       if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-        RUN_QEMU_DURABLE "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING $vm_apt_upgrade -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
-        if [[ $ERROR_CODE != "" ]]; then return; fi
+        vm_qga_cmd="DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING $vm_apt_upgrade -y"
       else
-        RUN_QEMU_DURABLE "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true $vm_apt_upgrade -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
-        if [[ $ERROR_CODE != "" ]]; then return; fi
+        vm_qga_cmd="DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true $vm_apt_upgrade -y"
       fi
+      RUN_QEMU_DURABLE "$VM" --timeout 120 -- bash -c "$vm_qga_cmd" || {
+        local _apt_rc=$?
+        if declare -F APT_OUTPUT_IS_STALE_FETCH >/dev/null 2>&1 && APT_OUTPUT_IS_STALE_FETCH "$QEMU_EXEC_OUTPUT"; then
+          echo -e "${OR:-}APT archive fetch failed (stale mirror index / 404); refreshing APT lists without cache and retrying once...${CL:-}"
+          RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "find /var/lib/apt/lists -maxdepth 1 -type f -delete 2>/dev/null || true; rm -rf /var/lib/apt/lists/partial/* 2>/dev/null || true; DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true -o Acquire::BrokenProxy=true -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800" &&
+          RUN_QEMU_DURABLE "$VM" --timeout 120 -- bash -c "$vm_qga_cmd"
+        else
+          (exit "$_apt_rc")
+        fi
+      } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
+      if [[ $ERROR_CODE != "" ]]; then return; fi
       echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
       RUN_QEMU_COMMAND "$VM" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get --purge autoremove -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
