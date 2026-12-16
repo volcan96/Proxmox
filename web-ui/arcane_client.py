@@ -4382,8 +4382,8 @@ def execute_target_install_script(
     return int(proc.returncode)
 
 
-ARCANE_JOB_ID_RE = re.compile(r"^arcane-(?:check|update|scan|patch|rebuild|enroll)-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$")
-ARCANE_JOB_ACTIONS = frozenset({"check", "update", "scan", "patch", "rebuild"})
+ARCANE_JOB_ID_RE = re.compile(r"^arcane-(?:check|update|scan|patch|rebuild|remediate|enroll)-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$")
+ARCANE_JOB_ACTIONS = frozenset({"check", "update", "scan", "patch", "rebuild", "remediate"})
 MAX_STORED_ARCANE_JOBS = 50
 
 
@@ -4537,6 +4537,7 @@ class ArcaneJobManager:
             "scan": "Scanning Docker images (Trivy)",
             "patch": "Patching Docker CVEs (Copacetic)",
             "rebuild": "Rebuilding local Docker images",
+            "remediate": "Fixing CVEs (rebuild local + patch)",
         }
         job_meta: dict[str, Any] = {
             "id": job_id,
@@ -4811,6 +4812,98 @@ class ArcaneJobManager:
                             else:
                                 succeeded += 1
 
+                        elif clean_action == "remediate":
+                            reb_res: dict[str, Any] | None = None
+                            local_info = {"local_images_total": 0, "local_images_vulnerable": 0, "local_images": []}
+                            try:
+                                local_info = client.inspect_agent_local_images(aid, use_cache=False)
+                            except ArcaneAPIError:
+                                pass
+                            if int(local_info.get("local_images_total") or 0) > 0:
+                                self._append_log(
+                                    job_id,
+                                    f"[Arcane] Step 1/2: Found {local_info['local_images_total']} local image(s) on {label}; rebuilding Compose stacks…",
+                                )
+                                reb_res = client.rebuild_local_images(
+                                    aid,
+                                    no_cache=bool(no_cache),
+                                    pull=bool(pull),
+                                    project_backup=do_backup,
+                                    target_spec=specs_map.get(aid),
+                                    initiator=initiator,
+                                    job_unit=job_id,
+                                    log_fn=lambda m: self._append_log(job_id, m),
+                                    executor=executor,
+                                )
+                            else:
+                                self._append_log(
+                                    job_id,
+                                    f"[Arcane] Step 1/2: No locally built images detected on {label}; skipping local rebuild.",
+                                )
+
+                            self._append_log(
+                                job_id,
+                                f"[Arcane] Step 2/2: Patching registry image CVEs via Copacetic on {label}…",
+                            )
+                            patch_res = client.patch_agent_vulnerabilities(
+                                aid,
+                                initiator=initiator,
+                                job_unit=job_id,
+                                log_fn=lambda m: self._append_log(job_id, m),
+                            )
+                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            cves = patch_res.get("cve_counts") or snap.get("cve_counts") or {}
+                            rebuilt_cnt = int((reb_res or {}).get("rebuilt_count") or 0)
+                            patched_cnt = int(patch_res.get("patched_images") or 0)
+                            total_rebuilt += rebuilt_cnt
+                            total_patched += patched_cnt
+                            total_crit += int(cves.get("critical", 0))
+                            total_high += int(cves.get("high", 0))
+                            if mapped_tid and status_file:
+                                record_docker_status(status_file, mapped_tid, snap)
+                            is_warn = bool((reb_res or {}).get("warning")) or bool(patch_res.get("warning"))
+                            summary_bits: list[str] = []
+                            if reb_res is not None:
+                                summary_bits.append(f"rebuilt {rebuilt_cnt} local stack(s)")
+                            if patch_res.get("bulk_patched") or patched_cnt > 0:
+                                summary_bits.append(
+                                    "patched registry images"
+                                    if patch_res.get("bulk_patched") and patched_cnt == 0
+                                    else f"patched {patched_cnt} image(s)"
+                                )
+                            if not summary_bits:
+                                summary_bits.append(patch_res.get("message") or "no patchable images found")
+                            combined_msg = (
+                                f"{', '.join(summary_bits).capitalize()} · "
+                                f"{cves.get('critical', 0)} Crit / {cves.get('high', 0)} High CVEs remaining."
+                            )
+                            if is_warn:
+                                warn_parts = [
+                                    str(r.get("message") or "").strip()
+                                    for r in (reb_res, patch_res)
+                                    if isinstance(r, dict) and r.get("warning") and r.get("message")
+                                ]
+                                if warn_parts:
+                                    combined_msg = f"{combined_msg} ({'; '.join(warn_parts)})"
+                            self._append_log(job_id, f"[{'WARN' if is_warn else 'OK'}] {label}: {combined_msg}")
+                            job_meta["results"][aid] = {
+                                "agent_id": aid,
+                                "agent_name": label,
+                                "status": "completed_with_warnings" if is_warn else "completed",
+                                "rebuilt_count": rebuilt_cnt,
+                                "patched_images": patched_cnt,
+                                "rebuilt_projects": (reb_res or {}).get("rebuilt_projects", []),
+                                "rebuilt_compose_dirs": (reb_res or {}).get("rebuilt_compose_dirs", []),
+                                "unlinked_local_images": (reb_res or {}).get("unlinked_local_images", []),
+                                "cve_counts": cves,
+                                "message": combined_msg,
+                            }
+                            if is_warn:
+                                warned += 1
+                                warning_samples.append(f"{label}: {combined_msg}")
+                            else:
+                                succeeded += 1
+
                     except Exception as error:
                         failed += 1
                         err_text = str(error) or "Unknown Arcane error"
@@ -4862,6 +4955,13 @@ class ArcaneJobManager:
                         summary_msg = (
                             f"Rebuilt local images across {total}/{total} agent{'s' if total != 1 else ''} "
                             f"({total_rebuilt} project{'s' if total_rebuilt != 1 else ''}/stack{'s' if total_rebuilt != 1 else ''} rebuilt)."
+                        )
+                    elif clean_action == "remediate":
+                        summary_msg = (
+                            f"Fixed CVEs across {total}/{total} agent{'s' if total != 1 else ''} "
+                            f"({total_rebuilt} local stack{'s' if total_rebuilt != 1 else ''} rebuilt, "
+                            f"{total_patched} image{'s' if total_patched != 1 else ''} patched · "
+                            f"{total_crit} Crit / {total_high} High remaining)."
                         )
                     else:
                         summary_msg = f"Updated {total}/{total} agent{'s' if total != 1 else ''} via Arcane."

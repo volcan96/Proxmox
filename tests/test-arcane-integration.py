@@ -1842,6 +1842,90 @@ def test_rebuild_false_positive_filtering_and_mapping_mismatch():
     assert res_arr["unlinked_local_images"] == []
 
 
+def test_guided_cve_remediation_action_and_ui():
+    assert "remediate" in arcane.ARCANE_JOB_ACTIONS
+
+    # 1. Verify UI exposes the guided CVE Patching & Local Image Rebuilds controls
+    for marker in (
+        'id="arcane-remediation-panel"',
+        'id="arcane-quick-remediate"',
+        'id="arcane-quick-patch"',
+        'id="arcane-quick-rebuild-vuln"',
+        'id="arcane-quick-rebuild-all"',
+        'id="arcane-rebuild-nocache"',
+        'data-ag-local',
+        'data-ag-remediate',
+        'data-aj-remediate-blocked',
+        'data-arcane-remediate',
+    ):
+        assert marker in server_mod.PAGE, f"Missing guided CVE remediation UI marker: {marker}"
+
+    # 2. End-to-end remediate job: rebuilds local Compose image AND patches registry images with Copacetic
+    state = MockArcaneState()
+    state.critical_cves = 2
+    state.high_cves = 1
+    state.clear_cves_on_build = True
+    state.custom_images = [
+        {"id": "sha256:loc111", "repoTags": ["my-local-app:latest"], "repoDigests": []},
+        {"id": "sha256:reg222", "repoTags": ["nginx:latest"], "repoDigests": ["nginx@sha256:aaa"]},
+    ]
+    state.custom_projects = [{"id": "proj-loc", "name": "local-app"}]
+    state.project_details = {
+        "proj-loc": {
+            "id": "proj-loc",
+            "name": "local-app",
+            "composeContent": "services:\n  app:\n    build: .\n    image: my-local-app:latest\n",
+        }
+    }
+    state.custom_containers = [
+        {"id": "c-loc", "name": "local-app", "image": "my-local-app:latest", "state": "running", "labels": {}},
+        {"id": "c-reg", "name": "nginx", "image": "nginx:latest", "state": "running", "labels": {}},
+    ]
+
+    srv, base_url = start_mock_arcane_server(state)
+    try:
+        arcane.invalidate_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = arcane.ArcaneJobManager(Path(tmp) / "jobs")
+            cfg = {
+                "enabled": True,
+                "url": base_url,
+                "api_key": state.expected_key,
+                "verify_tls": True,
+                "mappings": {"105": "agent-105"},
+                "target_options": {},
+            }
+            job = mgr.start_job(
+                cfg,
+                "remediate",
+                ["agent-105"],
+                agent_names={"agent-105": "docker-media"},
+                initiator="admin",
+                no_cache=False,
+                pull=True,
+            )
+            assert arcane.ARCANE_JOB_ID_RE.fullmatch(job["id"])
+            deadline = time.monotonic() + 10.0
+            final = job
+            while time.monotonic() < deadline:
+                final = mgr.get_job(job["id"])
+                if final and final.get("state") != "running":
+                    break
+                time.sleep(0.05)
+            assert final is not None
+            assert final["state"] == "completed", f"Expected clean remediate completion: {final}"
+            res = final["results"]["agent-105"]
+            assert res["rebuilt_projects"] == ["local-app"]
+            assert any(p.endswith("/projects/proj-loc/build") and b == {"pull": True} for p, b in state.build_calls)
+            assert any(p.endswith("/projects/proj-loc/deploy?action=up") for p in state.deploy_calls)
+            log_text = mgr.read_log(job["id"]) or ""
+            assert "Step 1/2" in log_text
+            assert "Step 2/2" in log_text
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -1857,4 +1941,6 @@ if __name__ == "__main__":
     test_rebuild_local_images_and_allowlist()
     test_patch_classification_compose_paths_and_fuzzy_mapping()
     test_rebuild_false_positive_filtering_and_mapping_mismatch()
+    test_guided_cve_remediation_action_and_ui()
     print("OK: all Arcane integration tests passed")
+

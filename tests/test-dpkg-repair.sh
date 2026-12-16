@@ -65,10 +65,10 @@ DPKG_REPAIR_RUN_SSH audit 127.0.0.1 22 root
 DPKG_REPAIR_RUN_SSH repair 127.0.0.1 22 root
 DPKG_REPAIR_RUN_QGA audit 986
 DPKG_REPAIR_RUN_QGA repair 986
-grep -Fq 'dpkg --audit' "$MOCK_LOG"
-grep -Fq 'pct 115 bash -c dpkg --audit' "$MOCK_LOG"
-grep -Fq 'ssh 127.0.0.1 22 root bash -c dpkg --audit' "$MOCK_LOG"
-grep -Fq 'qga 986 --timeout 120 -- bash -c dpkg --audit' "$MOCK_LOG"
+grep -Fq 'env LC_ALL=C LANG=C dpkg --audit' "$MOCK_LOG"
+grep -Fq 'pct 115 env LC_ALL=C LANG=C dpkg --audit' "$MOCK_LOG"
+grep -Fq 'ssh 127.0.0.1 22 root LC_ALL=C LANG=C dpkg --audit 2>/dev/null' "$MOCK_LOG"
+grep -Fq 'qga 986 --timeout 120 -- env LC_ALL=C LANG=C sh -c dpkg --audit 2>/dev/null' "$MOCK_LOG"
 : > "$MOCK_LOG"
 
 APT_AUTO_REPAIR_DPKG=true
@@ -78,6 +78,29 @@ MOCK_STATE=clean
 DPKG_REPAIR_PREPARE lxc:clean 'LXC clean' mock_runner
 [[ "$(wc -l < "$MOCK_LOG")" -eq 1 ]]
 grep -Fxq audit "$MOCK_LOG"
+
+# Unrelated stderr warnings (such as bash setlocale warnings on LXCs without
+# en_US.UTF-8) must never be mistaken for dpkg --audit output.
+locale_warning_runner() {
+  local action="$1"
+  printf '%s\n' "$action" >> "$MOCK_LOG"
+  case "$action" in
+    audit)
+      printf 'bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)\n' >&2
+      return 0
+      ;;
+    repair)
+      return 0
+      ;;
+    *) return 2 ;;
+  esac
+}
+DPKG_REPAIR_CHECKED=()
+: > "$MOCK_LOG"
+DPKG_REPAIR_PREPARE lxc:100 'LXC 100' locale_warning_runner > "$2/locale.out"
+[[ "$(wc -l < "$MOCK_LOG")" -eq 1 ]]
+grep -Fxq audit "$MOCK_LOG"
+[[ -z "$DPKG_REPAIR_ERROR" ]]
 
 DPKG_REPAIR_CHECKED=()
 : > "$MOCK_LOG"

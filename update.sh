@@ -779,10 +779,10 @@ DPKG_REPAIR_RUN_LOCAL() {
   local action="$1"
   case "$action" in
     audit)
-      timeout "$DPKG_REPAIR_TIMEOUT" dpkg --audit
+      timeout "$DPKG_REPAIR_TIMEOUT" env LC_ALL=C LANG=C dpkg --audit
       ;;
     repair)
-      timeout "$DPKG_REPAIR_TIMEOUT" env DEBIAN_FRONTEND=noninteractive \
+      timeout "$DPKG_REPAIR_TIMEOUT" env LC_ALL=C LANG=C DEBIAN_FRONTEND=noninteractive \
         dpkg --configure -a --force-confdef --force-confold
       ;;
     *) return 2 ;;
@@ -795,12 +795,12 @@ DPKG_REPAIR_RUN_LXC() {
   case "$action" in
     audit)
       UU_CHECK_PCT_COMMAND_TIMEOUT="$DPKG_REPAIR_TIMEOUT" \
-        RUN_PCT_COMMAND "$target" bash -c 'dpkg --audit'
+        RUN_PCT_COMMAND "$target" env LC_ALL=C LANG=C dpkg --audit
       ;;
     repair)
       UU_CHECK_PCT_COMMAND_TIMEOUT="$DPKG_REPAIR_TIMEOUT" \
-        RUN_PCT_COMMAND "$target" bash -c \
-        'DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold'
+        RUN_PCT_COMMAND "$target" env LC_ALL=C LANG=C DEBIAN_FRONTEND=noninteractive \
+        dpkg --configure -a --force-confdef --force-confold
       ;;
     *) return 2 ;;
   esac
@@ -812,12 +812,12 @@ DPKG_REPAIR_RUN_SSH() {
   case "$action" in
     audit)
       UU_SSH_COMMAND_TIMEOUT="$DPKG_REPAIR_TIMEOUT" \
-        RUN_SSH_COMMAND "$host" "$port" "$user" 'dpkg --audit'
+        RUN_SSH_COMMAND "$host" "$port" "$user" 'LC_ALL=C LANG=C dpkg --audit 2>/dev/null'
       ;;
     repair)
       UU_SSH_COMMAND_TIMEOUT="$DPKG_REPAIR_TIMEOUT" \
         RUN_SSH_COMMAND "$host" "$port" "$user" \
-        'DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold'
+        'LC_ALL=C LANG=C DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold'
       ;;
     *) return 2 ;
   esac
@@ -829,11 +829,12 @@ DPKG_REPAIR_RUN_QGA() {
   case "$action" in
     audit)
       RUN_QEMU_COMMAND "$target" --timeout "$DPKG_REPAIR_TIMEOUT" -- \
-        bash -c 'dpkg --audit'
+        env LC_ALL=C LANG=C sh -c 'dpkg --audit 2>/dev/null'
       ;;
     repair)
       RUN_QEMU_COMMAND "$target" --timeout "$DPKG_REPAIR_TIMEOUT" -- \
-        bash -c 'DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold'
+        env LC_ALL=C LANG=C DEBIAN_FRONTEND=noninteractive \
+        dpkg --configure -a --force-confdef --force-confold
       ;;
     *) return 2 ;
   esac
@@ -847,15 +848,16 @@ DPKG_REPAIR_PREPARE() {
   [[ -n "${DPKG_REPAIR_CHECKED[$key]+set}" ]] && return 0
   DPKG_REPAIR_CHECKED["$key"]=true
 
-  # Suppress bash xtrace while capturing stderr from the audit runner so
-  # DEBUG=true trace lines (++ ...) are never mistaken for dpkg --audit output.
+  # Suppress bash xtrace and discard stderr while capturing dpkg --audit stdout
+  # so DEBUG=true trace lines (++ ...) and unrelated guest warnings (such as
+  # bash: warning: setlocale) are never mistaken for broken dpkg package state.
   _dpkg_had_xtrace=false
   if [[ $- == *x* ]]; then
     _dpkg_had_xtrace=true
     set +x
   fi
   audit_rc=0
-  audit_output=$("$runner" audit "$@" 2>&1) || audit_rc=$?
+  audit_output=$("$runner" audit "$@" 2>/dev/null) || audit_rc=$?
   if [[ "$_dpkg_had_xtrace" == true ]]; then set -x; fi
   if [[ "$audit_rc" -ne 0 ]]; then
     # An unavailable read-only probe is not proof of a broken dpkg state.
@@ -883,7 +885,7 @@ DPKG_REPAIR_PREPARE() {
     set +x
   fi
   audit_rc=0
-  audit_output=$("$runner" audit "$@" 2>&1) || audit_rc=$?
+  audit_output=$("$runner" audit "$@" 2>/dev/null) || audit_rc=$?
   if [[ "$_dpkg_had_xtrace" == true ]]; then set -x; fi
   if [[ "$audit_rc" -ne 0 || -n "${audit_output//[[:space:]]/}" ]]; then
     DPKG_REPAIR_ERROR="DPKG_REPAIR_FAILED"
