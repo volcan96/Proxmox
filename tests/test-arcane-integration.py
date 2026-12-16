@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -1282,6 +1283,72 @@ def test_remove_offline_arcane_agent():
         srv.server_close()
 
 
+def test_security_gate_guidance_and_bypass():
+    state = MockArcaneState()
+    state.critical_cves = 2
+    state.high_cves = 5
+    srv, base_url = start_mock_arcane_server(state)
+    try:
+        arcane.invalidate_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = arcane.ArcaneJobManager(Path(tmp) / "jobs")
+            cfg = {
+                "enabled": True,
+                "url": base_url,
+                "api_key": state.expected_key,
+                "verify_tls": True,
+                "block_on": "high",
+                "block_mode": "enforce",
+                "mappings": {},
+                "target_options": {},
+            }
+
+            # 1. Enforce mode blocks update and emits structured ARCANE_SECURITY_GATE_BLOCKED diagnostic + log guidance
+            job_blocked = mgr.start_job(cfg, "update", ["agent-105"], initiator="admin")
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                cur = mgr.get_job(job_blocked["id"])
+                if cur and cur.get("state") != "running":
+                    break
+                time.sleep(0.05)
+            cur = mgr.get_job(job_blocked["id"])
+            assert cur is not None
+            assert cur["state"] == "completed_with_warnings"
+            assert cur["results"]["agent-105"]["blocked_by_security_gate"] is True
+            assert cur["diagnostic"]["code"] == "ARCANE_SECURITY_GATE_BLOCKED"
+            assert cur["diagnostic"]["blocked_agent_ids"] == ["agent-105"]
+            assert state.updater_run_count == 0
+            log_text = mgr.read_log(job_blocked["id"]) or ""
+            assert "[Arcane] Next steps:" in log_text
+
+            # 2. bypass_security_gate=True overrides enforce once so updater runs and reports remaining CVEs as warnings
+            job_bypass = mgr.start_job(cfg, "update", ["agent-105"], initiator="admin", bypass_security_gate=True)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                cur2 = mgr.get_job(job_bypass["id"])
+                if cur2 and cur2.get("state") != "running":
+                    break
+                time.sleep(0.05)
+            cur2 = mgr.get_job(job_bypass["id"])
+            assert cur2 is not None
+            assert cur2["bypass_security_gate"] is True
+            assert cur2["results"]["agent-105"]["blocked_by_security_gate"] is False
+            assert state.updater_run_count == 1
+            log_text2 = mgr.read_log(job_bypass["id"]) or ""
+            assert "Security gate override enabled" in log_text2
+
+            # 3. Verify Arcane page renders policy bar, guidance details, and bypass/adjust controls
+            assert 'id="arcane-policy-bar"' in server_mod.PAGE
+            assert 'id="arcane-gate-guide"' in server_mod.PAGE
+            assert "data-aj-bypass-blocked" in server_mod.PAGE
+            assert "data-aj-patch-blocked" in server_mod.PAGE
+            assert "data-aj-open-gate" in server_mod.PAGE
+            assert "bypass_security_gate" in server_mod.PAGE
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -1293,4 +1360,5 @@ if __name__ == "__main__":
     test_phase4_agent_enrollment_and_redaction()
     test_arcane_v33_action_update_check_openapi_and_503()
     test_remove_offline_arcane_agent()
+    test_security_gate_guidance_and_bypass()
     print("OK: all Arcane integration tests passed")

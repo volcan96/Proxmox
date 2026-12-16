@@ -2765,6 +2765,12 @@ class ArcaneClient:
                     "Existing containers were left running."
                 )
                 log(f"[Arcane] WARNING: {result['message']}")
+                log(
+                    "[Arcane] Next steps: (1) Run 'Patch CVEs' (Copacetic) to patch OS vulnerabilities, "
+                    "(2) click 'Update anyway (bypass gate)' to pull newer images that may fix these CVEs, "
+                    "(3) inspect the CVE list in Arcane Manager, or "
+                    "(4) switch Security Gate Mode to 'Warn only' or threshold to 'Critical' in Connection & Settings."
+                )
                 return result
 
         # 4. Run Arcane updater & poll status
@@ -3351,6 +3357,7 @@ class ArcaneJobManager:
         *,
         initiator: str = "webui",
         project_backup: str | bool = "auto",
+        bypass_security_gate: bool = False,
         status_file: Path | str | None = None,
         agent_names: dict[str, str] | None = None,
         client_factory=None,
@@ -3418,9 +3425,14 @@ class ArcaneJobManager:
             "unit": job_id,
             "type": "arcane",
             "action": clean_action,
+            "action_label": clean_action,
             "target": target_summary,
+            "target_summary": target_summary,
             "agent_ids": clean_ids,
             "agent_labels": names_map,
+            "bypass_security_gate": bool(bypass_security_gate and clean_action == "update"),
+            "gate_policy": str(cfg.get("block_on") or "none"),
+            "gate_mode": str(cfg.get("block_mode") or "warn"),
             "state": "running",
             "started_at": _utc_now_iso(),
             "finished_at": None,
@@ -3446,6 +3458,11 @@ class ArcaneJobManager:
         )
         self._append_log(job_id, f"Agents: {', '.join(labels)}")
         self._append_log(job_id, f"Arcane Manager: {client.base_url} | Initiator: {initiator}")
+        if bypass_security_gate and clean_action == "update":
+            self._append_log(
+                job_id,
+                "[Arcane] Security gate override enabled for this run (will update containers and report remaining CVEs as warnings).",
+            )
 
         mappings = cfg.get("mappings") or {}
         agent_to_target = {str(aid).strip(): str(tid) for tid, aid in mappings.items()}
@@ -3595,11 +3612,12 @@ class ArcaneJobManager:
                                 succeeded += 1
 
                         elif clean_action == "update":
+                            eff_block_mode = "warn" if bypass_security_gate else str(cfg.get("block_mode") or "warn")
                             upd_res = client.run_coordinated_update(
                                 aid,
                                 project_backup=do_backup,
                                 block_on=str(cfg.get("block_on") or "none"),
-                                block_mode=str(cfg.get("block_mode") or "warn"),
+                                block_mode=eff_block_mode,
                                 initiator=initiator,
                                 job_unit=job_id,
                                 log_fn=lambda m: self._append_log(job_id, m),
@@ -3685,18 +3703,35 @@ class ArcaneJobManager:
                     else:
                         summary_msg = f"Updated {total}/{total} agent{'s' if total != 1 else ''} via Arcane."
 
+                blocked_agent_ids = [
+                    aid
+                    for aid, r in job_meta["results"].items()
+                    if isinstance(r, dict) and r.get("blocked_by_security_gate")
+                ]
                 diagnostic = None
                 if final_state in {"failed", "completed_with_warnings"}:
                     details = (error_samples + warning_samples)[:3]
-                    diagnostic = {
-                        "severity": "bad" if final_state == "failed" else "warn",
-                        "summary": error_samples[0] if error_samples else (warning_samples[0] if warning_samples else summary_msg),
-                        "fix_hint": (
+                    if blocked_agent_ids and not error_samples:
+                        gate_hint = (
+                            "Your CVE Security Gate is set to Enforce, so PorkMox paused this redeploy because existing images have open CVEs. "
+                            "Run Patch CVEs first, click 'Update anyway (bypass gate)' to pull newer images (which often fix CVEs), "
+                            "inspect CVEs in Arcane, or switch Security Gate Mode to Warn only in Connection & Settings."
+                        )
+                        diag_code = "ARCANE_SECURITY_GATE_BLOCKED"
+                    else:
+                        gate_hint = (
                             "Check the job log for per-agent details. Verify the Arcane API key role permissions and agent connectivity."
                             if error_samples
-                            else "Review warnings in the job log (such as Trivy CVE security gate blocks or Copacetic patching prerequisites)."
-                        ),
+                            else "Review warnings in the job log (such as Trivy CVE security gate findings or Copacetic patching prerequisites)."
+                        )
+                        diag_code = "ARCANE_JOB_ERROR" if error_samples else "ARCANE_JOB_WARNING"
+                    diagnostic = {
+                        "code": diag_code,
+                        "severity": "bad" if final_state == "failed" else "warn",
+                        "summary": error_samples[0] if error_samples else (warning_samples[0] if warning_samples else summary_msg),
+                        "fix_hint": gate_hint,
                         "details": details,
+                        "blocked_agent_ids": blocked_agent_ids,
                     }
 
                 job_meta["state"] = final_state
