@@ -2031,6 +2031,74 @@ def test_paginated_images_and_untagged_patch_skip():
     assert "containerd image store" not in res_untagged["message"]
 
 
+def test_updater_reconnect_resilience():
+    # 1. Transient Arcane Manager disconnect (connection refused) + agent 503 during polling recovers cleanly
+    client = arcane.ArcaneClient("http://192.168.1.124:3552", "arc_test_key_1234567890", verify_tls=True, cache_ttl=10)
+    client.list_agents = lambda force=False: [{"id": "agent-arr", "name": "docker-arr", "status": "online"}]
+    client.check_agent_updates = lambda aid, **kw: {"available": 2, "total": 68}
+    client.fetch_agent_vulnerabilities = lambda aid, **kw: {"critical": 0, "high": 0, "medium": 0, "low": 0}
+
+    poll_calls = {"n": 0}
+
+    def fake_flaky_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            # Verify generous timeout is passed to POST updater/run
+            assert kw.get("timeout", 0) >= 30.0
+            raise arcane.ArcaneAPIError("Timed out connecting to Arcane Manager", code="ARCANE_TIMEOUT")
+        if method == "GET" and path.endswith("/updater/status"):
+            poll_calls["n"] += 1
+            if poll_calls["n"] == 1:
+                return {"running": True, "status": "running"}
+            if poll_calls["n"] == 2:
+                raise arcane.ArcaneAPIError("connection refused", code="ARCANE_UNREACHABLE")
+            if poll_calls["n"] == 3:
+                raise arcane.ArcaneAPIError("agent offline", status_code=503, code="ARCANE_AGENT_UNAVAILABLE")
+            return {"running": False, "status": "completed"}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0, "imagesUpToDate": 68}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_flaky_req
+    logs: list[str] = []
+    res = client.run_coordinated_update(
+        "agent-arr",
+        poll_interval=0.1,
+        poll_timeout=10.0,
+        reconnect_grace=5.0,
+        log_fn=logs.append,
+    )
+    assert res["status"] == "success"
+    assert res["updates_before"] == 2
+    assert res["updates_after"] == 0
+    assert poll_calls["n"] == 4
+    assert any("checking updater status" in line for line in logs)
+    assert any("Lost connection to Arcane Manager during update" in line for line in logs)
+    assert any("Reconnected after" in line for line in logs)
+
+    # 2. Prolonged Arcane Manager outage past reconnect_grace raises clear mid-update failure guidance
+    def fake_down_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"status": "started"}
+        if method == "GET" and path.endswith("/updater/status"):
+            raise arcane.ArcaneAPIError("port 3552: connection refused", code="ARCANE_UNREACHABLE")
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_down_req
+    try:
+        client.run_coordinated_update(
+            "agent-arr",
+            poll_interval=0.1,
+            poll_timeout=5.0,
+            reconnect_grace=0.25,
+            log_fn=lambda _m: None,
+        )
+        raise AssertionError("Expected ARCANE_UNREACHABLE when manager stays down past reconnect_grace")
+    except arcane.ArcaneAPIError as err:
+        assert err.code == "ARCANE_UNREACHABLE"
+        assert "stopped responding" in str(err)
+        assert "may have already completed" in str(err)
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -2048,5 +2116,6 @@ if __name__ == "__main__":
     test_rebuild_false_positive_filtering_and_mapping_mismatch()
     test_guided_cve_remediation_action_and_ui()
     test_paginated_images_and_untagged_patch_skip()
+    test_updater_reconnect_resilience()
     print("OK: all Arcane integration tests passed")
 

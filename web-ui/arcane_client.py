@@ -3963,6 +3963,7 @@ class ArcaneClient:
         job_unit: str = "",
         poll_interval: float = 2.0,
         poll_timeout: float = 600.0,
+        reconnect_grace: float = 90.0,
         log_fn=None,
     ) -> dict[str, Any]:
         """Execute Arcane Phase 2 + Phase 3 update & CVE gate workflow for one agent."""
@@ -4081,20 +4082,103 @@ class ArcaneClient:
             return result
 
         log(f"[Arcane] Triggering Arcane updater run on agent {aid}...")
-        self.request(
-            "POST",
-            self._agent_path(aid, "updater/run"),
-            {},
-            initiator=initiator,
-            job_unit=job_unit,
-        )
-
-        deadline = time.monotonic() + max(5.0, poll_timeout)
-        last_state = "running"
-        while time.monotonic() < deadline:
-            status_data = _extract_dict(
-                self.request("GET", self._agent_path(aid, "updater/status"), use_cache=False)
+        run_timeout = max(self.timeout, min(180.0, max(30.0, float(poll_timeout))))
+        try:
+            self.request(
+                "POST",
+                self._agent_path(aid, "updater/run"),
+                {},
+                initiator=initiator,
+                job_unit=job_unit,
+                timeout=run_timeout,
             )
+        except ArcaneAPIError as run_err:
+            if run_err.status_code == 409 or "already running" in str(run_err).lower():
+                log(f"[Arcane] Updater is already running on agent {aid}; attaching to status polling...")
+            elif run_err.code in {"ARCANE_TIMEOUT", "ARCANE_PROTOCOL_ERROR"}:
+                log(
+                    f"[Arcane] Connection interrupted while waiting for updater/run response ({run_err}); "
+                    "checking updater status..."
+                )
+            else:
+                raise
+
+        transient_codes = frozenset({
+            "ARCANE_UNREACHABLE",
+            "ARCANE_TIMEOUT",
+            "ARCANE_PROTOCOL_ERROR",
+            "ARCANE_AGENT_UNAVAILABLE",
+        })
+        transient_statuses = frozenset({502, 503, 504})
+        poll_started = time.monotonic()
+        deadline = poll_started + max(5.0, float(poll_timeout))
+        grace_limit = max(0.0, min(float(reconnect_grace), max(5.0, float(poll_timeout))))
+        last_progress_log = poll_started
+        disconnect_started: float | None = None
+        last_disconnect_log = 0.0
+        last_state = "running"
+
+        while time.monotonic() < deadline:
+            try:
+                status_data = _extract_dict(
+                    self.request("GET", self._agent_path(aid, "updater/status"), use_cache=False)
+                )
+            except ArcaneAPIError as poll_err:
+                is_transient = (
+                    poll_err.code in transient_codes
+                    or poll_err.status_code in transient_statuses
+                )
+                if not is_transient:
+                    raise
+                now = time.monotonic()
+                is_agent_503 = poll_err.code == "ARCANE_AGENT_UNAVAILABLE" or poll_err.status_code == 503
+                if disconnect_started is None:
+                    disconnect_started = now
+                    last_disconnect_log = now
+                    elapsed = max(0, int(now - poll_started))
+                    if is_agent_503:
+                        log(
+                            f"[Arcane] Agent {aid} briefly disconnected during update ({elapsed}s elapsed — "
+                            f"normal if arcane-agent is restarting); waiting up to {int(grace_limit)}s to reconnect..."
+                        )
+                    else:
+                        log(
+                            f"[Arcane] Lost connection to Arcane Manager during update ({elapsed}s elapsed: {poll_err}); "
+                            f"waiting up to {int(grace_limit)}s in case Arcane is restarting..."
+                        )
+                elif (now - last_disconnect_log) >= 15.0:
+                    last_disconnect_log = now
+                    down_for = max(1, int(now - disconnect_started))
+                    log(f"[Arcane] Still waiting for Arcane Manager / agent to reconnect ({down_for}s/{int(grace_limit)}s)...")
+
+                down_elapsed = now - disconnect_started
+                sleep_step = max(0.1, float(poll_interval))
+                if down_elapsed >= grace_limit or (now + min(sleep_step, 0.25)) >= deadline:
+                    total_elapsed = max(0, int(now - poll_started))
+                    down_secs = max(0, int(round(down_elapsed)))
+                    if is_agent_503:
+                        raise ArcaneAPIError(
+                            f"Arcane agent {aid} stayed unreachable for {down_secs}s during update ({total_elapsed}s after trigger). "
+                            "Check the arcane-agent container on that host; the container updates may have already completed.",
+                            status_code=503,
+                            code="ARCANE_AGENT_UNAVAILABLE",
+                        ) from poll_err
+                    mgr_host = urlsplit(self.base_url).hostname or self.base_url
+                    raise ArcaneAPIError(
+                        f"Arcane Manager at {self.base_url} stopped responding {total_elapsed}s into the update "
+                        f"and did not reconnect within {down_secs}s ({poll_err}). "
+                        f"Check whether the Arcane Manager container crashed, ran out of memory, or restarted on '{mgr_host}'; "
+                        f"container updates on agent {aid} may have already completed.",
+                        code="ARCANE_UNREACHABLE",
+                    ) from poll_err
+                time.sleep(min(sleep_step, max(0.05, grace_limit - down_elapsed)))
+                continue
+
+            if disconnect_started is not None:
+                down_secs = max(1, int(round(time.monotonic() - disconnect_started)))
+                log(f"[Arcane] Reconnected after {down_secs}s interruption; resuming updater status check.")
+                disconnect_started = None
+
             running_flag = status_data.get("running")
             state_str = str(status_data.get("status") or status_data.get("state") or "").strip().lower()
             if running_flag is False or state_str in {"idle", "completed", "done", "succeeded", "success", "failed", "error"}:
@@ -4103,7 +4187,13 @@ class ArcaneClient:
                     err_msg = str(status_data.get("error") or status_data.get("message") or "Arcane updater reported failure.")
                     raise ArcaneAPIError(err_msg, code="ARCANE_UPDATER_FAILED")
                 break
-            time.sleep(max(0.1, poll_interval))
+
+            now = time.monotonic()
+            if (now - last_progress_log) >= 20.0:
+                last_progress_log = now
+                elapsed = max(1, int(now - poll_started))
+                log(f"[Arcane] Updater still running on agent {aid} ({elapsed}s elapsed)...")
+            time.sleep(max(0.1, float(poll_interval)))
         else:
             raise ArcaneAPIError("Timed out waiting for Arcane updater run to finish.", code="ARCANE_UPDATER_TIMEOUT")
 
@@ -4113,7 +4203,18 @@ class ArcaneClient:
         post_vuln = baseline_vuln
         if threshold != "none":
             log(f"[Arcane] Running post-update Trivy vulnerability scan (policy: {threshold}, mode: {mode})...")
-            self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
+            try:
+                self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
+            except ArcaneAPIError as scan_err:
+                if scan_err.code in transient_codes or scan_err.status_code in transient_statuses:
+                    log(f"[Arcane] Agent briefly settling before post-update scan ({scan_err}); retrying once...")
+                    time.sleep(min(5.0, max(0.2, float(poll_interval) * 2.0)))
+                    try:
+                        self._scan_agent_images(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
+                    except ArcaneAPIError as retry_err:
+                        log(f"[Arcane] Post-update Trivy scan skipped after retry: {retry_err}")
+                else:
+                    raise
         try:
             post_vuln = summarize_vulnerabilities(
                 self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
@@ -4928,7 +5029,17 @@ class ArcaneJobManager:
                                 job_unit=job_id,
                                 log_fn=lambda m: self._append_log(job_id, m),
                             )
-                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            try:
+                                snap = client.summarize_agent(aid, agent_meta, force=True)
+                            except ArcaneAPIError as snap_err:
+                                self._append_log(job_id, f"[Arcane] Post-update agent refresh skipped ({snap_err}).")
+                                snap = {
+                                    "agent_id": aid,
+                                    "agent_name": label,
+                                    "status": "online",
+                                    "updates_available": upd_res.get("updates_after", 0),
+                                    "cve_counts": upd_res.get("cve_counts") or {},
+                                }
                             snap["last_update"] = {
                                 "status": upd_res["status"],
                                 "timestamp": upd_res["timestamp"],
