@@ -1238,7 +1238,8 @@ def test_arcane_v33_action_update_check_openapi_and_503():
                 "sha256:bbb": {"hasUpdate": False, "imageRef": "ghcr.io/b:latest"},
             }
         }) == {"available": 1, "total": 2}
-        assert "arcane-select-online" in server_mod.PAGE
+        assert "arcane-select-attention" in server_mod.PAGE
+        assert 'data-arcane-kpi="attention"' in server_mod.PAGE
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1309,13 +1310,13 @@ def test_remove_offline_arcane_agent():
             assert "agent-105" in state.deleted_agents
             assert arcane.load_config(conf_file)["mappings"] == {}
 
-            # 6. UI has always-visible toolbar Remove agent button + card remove + clean card/container layout classes
+            # 6. UI has toolbar Remove button + drawer remove + clean grouped cockpit row/container layout classes
             assert 'id="arcane-bulk-remove" class="danger"' in server_mod.PAGE
             assert 'id="arcane-bulk-remove" class="danger" hidden' not in server_mod.PAGE
             assert "data-ag-remove" in server_mod.PAGE
-            assert "arcane-agent-card-top" in server_mod.PAGE
-            assert "arcane-pve-chip" in server_mod.PAGE
-            assert "arcane-id-chip" in server_mod.PAGE
+            assert "arcane-agent-row" in server_mod.PAGE
+            assert "arcane-agent-drawer" in server_mod.PAGE
+            assert "arcane-id-copy" in server_mod.PAGE
             assert "arcane-container-info" in server_mod.PAGE
     finally:
         srv.shutdown()
@@ -1376,9 +1377,8 @@ def test_security_gate_guidance_and_bypass():
             log_text2 = mgr.read_log(job_bypass["id"]) or ""
             assert "Security gate override enabled" in log_text2
 
-            # 3. Verify Arcane page renders policy bar, guidance details, and bypass/adjust controls
+            # 3. Verify Arcane page renders policy bar and bypass/adjust controls
             assert 'id="arcane-policy-bar"' in server_mod.PAGE
-            assert 'id="arcane-gate-guide"' in server_mod.PAGE
             assert "data-aj-bypass-blocked" in server_mod.PAGE
             assert "data-aj-patch-blocked" in server_mod.PAGE
             assert "data-aj-open-gate" in server_mod.PAGE
@@ -1610,12 +1610,11 @@ def test_rebuild_local_images_and_allowlist():
         assert res_probe["rebuilt_count"] == 0
         assert "checked 1 stack directory" in res_probe["message"]
 
-        # 4. Verify UI exposes Rebuild local buttons, local image filter, and local image chip
+        # 4. Verify UI exposes Rebuild local buttons and local image details drawer
         assert 'id="arcane-bulk-rebuild"' in server_mod.PAGE
         assert "data-ag-rebuild" in server_mod.PAGE
         assert "data-aj-rebuild-blocked" in server_mod.PAGE
-        assert '<option value="local">Local images</option>' in server_mod.PAGE
-        assert "arcane-local-chip" in server_mod.PAGE
+        assert "Locally built images" in server_mod.PAGE
         assert "projects:build" in server_mod.PAGE
     finally:
         srv.shutdown()
@@ -1845,20 +1844,38 @@ def test_rebuild_false_positive_filtering_and_mapping_mismatch():
 def test_guided_cve_remediation_action_and_ui():
     assert "remediate" in arcane.ARCANE_JOB_ACTIONS
 
-    # 1. Verify UI exposes the guided CVE Patching & Local Image Rebuilds controls
+    # 1. Verify UI exposes the simplified cockpit controls, interactive KPIs, and job-progress wiring
     for marker in (
-        'id="arcane-remediation-panel"',
+        'id="arcane-overview-card"',
+        'data-arcane-kpi="attention"',
+        'data-arcane-kpi="healthy"',
+        'data-arcane-kpi="updates"',
+        'data-arcane-kpi="cves"',
+        'data-arcane-tab="attention"',
+        'data-arcane-tab="healthy"',
+        'id="arcane-select-attention"',
         'id="arcane-quick-remediate"',
-        'id="arcane-quick-patch"',
-        'id="arcane-quick-rebuild-vuln"',
-        'id="arcane-quick-rebuild-all"',
+        'id="arcane-bulk-update"',
+        'id="arcane-bulk-patch"',
+        'id="arcane-bulk-rebuild"',
         'id="arcane-rebuild-nocache"',
-        'data-ag-local',
+        'data-ag-details',
         'data-ag-remediate',
         'data-aj-remediate-blocked',
         'data-arcane-remediate',
     ):
-        assert marker in server_mod.PAGE, f"Missing guided CVE remediation UI marker: {marker}"
+        assert marker in server_mod.PAGE, f"Missing Arcane cockpit UI marker: {marker}"
+    assert 'id="arcane-remediation-panel"' not in server_mod.PAGE, "Redundant remediation panel should be consolidated into fleet overview"
+
+    # Verify #arcane-jobs sits directly beneath #arcane-overview-card and above #arcane-agents-overview
+    idx_ov = server_mod.PAGE.index('id="arcane-overview-card"')
+    idx_jobs = server_mod.PAGE.index('id="arcane-jobs"')
+    idx_agents = server_mod.PAGE.index('id="arcane-agents-overview"')
+    assert idx_ov < idx_jobs < idx_agents, "Arcane Jobs must appear directly beneath Docker fleet overview and above Docker Agents"
+    assert "function focusArcaneKpi(" in server_mod.PAGE
+    assert "function upsertArcaneJob(" in server_mod.PAGE
+    assert "list.insertBefore(item,refNode)" in server_mod.PAGE
+    assert "_baseRenderRunningIndicatorBeforeArcane" in server_mod.PAGE
 
     # 2. End-to-end remediate job: rebuilds local Compose image AND patches registry images with Copacetic
     state = MockArcaneState()
