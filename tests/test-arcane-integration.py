@@ -2332,6 +2332,57 @@ def test_patch_gomap_summaries_clean_skip_and_reconnect_handling():
     except arcane.ArcaneAPIError as err:
         assert err.code == "ARCANE_UNREACHABLE"
 
+    # 6. Copacetic/containerd error mentioning 'local image' must NOT be misclassified as local_skipped
+    #    and must NOT be overwritten by a 404 from the legacy /patch fallback endpoint.
+    client.list_agents = lambda force=False: [{"id": "agent-immich", "name": "immich", "status": "online"}]
+    err_logs: list[str] = []
+
+    def fake_containerd_local_img_err(method, path, body=None, **kw):
+        if method == "GET" and path.endswith("/vulnerabilities/summary"):
+            return {"critical": 4, "high": 61, "medium": 0, "low": 0}
+        if method == "POST" and path.endswith("/agent-immich/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError("Not Found", status_code=404)
+        if method == "GET" and path.endswith("/images"):
+            return {
+                "data": [
+                    {
+                        "id": "sha256:pg01",
+                        "repoTags": ["ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0"],
+                        "repoDigests": ["ghcr.io/immich-app/postgres@sha256:abc"],
+                    }
+                ]
+            }
+        if method == "POST" and path.endswith("/images/vulnerabilities/summaries"):
+            return {"data": {"sha256:pg01": {"critical": 4, "high": 61}}}
+        if method == "POST" and path.endswith("/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError(
+                "cannot patch local image without containerd image store enabled",
+                status_code=400,
+                code="ARCANE_HTTP_ERROR",
+            )
+        if method == "POST" and path.endswith("/patch"):
+            raise AssertionError("Must not overwrite 400 error by calling legacy /patch fallback")
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_containerd_local_img_err
+    res_cd = client.patch_agent_vulnerabilities(
+        "agent-immich",
+        log_fn=err_logs.append,
+        patch_delay=0.0,
+        reconnect_grace=0.1,
+        reconnect_poll=0.05,
+    )
+    assert res_cd["warning"] is True, f"Expected warning for containerd prerequisite error: {res_cd}"
+    assert res_cd["local_skipped_images"] == []
+    assert "containerd image store" in res_cd["message"]
+    assert any("containerd image store" in line for line in err_logs)
+
+    # 7. UI CSS enforces display:none on hidden job progress bars & JS clears stale progress state
+    server_src = (ROOT / "web-ui" / "server.py").read_text(encoding="utf-8")
+    assert ".job-progress[hidden], .job-diagnostic[hidden], .log-actions[hidden] { display:none !important; }" in server_src
+    assert "pWrap.hidden=true;pWrap.querySelector('.job-progress-label').textContent='';" in server_src
+    assert "if(latest&&latest.summary){notice(latest.summary" in server_src
+
 
 if __name__ == "__main__":
     test_config_security_and_roundtrip()

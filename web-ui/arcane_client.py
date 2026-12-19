@@ -3330,7 +3330,7 @@ class ArcaneClient:
                 encoded_id = quote(img_id, safe=":")
                 img_patched = False
                 last_img_err = ""
-                for suffix in (f"images/{encoded_id}/vulnerabilities/patch", f"images/{encoded_id}/patch"):
+                for sfx_idx, suffix in enumerate((f"images/{encoded_id}/vulnerabilities/patch", f"images/{encoded_id}/patch")):
                     try:
                         _call_with_reconnect(
                             lambda sfx=suffix: self.request(
@@ -3360,10 +3360,16 @@ class ArcaneClient:
                                 status_code=error.status_code,
                                 code="ARCANE_UNREACHABLE",
                             ) from error
-                        last_img_err = str(error)
+                        if sfx_idx == 0:
+                            last_img_err = str(error)
+                            if error.status_code not in (404, 405):
+                                break
+                        elif error.status_code not in (404, 405) or not last_img_err:
+                            last_img_err = str(error)
                 if not img_patched:
                     skipped += 1
                     low_err = last_img_err.lower()
+                    is_prereq_err = any(tok in low_err for tok in ("containerd", "copacetic", "buildkit", "snapshotter"))
                     if any(tok in low_err for tok in (
                         "has no tag",
                         "only tagged images",
@@ -3372,14 +3378,14 @@ class ArcaneClient:
                     )):
                         if img_label not in untagged_skipped:
                             untagged_skipped.append(img_label)
-                    elif any(tok in low_err for tok in (
+                    elif not is_prereq_err and any(tok in low_err for tok in (
                         "locally built",
                         "no registry source",
                         "rebuild it to update",
-                        "local image",
                     )):
                         if img_label not in local_skipped:
                             local_skipped.append(img_label)
+                        log(f"[Arcane] Skipped {img_label} on agent {aid}: {last_img_err}")
                     elif any(tok in low_err for tok in (
                         "no fixable",
                         "no vulnerabilities",
@@ -3393,8 +3399,11 @@ class ArcaneClient:
                         "no package manager",
                     )):
                         clean_skipped += 1
-                    elif last_img_err and last_img_err not in errors:
-                        errors.append(last_img_err)
+                        log(f"[Arcane] Skipped {img_label} on agent {aid}: {last_img_err}")
+                    elif last_img_err:
+                        log(f"[Arcane] Could not patch {img_label} on agent {aid}: {last_img_err}")
+                        if last_img_err not in errors:
+                            errors.append(last_img_err)
 
             if untagged_skipped:
                 log(
