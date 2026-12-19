@@ -1853,6 +1853,12 @@ def test_guided_cve_remediation_action_and_ui():
         'data-arcane-kpi="cves"',
         'data-arcane-tab="attention"',
         'data-arcane-tab="healthy"',
+        'id="arcane-workflow-guide"',
+        '1. Update Images',
+        '2. Fix CVEs',
+        'Individual steps (already included in Fix CVEs):',
+        'Patch OS CVEs only',
+        'Rebuild local only',
         'id="arcane-select-attention"',
         'id="arcane-quick-remediate"',
         'id="arcane-bulk-update"',
@@ -1867,11 +1873,11 @@ def test_guided_cve_remediation_action_and_ui():
         assert marker in server_mod.PAGE, f"Missing Arcane cockpit UI marker: {marker}"
     assert 'id="arcane-remediation-panel"' not in server_mod.PAGE, "Redundant remediation panel should be consolidated into fleet overview"
 
-    # Verify #arcane-jobs sits directly beneath #arcane-overview-card and above #arcane-agents-overview
+    # Verify #arcane-jobs sits at the bottom beneath #arcane-agents-overview (matching main Dashboard)
     idx_ov = server_mod.PAGE.index('id="arcane-overview-card"')
-    idx_jobs = server_mod.PAGE.index('id="arcane-jobs"')
     idx_agents = server_mod.PAGE.index('id="arcane-agents-overview"')
-    assert idx_ov < idx_jobs < idx_agents, "Arcane Jobs must appear directly beneath Docker fleet overview and above Docker Agents"
+    idx_jobs = server_mod.PAGE.index('id="arcane-jobs"')
+    assert idx_ov < idx_agents < idx_jobs, "Arcane Jobs must appear at the bottom below Docker Agents, matching Dashboard"
     assert "function focusArcaneKpi(" in server_mod.PAGE
     assert "function upsertArcaneJob(" in server_mod.PAGE
     assert "list.insertBefore(item,refNode)" in server_mod.PAGE
@@ -2377,11 +2383,26 @@ def test_patch_gomap_summaries_clean_skip_and_reconnect_handling():
     assert "containerd image store" in res_cd["message"]
     assert any("containerd image store" in line for line in err_logs)
 
-    # 7. UI CSS enforces display:none on hidden job progress bars & JS clears stale progress state
+    # 7. :local tags are always treated as locally built even when containerd populates repoDigests
+    assert arcane._is_local_image({
+        "id": "sha256:loc1",
+        "repoTags": ["mediarr-onboard:local"],
+        "repoDigests": ["mediarr-onboard@sha256:abcdef0123456789"],
+    }) is True
+
+    # 8. UI CSS/JS removes job progress bars on completion, prevents stale out-of-order job polls,
+    #    reconciles finished logs, and backend reads Arcane job state after slow systemd job listing
     server_src = (ROOT / "web-ui" / "server.py").read_text(encoding="utf-8")
     assert ".job-progress[hidden], .job-diagnostic[hidden], .log-actions[hidden] { display:none !important; }" in server_src
-    assert "pWrap.hidden=true;pWrap.querySelector('.job-progress-label').textContent='';" in server_src
+    assert "else if(pWrap){pWrap.remove()}" in server_src
+    assert "arcaneJobsFetchSeq" in server_src
+    assert "=== Job finished (" in server_src
     assert "if(latest&&latest.summary){notice(latest.summary" in server_src
+    jobs_handler_idx = server_src.index("def handle_arcane_jobs_list(self):")
+    jobs_handler_snippet = server_src[jobs_handler_idx:jobs_handler_idx + 1200]
+    assert jobs_handler_snippet.index("self.jobs()") < jobs_handler_snippet.index("manager.list_jobs("), (
+        "handle_arcane_jobs_list must read Arcane jobs AFTER self.jobs() so slow systemctl calls cannot return stale progress"
+    )
 
 
 if __name__ == "__main__":

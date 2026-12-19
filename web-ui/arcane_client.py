@@ -1073,6 +1073,8 @@ def _is_local_image(img: dict[str, Any]) -> bool:
         ":" in name.rsplit("/", 1)[-1] and name.rsplit("/", 1)[-1].rsplit(":", 1)[-1].strip().lower() == "local"
         for name in names
     )
+    if has_local_tag:
+        return True
     for flag in ("isLocal", "is_local", "local", "builtLocally", "built_locally", "isCustom", "is_custom", "locallyBuilt"):
         if img.get(flag) is True:
             return True
