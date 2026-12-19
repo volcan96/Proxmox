@@ -2098,6 +2098,240 @@ def test_updater_reconnect_resilience():
         assert "stopped responding" in str(err)
         assert "may have already completed" in str(err)
 
+    # 3. Arcane v3.x synchronous POST updater/run metrics finish immediately without hanging on updater/status
+    status_called = {"n": 0}
+
+    def fake_sync_run_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"success": True, "data": {"checked": 2, "updated": 1, "skipped": 1, "failed": 0, "duration": "1.4s"}}
+        if method == "GET" and path.endswith("/updater/status"):
+            status_called["n"] += 1
+            return {"data": {"updatingContainers": 0, "updatingProjects": 0}}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0, "imagesUpToDate": 30}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_sync_run_req
+    sync_logs: list[str] = []
+    res_sync = client.run_coordinated_update("agent-arr", poll_interval=0.1, poll_timeout=5.0, log_fn=sync_logs.append)
+    assert res_sync["status"] == "success"
+    assert status_called["n"] == 0, "Synchronous updater/run completion should not spin polling updater/status"
+    assert res_sync["updater_summary"] == {"checked": 2, "updated": 1, "skipped": 1, "failed": 0}
+    assert any("checked=2, updated=1, skipped=1, failed=0" in line for line in sync_logs)
+
+    # 4. Arcane v3.x GET updater/status using updatingContainers/updatingProjects/containerIds/projectIds (no 'running' key)
+    v3_polls = {"n": 0}
+
+    def fake_v3_status_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"success": True}
+        if method == "GET" and path.endswith("/updater/status"):
+            v3_polls["n"] += 1
+            if v3_polls["n"] == 1:
+                return {"success": True, "data": {"updatingContainers": 1, "updatingProjects": 0, "containerIds": ["c1"], "projectIds": []}}
+            return {"success": True, "data": {"updatingContainers": 0, "updatingProjects": 0, "containerIds": [], "projectIds": []}}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0, "imagesUpToDate": 30}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_v3_status_req
+    res_v3 = client.run_coordinated_update("agent-arr", poll_interval=0.1, poll_timeout=5.0, log_fn=lambda _m: None)
+    assert res_v3["status"] == "success"
+    assert v3_polls["n"] == 2, f"Expected poll 1 active then poll 2 idle, got {v3_polls['n']}"
+
+    # 5. Unrecognized updater/status shape (e.g. only {'enabled': True}) exits cleanly instead of hanging 10 minutes
+    assert arcane.parse_updater_status({"data": {"enabled": True}})["recognized"] is False
+    assert arcane.parse_updater_status({"data": {"isRunning": False}})["running"] is False
+    unrec_polls = {"n": 0}
+
+    def fake_unrec_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"ok": True}
+        if method == "GET" and path.endswith("/updater/status"):
+            unrec_polls["n"] += 1
+            return {"data": {"enabled": True, "schedule": "@daily"}}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0, "imagesUpToDate": 30}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_unrec_req
+    res_unrec = client.run_coordinated_update("agent-arr", poll_interval=0.1, poll_timeout=5.0, log_fn=lambda _m: None)
+    assert res_unrec["status"] == "success"
+    assert unrec_polls["n"] == 2
+
+
+def test_patch_gomap_summaries_clean_skip_and_reconnect_handling():
+    # 1. Go-map shaped POST /images/vulnerabilities/summaries targets ONLY vulnerable non-patched images
+    map_payload = {
+        "success": True,
+        "data": {
+            "sha256:vuln01": {"summary": {"critical": 2, "high": 5, "medium": 0, "low": 0}},
+            "sha256:hello02": {"summary": {"critical": 0, "high": 0, "medium": 0, "low": 0}},
+            "sha256:patched03": {"summary": {"critical": 1, "high": 1, "medium": 0, "low": 0}},
+        },
+    }
+    vuln_map = arcane._extract_vuln_map_by_image(map_payload)
+    assert vuln_map["sha256:vuln01"]["critical"] == 2
+    assert vuln_map["sha256:hello02"]["total"] == 0
+    assert arcane.summarize_vulnerabilities(map_payload)["counts"]["critical"] == 3
+
+    client = arcane.ArcaneClient("http://192.168.1.124:3552", "arc_test_key_1234567890", verify_tls=True, cache_ttl=10)
+    client.list_agents = lambda force=False: [{"id": "agent-arr", "name": "docker-arr", "status": "online"}]
+
+    patched_paths: list[str] = []
+
+    def fake_gomap_req(method, path, body=None, **kw):
+        if method == "GET" and path.endswith("/vulnerabilities/summary"):
+            return {"critical": 0 if patched_paths else 2, "high": 0 if patched_paths else 5, "medium": 0, "low": 0}
+        if method == "POST" and path.endswith("/agent-arr/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError("Not Found", status_code=404)
+        if method == "GET" and path.endswith("/images"):
+            return {
+                "data": [
+                    {"id": "sha256:vuln01", "repoTags": ["lscr.io/linuxserver/sonarr:latest"], "repoDigests": ["lscr.io/linuxserver/sonarr@sha256:1"]},
+                    {"id": "sha256:hello02", "repoTags": ["hello-world:latest"], "repoDigests": ["hello-world@sha256:2"]},
+                    {"id": "sha256:patched03", "repoTags": ["lscr.io/linuxserver/sonarr:latest-patched"], "repoDigests": []},
+                ]
+            }
+        if method == "POST" and path.endswith("/images/vulnerabilities/summaries"):
+            return map_payload
+        if method == "POST" and "/images/" in path and path.endswith("/vulnerabilities/patch"):
+            assert "hello02" not in path, f"Must not patch clean hello-world:latest: {path}"
+            assert "patched03" not in path, f"Must not re-patch already -patched image: {path}"
+            patched_paths.append(path)
+            return {"ok": True}
+        if method == "POST" and path.endswith("/vulnerabilities/scan-all"):
+            return {"ok": True}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_gomap_req
+    res_map = client.patch_agent_vulnerabilities("agent-arr", patch_delay=0.0, reconnect_grace=0.2, reconnect_poll=0.05)
+    assert res_map["status"] == "success"
+    assert res_map["warning"] is False
+    assert res_map["patched_images"] == 1
+    assert len(patched_paths) == 1 and "sha256:vuln01" in patched_paths[0]
+
+    # 2. Clean agent (0 CVEs in pre-patch summary) does NOT fall back to blasting all images
+    def fake_clean_req(method, path, body=None, **kw):
+        if method == "GET" and path.endswith("/vulnerabilities/summary"):
+            return {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        if method == "POST" and path.endswith("/agent-arr/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError("Not Found", status_code=404)
+        if method == "GET" and path.endswith("/images"):
+            return {"data": [{"id": "sha256:hello02", "repoTags": ["hello-world:latest"], "repoDigests": ["hello-world@sha256:2"]}]}
+        if method == "POST" and path.endswith("/images/vulnerabilities/summaries"):
+            raise arcane.ArcaneAPIError("Not Found", status_code=404)
+        raise AssertionError(f"Clean host must not invoke per-image patch: {method} {path}")
+
+    client.request = fake_clean_req
+    res_clean = client.patch_agent_vulnerabilities("agent-arr", patch_delay=0.0, reconnect_grace=0.2, reconnect_poll=0.05)
+    assert res_clean["status"] == "success"
+    assert res_clean["warning"] is False
+    assert res_clean["patched_images"] == 0
+    assert "No patchable OS CVEs found" in res_clean["message"]
+
+    # 3. Transient ARCANE_UNREACHABLE (connection refused) mid-patch waits for reconnect and succeeds
+    flaky_state = {"patch_attempts": 0, "list_calls": 0}
+    reconnect_logs: list[str] = []
+
+    def flaky_list_agents(force=False):
+        flaky_state["list_calls"] += 1
+        if flaky_state["list_calls"] == 2:
+            raise arcane.ArcaneAPIError("connection refused", code="ARCANE_UNREACHABLE")
+        return [{"id": "agent-arr", "name": "docker-arr", "status": "online"}]
+
+    client.list_agents = flaky_list_agents
+
+    def fake_transient_disconnect_req(method, path, body=None, **kw):
+        if method == "GET" and path.endswith("/vulnerabilities/summary"):
+            return {"critical": 1, "high": 0, "medium": 0, "low": 0}
+        if method == "POST" and path.endswith("/agent-arr/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError("Not Found", status_code=404)
+        if method == "GET" and path.endswith("/images"):
+            return {
+                "data": [
+                    {"id": "sha256:vuln01", "repoTags": ["lscr.io/linuxserver/sonarr:latest"], "repoDigests": ["lscr.io/linuxserver/sonarr@sha256:1"]},
+                    {"id": "sha256:vuln02", "repoTags": ["lscr.io/linuxserver/radarr:latest"], "repoDigests": ["lscr.io/linuxserver/radarr@sha256:2"]},
+                ]
+            }
+        if method == "POST" and path.endswith("/images/vulnerabilities/summaries"):
+            return {
+                "data": {
+                    "sha256:vuln01": {"critical": 1, "high": 0},
+                    "sha256:vuln02": {"critical": 1, "high": 0},
+                }
+            }
+        if method == "POST" and "/images/" in path and path.endswith("/vulnerabilities/patch"):
+            flaky_state["patch_attempts"] += 1
+            if flaky_state["patch_attempts"] == 2:
+                raise arcane.ArcaneAPIError("port 3552: connection refused", code="ARCANE_UNREACHABLE")
+            return {"ok": True}
+        if method == "POST" and path.endswith("/vulnerabilities/scan-all"):
+            return {"ok": True}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_transient_disconnect_req
+    res_rec = client.patch_agent_vulnerabilities(
+        "agent-arr",
+        log_fn=reconnect_logs.append,
+        patch_delay=0.0,
+        reconnect_grace=1.0,
+        reconnect_poll=0.05,
+    )
+    assert res_rec["status"] == "success"
+    assert res_rec["warning"] is False
+    assert res_rec["patched_images"] == 2
+    assert any("Reconnected to Arcane Manager" in line for line in reconnect_logs)
+
+    # 4. Persistent ARCANE_UNREACHABLE mid-patch raises ARCANE_UNREACHABLE (never false OK or Copacetic warning)
+    client.list_agents = lambda force=False: (_ for _ in ()).throw(
+        arcane.ArcaneAPIError("port 3552: connection refused", code="ARCANE_UNREACHABLE")
+    )
+    pers_state = {"calls": 0}
+
+    def fake_persistent_disconnect_req(method, path, body=None, **kw):
+        if method == "GET" and path.endswith("/vulnerabilities/summary"):
+            return {"critical": 2, "high": 0, "medium": 0, "low": 0}
+        if method == "POST" and path.endswith("/agent-arr/vulnerabilities/patch"):
+            raise arcane.ArcaneAPIError("Not Found", status_code=404)
+        if method == "GET" and path.endswith("/images"):
+            return {
+                "data": [
+                    {"id": "sha256:vuln01", "repoTags": ["lscr.io/linuxserver/sonarr:latest"], "repoDigests": ["lscr.io/linuxserver/sonarr@sha256:1"]},
+                    {"id": "sha256:vuln02", "repoTags": ["lscr.io/linuxserver/radarr:latest"], "repoDigests": ["lscr.io/linuxserver/radarr@sha256:2"]},
+                ]
+            }
+        if method == "POST" and path.endswith("/images/vulnerabilities/summaries"):
+            return {"data": {"sha256:vuln01": {"critical": 1}, "sha256:vuln02": {"critical": 1}}}
+        if method == "POST" and "/images/" in path and path.endswith("/vulnerabilities/patch"):
+            pers_state["calls"] += 1
+            if pers_state["calls"] == 1:
+                return {"ok": True}
+            raise arcane.ArcaneAPIError("port 3552: connection refused", code="ARCANE_UNREACHABLE")
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_persistent_disconnect_req
+    try:
+        client.patch_agent_vulnerabilities("agent-arr", patch_delay=0.0, reconnect_grace=0.15, reconnect_poll=0.05)
+        raise AssertionError("Expected ARCANE_UNREACHABLE to be raised when Arcane Manager stays down")
+    except arcane.ArcaneAPIError as err:
+        assert err.code == "ARCANE_UNREACHABLE"
+        assert "1/2" in str(err)
+        assert "Ensure Copacetic patching" not in str(err)
+
+    # 5. scan_agent_vulnerabilities re-raises ARCANE_UNREACHABLE instead of falling back to per-image scans
+    def fake_scan_down_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/vulnerabilities/scan-all"):
+            raise arcane.ArcaneAPIError("port 3552: connection refused", code="ARCANE_UNREACHABLE")
+        raise AssertionError(f"Should not fall back to per-image scan when manager is unreachable: {method} {path}")
+
+    client.request = fake_scan_down_req
+    try:
+        client.scan_agent_vulnerabilities("agent-arr")
+        raise AssertionError("Expected ARCANE_UNREACHABLE from scan_agent_vulnerabilities")
+    except arcane.ArcaneAPIError as err:
+        assert err.code == "ARCANE_UNREACHABLE"
+
 
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
@@ -2117,5 +2351,6 @@ if __name__ == "__main__":
     test_guided_cve_remediation_action_and_ui()
     test_paginated_images_and_untagged_patch_skip()
     test_updater_reconnect_resilience()
+    test_patch_gomap_summaries_clean_skip_and_reconnect_handling()
     print("OK: all Arcane integration tests passed")
 

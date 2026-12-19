@@ -670,12 +670,274 @@ def _parse_int(value: Any, default: int = 0) -> int:
         return default
 
 
+_UPDATER_ACTIVE_STATES = frozenset({
+    "running", "started", "in_progress", "in-progress", "updating", "pending", "queued", "starting", "active", "accepted",
+})
+_UPDATER_DONE_STATES = frozenset({
+    "idle", "completed", "complete", "done", "succeeded", "success", "finished", "stopped", "ready",
+})
+_UPDATER_FAILED_STATES = frozenset({"failed", "error"})
+_UPDATER_RUNNING_BOOL_KEYS = (
+    "running", "isRunning", "is_running", "inProgress", "in_progress", "updating", "active",
+)
+_UPDATER_ACTIVE_COUNT_KEYS = (
+    "updatingContainers", "updating_containers",
+    "updatingProjects", "updating_projects",
+    "containerIds", "container_ids",
+    "projectIds", "project_ids",
+    "updatingContainerIds", "updating_container_ids",
+    "updatingProjectIds", "updating_project_ids",
+    "activeUpdates", "active_updates",
+    "activeJobs", "active_jobs",
+    "runningJobs", "running_jobs",
+)
+
+
+def parse_updater_run_response(payload: Any) -> dict[str, Any]:
+    """Inspect a POST /updater/run response to detect synchronous completion vs async start."""
+    data = _extract_dict(payload)
+    if isinstance(data.get("result"), dict):
+        merged = dict(data)
+        merged.update(data["result"])
+        data = merged
+
+    raw_state = data.get("status") if isinstance(data.get("status"), str) else data.get("state")
+    state_str = str(raw_state or "").strip().lower() if isinstance(raw_state, str) else ""
+
+    explicit_running: bool | None = None
+    for key in _UPDATER_RUNNING_BOOL_KEYS:
+        if isinstance(data.get(key), bool):
+            explicit_running = data[key]
+            break
+
+    if state_str in _UPDATER_FAILED_STATES:
+        return {
+            "completed": True,
+            "failed": True,
+            "state": state_str,
+            "error": str(data.get("error") or data.get("message") or "Arcane updater reported failure."),
+            "has_metrics": False,
+        }
+
+    if explicit_running is True or state_str in _UPDATER_ACTIVE_STATES:
+        return {"completed": False, "failed": False, "state": state_str or "running", "has_metrics": False}
+
+    metric_keys = ("checked", "updated", "skipped", "failed", "duration", "items", "results", "checkedCount", "updatedCount")
+    has_metrics = any(k in data for k in metric_keys)
+    checked = _parse_int(data.get("checked", data.get("checkedCount", 0)), 0)
+    updated = _parse_int(data.get("updated", data.get("updatedCount", 0)), 0)
+    skipped = _parse_int(data.get("skipped", data.get("skippedCount", 0)), 0)
+    failed_count = _parse_int(data.get("failed", data.get("failedCount", 0)), 0)
+    duration = str(data.get("duration") or "").strip()
+
+    if has_metrics or explicit_running is False or state_str in _UPDATER_DONE_STATES:
+        return {
+            "completed": True,
+            "failed": False,
+            "state": state_str or "completed",
+            "checked": checked,
+            "updated": updated,
+            "skipped": skipped,
+            "failed_count": failed_count,
+            "duration": duration,
+            "has_metrics": has_metrics,
+        }
+
+    return {"completed": False, "failed": False, "state": state_str or "running", "has_metrics": False}
+
+
+def parse_updater_status(payload: Any) -> dict[str, Any]:
+    """Normalize GET /updater/status across Arcane v1/v2/v3.x payload shapes."""
+    data = _extract_dict(payload)
+    if isinstance(data.get("status"), dict):
+        merged = dict(data)
+        merged.update(data["status"])
+        data = merged
+
+    raw_state = data.get("status") if isinstance(data.get("status"), str) else data.get("state")
+    state_str = str(raw_state or "").strip().lower() if isinstance(raw_state, str) else ""
+
+    if state_str in _UPDATER_FAILED_STATES:
+        return {
+            "running": False,
+            "failed": True,
+            "state": state_str,
+            "error": str(data.get("error") or data.get("message") or "Arcane updater reported failure."),
+            "active_count": 0,
+            "recognized": True,
+        }
+
+    explicit_running: bool | None = None
+    for key in _UPDATER_RUNNING_BOOL_KEYS:
+        if isinstance(data.get(key), bool):
+            explicit_running = data[key]
+            break
+
+    has_active_counters = False
+    active_count = 0
+    for key in _UPDATER_ACTIVE_COUNT_KEYS:
+        if key not in data:
+            continue
+        has_active_counters = True
+        val = data.get(key)
+        if isinstance(val, bool):
+            if val:
+                active_count += 1
+        elif isinstance(val, (list, tuple, set, dict)):
+            active_count += len(val)
+        else:
+            active_count += _parse_int(val, 0)
+
+    if explicit_running is True or state_str in _UPDATER_ACTIVE_STATES:
+        return {
+            "running": True,
+            "failed": False,
+            "state": state_str or "running",
+            "active_count": active_count,
+            "recognized": True,
+        }
+
+    if explicit_running is False or state_str in _UPDATER_DONE_STATES:
+        if has_active_counters and active_count > 0:
+            return {
+                "running": True,
+                "failed": False,
+                "state": "updating",
+                "active_count": active_count,
+                "recognized": True,
+            }
+        return {
+            "running": False,
+            "failed": False,
+            "state": state_str or "completed",
+            "active_count": 0,
+            "recognized": True,
+        }
+
+    if has_active_counters:
+        return {
+            "running": active_count > 0,
+            "failed": False,
+            "state": "updating" if active_count > 0 else "idle",
+            "active_count": active_count,
+            "recognized": True,
+        }
+
+    return {
+        "running": None,
+        "failed": False,
+        "state": state_str,
+        "active_count": 0,
+        "recognized": False,
+        "keys": sorted(str(k) for k in data.keys())[:10],
+    }
+
+
+_NON_IMAGE_VULN_MAP_KEYS = frozenset({
+    "counts",
+    "summary",
+    "severitycounts",
+    "severity_counts",
+    "byseverity",
+    "severity",
+    "pagination",
+    "meta",
+    "error",
+    "errors",
+    "data",
+    "summaries",
+    "images",
+    "vulnerabilities",
+    "items",
+    "results",
+    "total",
+    "totalcount",
+    "total_count",
+    "critical",
+    "high",
+    "medium",
+    "low",
+    "unknown",
+    "status",
+    "success",
+    "message",
+    "timestamp",
+})
+
+_VULN_ENTRY_HINT_KEYS = frozenset({
+    "critical",
+    "high",
+    "medium",
+    "low",
+    "unknown",
+    "summary",
+    "counts",
+    "severityCounts",
+    "severity_counts",
+    "bySeverity",
+    "vulnerabilities",
+    "imageId",
+    "image_id",
+    "status",
+    "total",
+    "totalCount",
+    "total_count",
+})
+
+
+def _iter_vuln_image_entries(payload: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Yield (image_key, entry_dict) for both list-based and Go map-keyed Arcane vulnerability payloads."""
+    entries: list[tuple[str, dict[str, Any]]] = []
+    items = _extract_list(payload, ("summaries", "images", "vulnerabilities", "items", "results"))
+    if items:
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("imageId") or entry.get("image_id") or entry.get("id") or "").strip()
+            entries.append((key, entry))
+        return entries
+
+    if not isinstance(payload, dict):
+        return entries
+
+    candidates: list[Any] = [
+        payload.get("summaries"),
+        payload.get("images"),
+        payload.get("data"),
+    ]
+    data_obj = payload.get("data")
+    if isinstance(data_obj, dict):
+        candidates.extend([data_obj.get("summaries"), data_obj.get("images")])
+    candidates.append(payload)
+
+    for mapping in candidates:
+        if not isinstance(mapping, dict) or not mapping:
+            continue
+        matched: list[tuple[str, dict[str, Any]]] = []
+        for raw_k, raw_v in mapping.items():
+            if not isinstance(raw_k, str) or not isinstance(raw_v, dict):
+                continue
+            k = raw_k.strip()
+            if not k or k.lower() in _NON_IMAGE_VULN_MAP_KEYS:
+                continue
+            looks_like_img_key = bool(
+                PROJECT_OR_IMAGE_ID_RE.fullmatch(k) or ":" in k or "/" in k
+            )
+            looks_like_vuln_val = any(hk in raw_v for hk in _VULN_ENTRY_HINT_KEYS)
+            if looks_like_img_key or looks_like_vuln_val:
+                matched.append((k, raw_v))
+        if matched:
+            return matched
+
+    return entries
+
+
 def summarize_vulnerabilities(payload: Any) -> dict[str, Any]:
     """Normalize Arcane vulnerability summary payloads across v3.x shapes."""
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}
     severities: list[str] = []
 
-    def add_counts(obj: dict[str, Any]) -> None:
+    def add_counts(obj: dict[str, Any]) -> bool:
         summary = obj
         for wrap in ("summary", "counts", "severityCounts", "severity_counts", "bySeverity"):
             if isinstance(obj.get(wrap), dict):
@@ -696,6 +958,8 @@ def summarize_vulnerabilities(payload: Any) -> dict[str, Any]:
             if sev in counts:
                 counts[sev] += 1
                 severities.append(sev)
+                matched = True
+        return matched
 
     items = _extract_list(payload, ("summaries", "images", "vulnerabilities", "items", "results"))
     if items:
@@ -703,7 +967,10 @@ def summarize_vulnerabilities(payload: Any) -> dict[str, Any]:
             if isinstance(entry, dict):
                 add_counts(entry)
     elif isinstance(payload, dict):
-        add_counts(_extract_dict(payload))
+        matched_top = add_counts(_extract_dict(payload))
+        if not matched_top:
+            for _img_key, entry in _iter_vuln_image_entries(payload):
+                add_counts(entry)
 
     return {
         "counts": counts,
@@ -913,17 +1180,18 @@ def _match_image_name(candidate: str, target_names: set[str]) -> bool:
 def _extract_vuln_map_by_image(vuln_payload: Any) -> dict[str, dict[str, int]]:
     """Map image IDs and image names to normalized CVE severity counts."""
     by_key: dict[str, dict[str, int]] = {}
-    items = _extract_list(vuln_payload, ("summaries", "images", "vulnerabilities", "items", "results"))
-    for entry in items:
+    for entry_key, entry in _iter_vuln_image_entries(vuln_payload):
         if not isinstance(entry, dict):
             continue
         sub = summarize_vulnerabilities(entry)
         counts = dict(sub["counts"])
         counts["total"] = int(sub["total"])
         keys = []
+        if entry_key:
+            keys.append(entry_key)
         for k in ("imageId", "image_id", "id", "imageName", "image_name", "image", "name", "repoTag", "ref"):
             v = str(entry.get(k) or "").strip()
-            if v:
+            if v and v not in keys:
                 keys.append(v)
         for k in keys:
             prev = by_key.get(k)
@@ -2672,6 +2940,39 @@ class ArcaneClient:
                 raise last_error
             raise
 
+    def wait_for_manager_reconnect(
+        self,
+        *,
+        grace: float = 60.0,
+        poll_interval: float = 2.0,
+        log_fn=None,
+    ) -> bool:
+        """Wait for Arcane Manager to come back online after a transient restart or connection refusal."""
+        if grace <= 0:
+            return False
+        log = log_fn or (lambda _msg: None)
+        started = time.monotonic()
+        deadline = started + max(0.0, float(grace))
+        sleep_step = max(0.05, min(float(poll_interval), max(0.05, float(grace))))
+        log(
+            f"[Arcane] Arcane Manager at {self.base_url} briefly disconnected (may be restarting); "
+            f"waiting up to {int(round(grace))}s to reconnect..."
+        )
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(sleep_step, remaining))
+            try:
+                self.list_agents(force=True)
+                elapsed = max(0.1, time.monotonic() - started)
+                log(f"[Arcane] Reconnected to Arcane Manager after {elapsed:.1f}s.")
+                return True
+            except ArcaneAPIError as err:
+                if err.code == "ARCANE_AUTH_FAILED":
+                    raise
+                continue
+
     def scan_agent_vulnerabilities(
         self,
         agent_id: str,
@@ -2700,7 +3001,7 @@ class ArcaneClient:
             bulk_done = True
             log(f"[Arcane] Triggered full Trivy vulnerability scan on agent {aid}.")
         except ArcaneAPIError as error:
-            if error.code == "ARCANE_AUTH_FAILED":
+            if error.code in ("ARCANE_AUTH_FAILED", "ARCANE_UNREACHABLE", "ARCANE_TIMEOUT"):
                 raise
             if error.status_code == 503:
                 raise ArcaneAPIError(
@@ -2737,12 +3038,20 @@ class ArcaneClient:
         *,
         use_cache: bool = False,
         max_images: int = 500,
+        raise_on_unreachable: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch all Docker images on an agent, following Arcane pagination when present."""
         aid = validate_agent_id(agent_id)
         try:
             payload = self.request("GET", self._agent_path(aid, "images"), use_cache=use_cache)
-        except ArcaneAPIError:
+        except ArcaneAPIError as error:
+            if raise_on_unreachable and error.code in (
+                "ARCANE_UNREACHABLE",
+                "ARCANE_TIMEOUT",
+                "ARCANE_AUTH_FAILED",
+                "ARCANE_AGENT_UNAVAILABLE",
+            ):
+                raise
             return []
 
         first_page = [img for img in _extract_list(payload, ("images", "items")) if isinstance(img, dict)]
@@ -2824,6 +3133,9 @@ class ArcaneClient:
         initiator: str = "porkmox",
         job_unit: str = "",
         log_fn=None,
+        patch_delay: float = 1.0,
+        reconnect_grace: float = 60.0,
+        reconnect_poll: float = 2.0,
     ) -> dict[str, Any]:
         """Request Copacetic OS-package CVE patching through Arcane Manager."""
         aid = validate_agent_id(agent_id)
@@ -2833,13 +3145,30 @@ class ArcaneClient:
         except ArcaneAPIError:
             pass
 
+        def _call_with_reconnect(op_fn):
+            try:
+                return op_fn()
+            except ArcaneAPIError as err:
+                if err.code in ("ARCANE_UNREACHABLE", "ARCANE_TIMEOUT") and reconnect_grace > 0:
+                    if self.wait_for_manager_reconnect(
+                        grace=reconnect_grace,
+                        poll_interval=reconnect_poll,
+                        log_fn=log,
+                    ):
+                        return op_fn()
+                raise
+
         before_vuln = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "total": 0, "worst": "none"}
         raw_vuln_payload: Any = {}
+        pre_vuln_ok = False
         try:
-            raw_vuln_payload = self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
+            raw_vuln_payload = _call_with_reconnect(
+                lambda: self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
+            )
             before_vuln = summarize_vulnerabilities(raw_vuln_payload)
+            pre_vuln_ok = True
         except ArcaneAPIError as error:
-            if error.code == "ARCANE_AGENT_UNAVAILABLE":
+            if error.code in ("ARCANE_AGENT_UNAVAILABLE", "ARCANE_AUTH_FAILED", "ARCANE_UNREACHABLE", "ARCANE_TIMEOUT"):
                 raise
             log(f"[Arcane] Pre-patch vulnerability summary unavailable: {error}")
 
@@ -2853,24 +3182,28 @@ class ArcaneClient:
 
         # 1. Try bulk vulnerability patch endpoint if supported by this Arcane version
         try:
-            self.request(
-                "POST",
-                self._agent_path(aid, "vulnerabilities/patch"),
-                {},
-                initiator=initiator,
-                job_unit=job_unit,
+            _call_with_reconnect(
+                lambda: self.request(
+                    "POST",
+                    self._agent_path(aid, "vulnerabilities/patch"),
+                    {},
+                    initiator=initiator,
+                    job_unit=job_unit,
+                )
             )
             bulk_patched = True
             log(f"[Arcane] Triggered bulk CVE patch on agent {aid}.")
         except ArcaneAPIError as error:
-            if error.code == "ARCANE_AUTH_FAILED":
+            if error.code in ("ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE", "ARCANE_UNREACHABLE", "ARCANE_TIMEOUT"):
                 raise
             if error.status_code not in (400, 404, 405, 422):
                 errors.append(str(error))
 
         # 2. Fallback to per-image patch endpoints for vulnerable tagged registry images
         if not bulk_patched:
-            images = self.fetch_agent_images(aid, use_cache=False)
+            images = _call_with_reconnect(
+                lambda: self.fetch_agent_images(aid, use_cache=False, raise_on_unreachable=True)
+            )
 
             image_meta: dict[str, dict[str, Any]] = {}
             all_valid_image_ids: list[str] = []
@@ -2883,11 +3216,17 @@ class ArcaneClient:
                 clean_repo = raw_repo if raw_repo and raw_repo != "<none>" else ""
                 label = valid_tags[0] if valid_tags else (clean_repo or iid[:28])
                 is_untagged = len(valid_tags) == 0
+                is_already_patched = bool(valid_tags) and all(
+                    ":" in t.rsplit("/", 1)[-1]
+                    and t.rsplit("/", 1)[-1].rsplit(":", 1)[-1].strip().lower().endswith("-patched")
+                    for t in valid_tags
+                )
                 image_meta[iid] = {
                     "label": label,
                     "is_local": _is_local_image(img),
                     "is_dangling": is_untagged,
                     "is_untagged": is_untagged,
+                    "is_already_patched": is_already_patched,
                 }
                 if PROJECT_OR_IMAGE_ID_RE.fullmatch(iid):
                     all_valid_image_ids.append(iid)
@@ -2895,37 +3234,45 @@ class ArcaneClient:
             vuln_image_ids: list[str] = []
             seen_ids: set[str] = set()
 
-            def _collect_vuln_ids(payload_obj: Any) -> None:
-                for entry in _extract_list(payload_obj, ("summaries", "images", "vulnerabilities", "items", "results")):
+            def _collect_vuln_ids(payload_obj: Any) -> int:
+                parsed_entries = _iter_vuln_image_entries(payload_obj)
+                for entry_key, entry in parsed_entries:
                     if not isinstance(entry, dict):
                         continue
-                    img_id = str(entry.get("imageId") or entry.get("id") or "").strip()
+                    img_id = str(entry.get("imageId") or entry.get("image_id") or entry.get("id") or entry_key or "").strip()
                     if not img_id or img_id in seen_ids or not PROJECT_OR_IMAGE_ID_RE.fullmatch(img_id):
                         continue
                     if summarize_vulnerabilities(entry)["total"] > 0:
                         seen_ids.add(img_id)
                         vuln_image_ids.append(img_id)
+                return len(parsed_entries)
 
             _collect_vuln_ids(raw_vuln_payload)
 
             # When /vulnerabilities/summary only returns aggregate totals, query batch per-image
             # summaries so large hosts (e.g. *arr stacks) target vulnerable tagged images directly.
+            batch_summary_parsed = False
             if not vuln_image_ids and all_valid_image_ids:
                 for offset in range(0, min(len(all_valid_image_ids), 300), 100):
                     batch_ids = all_valid_image_ids[offset : offset + 100]
                     try:
-                        batch_payload = self.request(
-                            "POST",
-                            self._agent_path(aid, "images/vulnerabilities/summaries"),
-                            {"imageIds": batch_ids},
-                            initiator=initiator,
-                            job_unit=job_unit,
+                        batch_payload = _call_with_reconnect(
+                            lambda ids=batch_ids: self.request(
+                                "POST",
+                                self._agent_path(aid, "images/vulnerabilities/summaries"),
+                                {"imageIds": ids},
+                                initiator=initiator,
+                                job_unit=job_unit,
+                            )
                         )
-                        _collect_vuln_ids(batch_payload)
-                    except ArcaneAPIError:
+                        if _collect_vuln_ids(batch_payload) > 0:
+                            batch_summary_parsed = True
+                    except ArcaneAPIError as error:
+                        if error.code in ("ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE", "ARCANE_UNREACHABLE", "ARCANE_TIMEOUT"):
+                            raise
                         break
 
-            # Filter out untagged/dangling images before capping so tagged images are never starved.
+            # Filter out untagged/dangling, locally built, and already-patched (-patched) images.
             target_image_ids: list[str] = []
             if vuln_image_ids:
                 for img_id in vuln_image_ids:
@@ -2936,12 +3283,21 @@ class ArcaneClient:
                         if img_label not in untagged_skipped:
                             untagged_skipped.append(img_label)
                         continue
+                    if meta.get("is_already_patched"):
+                        skipped += 1
+                        clean_skipped += 1
+                        continue
                     if meta.get("is_local"):
                         skipped += 1
                         if img_label not in local_skipped:
                             local_skipped.append(img_label)
                         continue
                     target_image_ids.append(img_id)
+            elif batch_summary_parsed or (pre_vuln_ok and before_vuln["total"] == 0):
+                # Per-image summaries or pre-patch summary confirmed zero vulnerable images;
+                # never blindly blast Copacetic across clean images like hello-world:latest.
+                clean_skipped = len(all_valid_image_ids)
+                skipped = clean_skipped
             else:
                 for img_id in all_valid_image_ids:
                     if img_id in seen_ids:
@@ -2954,6 +3310,10 @@ class ArcaneClient:
                         if img_label not in untagged_skipped:
                             untagged_skipped.append(img_label)
                         continue
+                    if meta.get("is_already_patched"):
+                        skipped += 1
+                        clean_skipped += 1
+                        continue
                     if meta.get("is_local"):
                         skipped += 1
                         if img_label not in local_skipped:
@@ -2961,7 +3321,10 @@ class ArcaneClient:
                         continue
                     target_image_ids.append(img_id)
 
-            for img_id in target_image_ids[:150]:
+            capped_targets = target_image_ids[:150]
+            for img_idx, img_id in enumerate(capped_targets):
+                if img_idx > 0 and patch_delay > 0:
+                    time.sleep(patch_delay)
                 meta = image_meta.get(img_id, {})
                 img_label = str(meta.get("label") or img_id[:28])
                 encoded_id = quote(img_id, safe=":")
@@ -2969,20 +3332,34 @@ class ArcaneClient:
                 last_img_err = ""
                 for suffix in (f"images/{encoded_id}/vulnerabilities/patch", f"images/{encoded_id}/patch"):
                     try:
-                        self.request(
-                            "POST",
-                            self._agent_path(aid, suffix),
-                            {},
-                            initiator=initiator,
-                            job_unit=job_unit,
+                        _call_with_reconnect(
+                            lambda sfx=suffix: self.request(
+                                "POST",
+                                self._agent_path(aid, sfx),
+                                {},
+                                initiator=initiator,
+                                job_unit=job_unit,
+                            )
                         )
                         img_patched = True
                         patched += 1
                         log(f"[Arcane] Patched image {img_label} on agent {aid}.")
                         break
                     except ArcaneAPIError as error:
-                        if error.code == "ARCANE_AUTH_FAILED":
+                        if error.code in ("ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"):
                             raise
+                        if error.code in ("ARCANE_UNREACHABLE", "ARCANE_TIMEOUT"):
+                            prefix = (
+                                f"Arcane Manager disconnected after patching {patched}/{len(capped_targets)} image(s) "
+                                f"on agent {aid} (stopped at {img_label}): "
+                                if patched > 0
+                                else f"Arcane Manager became unreachable while patching {img_label} on agent {aid}: "
+                            )
+                            raise ArcaneAPIError(
+                                f"{prefix}{error}",
+                                status_code=error.status_code,
+                                code="ARCANE_UNREACHABLE",
+                            ) from error
                         last_img_err = str(error)
                 if not img_patched:
                     skipped += 1
@@ -3028,17 +3405,21 @@ class ArcaneClient:
         # 3. Re-scan and refresh CVE summary after patching
         if bulk_patched or patched > 0:
             try:
-                self.scan_agent_vulnerabilities(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
-            except ArcaneAPIError:
-                pass
+                _call_with_reconnect(
+                    lambda: self.scan_agent_vulnerabilities(aid, initiator=initiator, job_unit=job_unit, log_fn=log)
+                )
+            except ArcaneAPIError as scan_err:
+                log(f"[Arcane] Post-patch Trivy rescan skipped on agent {aid}: {scan_err}")
 
         after_vuln = before_vuln
         try:
             after_vuln = summarize_vulnerabilities(
-                self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
+                _call_with_reconnect(
+                    lambda: self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
+                )
             )
-        except ArcaneAPIError:
-            pass
+        except ArcaneAPIError as sum_err:
+            log(f"[Arcane] Post-patch CVE summary refresh skipped on agent {aid}: {sum_err}")
 
         warning = False
         cve_suffix = (
@@ -4083,8 +4464,9 @@ class ArcaneClient:
 
         log(f"[Arcane] Triggering Arcane updater run on agent {aid}...")
         run_timeout = max(self.timeout, min(180.0, max(30.0, float(poll_timeout))))
+        run_payload: Any = None
         try:
-            self.request(
+            run_payload = self.request(
                 "POST",
                 self._agent_path(aid, "updater/run"),
                 {},
@@ -4103,6 +4485,10 @@ class ArcaneClient:
             else:
                 raise
 
+        run_info = parse_updater_run_response(run_payload)
+        if run_info.get("failed"):
+            raise ArcaneAPIError(run_info.get("error") or "Arcane updater reported failure.", code="ARCANE_UPDATER_FAILED")
+
         transient_codes = frozenset({
             "ARCANE_UNREACHABLE",
             "ARCANE_TIMEOUT",
@@ -4110,94 +4496,134 @@ class ArcaneClient:
             "ARCANE_AGENT_UNAVAILABLE",
         })
         transient_statuses = frozenset({502, 503, 504})
-        poll_started = time.monotonic()
-        deadline = poll_started + max(5.0, float(poll_timeout))
-        grace_limit = max(0.0, min(float(reconnect_grace), max(5.0, float(poll_timeout))))
-        last_progress_log = poll_started
-        disconnect_started: float | None = None
-        last_disconnect_log = 0.0
-        last_state = "running"
+        last_state = str(run_info.get("state") or "completed")
 
-        while time.monotonic() < deadline:
-            try:
-                status_data = _extract_dict(
-                    self.request("GET", self._agent_path(aid, "updater/status"), use_cache=False)
+        if run_info.get("completed"):
+            if run_info.get("has_metrics"):
+                metric_summary = (
+                    f"checked={run_info.get('checked', 0)}, "
+                    f"updated={run_info.get('updated', 0)}, "
+                    f"skipped={run_info.get('skipped', 0)}, "
+                    f"failed={run_info.get('failed_count', 0)}"
                 )
-            except ArcaneAPIError as poll_err:
-                is_transient = (
-                    poll_err.code in transient_codes
-                    or poll_err.status_code in transient_statuses
-                )
-                if not is_transient:
-                    raise
-                now = time.monotonic()
-                is_agent_503 = poll_err.code == "ARCANE_AGENT_UNAVAILABLE" or poll_err.status_code == 503
-                if disconnect_started is None:
-                    disconnect_started = now
-                    last_disconnect_log = now
-                    elapsed = max(0, int(now - poll_started))
-                    if is_agent_503:
-                        log(
-                            f"[Arcane] Agent {aid} briefly disconnected during update ({elapsed}s elapsed — "
-                            f"normal if arcane-agent is restarting); waiting up to {int(grace_limit)}s to reconnect..."
-                        )
-                    else:
-                        log(
-                            f"[Arcane] Lost connection to Arcane Manager during update ({elapsed}s elapsed: {poll_err}); "
-                            f"waiting up to {int(grace_limit)}s in case Arcane is restarting..."
-                        )
-                elif (now - last_disconnect_log) >= 15.0:
-                    last_disconnect_log = now
-                    down_for = max(1, int(now - disconnect_started))
-                    log(f"[Arcane] Still waiting for Arcane Manager / agent to reconnect ({down_for}s/{int(grace_limit)}s)...")
-
-                down_elapsed = now - disconnect_started
-                sleep_step = max(0.1, float(poll_interval))
-                if down_elapsed >= grace_limit or (now + min(sleep_step, 0.25)) >= deadline:
-                    total_elapsed = max(0, int(now - poll_started))
-                    down_secs = max(0, int(round(down_elapsed)))
-                    if is_agent_503:
-                        raise ArcaneAPIError(
-                            f"Arcane agent {aid} stayed unreachable for {down_secs}s during update ({total_elapsed}s after trigger). "
-                            "Check the arcane-agent container on that host; the container updates may have already completed.",
-                            status_code=503,
-                            code="ARCANE_AGENT_UNAVAILABLE",
-                        ) from poll_err
-                    mgr_host = urlsplit(self.base_url).hostname or self.base_url
-                    raise ArcaneAPIError(
-                        f"Arcane Manager at {self.base_url} stopped responding {total_elapsed}s into the update "
-                        f"and did not reconnect within {down_secs}s ({poll_err}). "
-                        f"Check whether the Arcane Manager container crashed, ran out of memory, or restarted on '{mgr_host}'; "
-                        f"container updates on agent {aid} may have already completed.",
-                        code="ARCANE_UNREACHABLE",
-                    ) from poll_err
-                time.sleep(min(sleep_step, max(0.05, grace_limit - down_elapsed)))
-                continue
-
-            if disconnect_started is not None:
-                down_secs = max(1, int(round(time.monotonic() - disconnect_started)))
-                log(f"[Arcane] Reconnected after {down_secs}s interruption; resuming updater status check.")
-                disconnect_started = None
-
-            running_flag = status_data.get("running")
-            state_str = str(status_data.get("status") or status_data.get("state") or "").strip().lower()
-            if running_flag is False or state_str in {"idle", "completed", "done", "succeeded", "success", "failed", "error"}:
-                last_state = state_str or "completed"
-                if last_state in {"failed", "error"}:
-                    err_msg = str(status_data.get("error") or status_data.get("message") or "Arcane updater reported failure.")
-                    raise ArcaneAPIError(err_msg, code="ARCANE_UPDATER_FAILED")
-                break
-
-            now = time.monotonic()
-            if (now - last_progress_log) >= 20.0:
-                last_progress_log = now
-                elapsed = max(1, int(now - poll_started))
-                log(f"[Arcane] Updater still running on agent {aid} ({elapsed}s elapsed)...")
-            time.sleep(max(0.1, float(poll_interval)))
+                if run_info.get("duration"):
+                    metric_summary += f", duration={run_info['duration']}"
+                log(f"[Arcane] Updater finished ({metric_summary}).")
+                result["updater_summary"] = {
+                    "checked": run_info.get("checked", 0),
+                    "updated": run_info.get("updated", 0),
+                    "skipped": run_info.get("skipped", 0),
+                    "failed": run_info.get("failed_count", 0),
+                }
+                if int(run_info.get("failed_count") or 0) > 0:
+                    result["warning"] = True
+                    result["status"] = "completed_with_warnings"
+                    result["message"] = (
+                        f"Arcane updater finished with {run_info['failed_count']} failed container/project update(s) "
+                        f"(updated={run_info.get('updated', 0)}, skipped={run_info.get('skipped', 0)})."
+                    )
+            else:
+                log(f"[Arcane] Updater finished ({last_state}).")
         else:
-            raise ArcaneAPIError("Timed out waiting for Arcane updater run to finish.", code="ARCANE_UPDATER_TIMEOUT")
+            poll_started = time.monotonic()
+            deadline = poll_started + max(5.0, float(poll_timeout))
+            grace_limit = max(0.0, min(float(reconnect_grace), max(5.0, float(poll_timeout))))
+            last_progress_log = poll_started
+            disconnect_started: float | None = None
+            last_disconnect_log = 0.0
+            unrecognized_polls = 0
+            last_state = "running"
 
-        log(f"[Arcane] Updater finished ({last_state}).")
+            while time.monotonic() < deadline:
+                try:
+                    raw_status = self.request("GET", self._agent_path(aid, "updater/status"), use_cache=False)
+                except ArcaneAPIError as poll_err:
+                    is_transient = (
+                        poll_err.code in transient_codes
+                        or poll_err.status_code in transient_statuses
+                    )
+                    if not is_transient:
+                        raise
+                    now = time.monotonic()
+                    is_agent_503 = poll_err.code == "ARCANE_AGENT_UNAVAILABLE" or poll_err.status_code == 503
+                    if disconnect_started is None:
+                        disconnect_started = now
+                        last_disconnect_log = now
+                        elapsed = max(0, int(now - poll_started))
+                        if is_agent_503:
+                            log(
+                                f"[Arcane] Agent {aid} briefly disconnected during update ({elapsed}s elapsed — "
+                                f"normal if arcane-agent is restarting); waiting up to {int(grace_limit)}s to reconnect..."
+                            )
+                        else:
+                            log(
+                                f"[Arcane] Lost connection to Arcane Manager during update ({elapsed}s elapsed: {poll_err}); "
+                                f"waiting up to {int(grace_limit)}s in case Arcane is restarting..."
+                            )
+                    elif (now - last_disconnect_log) >= 15.0:
+                        last_disconnect_log = now
+                        down_for = max(1, int(now - disconnect_started))
+                        log(f"[Arcane] Still waiting for Arcane Manager / agent to reconnect ({down_for}s/{int(grace_limit)}s)...")
+
+                    down_elapsed = now - disconnect_started
+                    sleep_step = max(0.1, float(poll_interval))
+                    if down_elapsed >= grace_limit or (now + min(sleep_step, 0.25)) >= deadline:
+                        total_elapsed = max(0, int(now - poll_started))
+                        down_secs = max(0, int(round(down_elapsed)))
+                        if is_agent_503:
+                            raise ArcaneAPIError(
+                                f"Arcane agent {aid} stayed unreachable for {down_secs}s during update ({total_elapsed}s after trigger). "
+                                "Check the arcane-agent container on that host; the container updates may have already completed.",
+                                status_code=503,
+                                code="ARCANE_AGENT_UNAVAILABLE",
+                            ) from poll_err
+                        mgr_host = urlsplit(self.base_url).hostname or self.base_url
+                        raise ArcaneAPIError(
+                            f"Arcane Manager at {self.base_url} stopped responding {total_elapsed}s into the update "
+                            f"and did not reconnect within {down_secs}s ({poll_err}). "
+                            f"Check whether the Arcane Manager container crashed, ran out of memory, or restarted on '{mgr_host}'; "
+                            f"container updates on agent {aid} may have already completed.",
+                            code="ARCANE_UNREACHABLE",
+                        ) from poll_err
+                    time.sleep(min(sleep_step, max(0.05, grace_limit - down_elapsed)))
+                    continue
+
+                if disconnect_started is not None:
+                    down_secs = max(1, int(round(time.monotonic() - disconnect_started)))
+                    log(f"[Arcane] Reconnected after {down_secs}s interruption; resuming updater status check.")
+                    disconnect_started = None
+
+                parsed_status = parse_updater_status(raw_status)
+                if parsed_status.get("failed"):
+                    raise ArcaneAPIError(
+                        parsed_status.get("error") or "Arcane updater reported failure.",
+                        code="ARCANE_UPDATER_FAILED",
+                    )
+                if parsed_status.get("running") is False:
+                    last_state = str(parsed_status.get("state") or "completed")
+                    break
+                if not parsed_status.get("recognized"):
+                    unrecognized_polls += 1
+                    if unrecognized_polls >= 2:
+                        keys_txt = ", ".join(parsed_status.get("keys") or []) or "empty"
+                        log(f"[Arcane] Updater status returned no active-run fields ({keys_txt}); treating run as completed.")
+                        last_state = "completed"
+                        break
+                else:
+                    unrecognized_polls = 0
+
+                now = time.monotonic()
+                if (now - last_progress_log) >= 20.0:
+                    last_progress_log = now
+                    elapsed = max(1, int(now - poll_started))
+                    act = int(parsed_status.get("active_count") or 0)
+                    extra = f" · {act} active update(s)" if act > 0 else ""
+                    log(f"[Arcane] Updater still running on agent {aid} ({elapsed}s elapsed{extra})...")
+                time.sleep(max(0.1, float(poll_interval)))
+            else:
+                raise ArcaneAPIError("Timed out waiting for Arcane updater run to finish.", code="ARCANE_UPDATER_TIMEOUT")
+
+            log(f"[Arcane] Updater finished ({last_state}).")
 
         # 5. Post-update vulnerability scan & gate evaluation (Phase 3)
         post_vuln = baseline_vuln
@@ -4896,6 +5322,23 @@ class ArcaneJobManager:
                     self._append_log(job_id, f"[WARN] Could not refresh agent catalog: {err}")
 
                 total = len(clean_ids)
+                manager_down_err: str | None = None
+
+                def _safe_summarize(aid_val: str, meta_val: dict[str, Any], fallback_cves: dict[str, Any] | None = None) -> dict[str, Any]:
+                    try:
+                        return client.summarize_agent(aid_val, meta_val, force=True)
+                    except ArcaneAPIError as snap_err:
+                        self._append_log(job_id, f"[Arcane] Post-action agent refresh skipped ({snap_err}).")
+                        return {
+                            "agent_id": aid_val,
+                            "agent_name": str(meta_val.get("name") or aid_val),
+                            "status": "online",
+                            "containers_running": 0,
+                            "containers_total": 0,
+                            "updates_available": 0,
+                            "cve_counts": fallback_cves or {},
+                        }
+
                 for idx, aid in enumerate(clean_ids, start=1):
                     label = names_map.get(aid) or aid
                     if cancel_event.is_set():
@@ -4918,6 +5361,42 @@ class ArcaneJobManager:
                     self._write_meta(job_meta)
                     self._append_log(job_id, f"--- [{idx}/{total}] {label} ({aid}) ---")
 
+                    if manager_down_err is not None:
+                        reconnected = False
+                        try:
+                            reconnected = client.wait_for_manager_reconnect(
+                                grace=15.0,
+                                poll_interval=2.0,
+                                log_fn=lambda m: self._append_log(job_id, m),
+                            )
+                        except ArcaneAPIError:
+                            reconnected = False
+                        if reconnected:
+                            manager_down_err = None
+                        else:
+                            failed += 1
+                            err_text = (
+                                f"Skipped {label}: Arcane Manager at {client.base_url} is still unreachable "
+                                f"({manager_down_err})."
+                            )
+                            error_samples.append(f"{label}: {err_text}")
+                            self._append_log(job_id, f"[ERROR] {label}: {err_text}")
+                            job_meta["results"][aid] = {
+                                "agent_id": aid,
+                                "agent_name": label,
+                                "status": "failed",
+                                "error": err_text,
+                                "message": err_text,
+                            }
+                            job_meta["progress"] = {
+                                "current": idx,
+                                "total": total,
+                                "percent": min(98, int((idx / max(1, total)) * 95) + 3),
+                                "label": f"Completed {idx}/{total} agents",
+                            }
+                            self._write_meta(job_meta)
+                            continue
+
                     mapped_tid = agent_to_target.get(aid)
                     opts = target_opts.get(mapped_tid) or {} if mapped_tid else {}
                     if project_backup == "auto":
@@ -4934,7 +5413,7 @@ class ArcaneJobManager:
                                 job_unit=job_id,
                                 log_fn=lambda m: self._append_log(job_id, m),
                             )
-                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            snap = _safe_summarize(aid, agent_meta)
                             avail = int(snap.get("updates_available") or upd.get("available") or 0)
                             total_updates_found += avail
                             cves = snap.get("cve_counts") or {}
@@ -4967,7 +5446,7 @@ class ArcaneJobManager:
                                 job_unit=job_id,
                                 log_fn=lambda m: self._append_log(job_id, m),
                             )
-                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            snap = _safe_summarize(aid, agent_meta, scan_res.get("cve_counts"))
                             cves = scan_res.get("cve_counts") or snap.get("cve_counts") or {}
                             total_crit += int(cves.get("critical", 0))
                             total_high += int(cves.get("high", 0))
@@ -4995,7 +5474,7 @@ class ArcaneJobManager:
                                 job_unit=job_id,
                                 log_fn=lambda m: self._append_log(job_id, m),
                             )
-                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            snap = _safe_summarize(aid, agent_meta, patch_res.get("cve_counts"))
                             cves = patch_res.get("cve_counts") or snap.get("cve_counts") or {}
                             total_patched += int(patch_res.get("patched_images") or 0)
                             total_crit += int(cves.get("critical", 0))
@@ -5029,17 +5508,9 @@ class ArcaneJobManager:
                                 job_unit=job_id,
                                 log_fn=lambda m: self._append_log(job_id, m),
                             )
-                            try:
-                                snap = client.summarize_agent(aid, agent_meta, force=True)
-                            except ArcaneAPIError as snap_err:
-                                self._append_log(job_id, f"[Arcane] Post-update agent refresh skipped ({snap_err}).")
-                                snap = {
-                                    "agent_id": aid,
-                                    "agent_name": label,
-                                    "status": "online",
-                                    "updates_available": upd_res.get("updates_after", 0),
-                                    "cve_counts": upd_res.get("cve_counts") or {},
-                                }
+                            snap = _safe_summarize(aid, agent_meta, upd_res.get("cve_counts"))
+                            if snap.get("updates_available", 0) == 0 and upd_res.get("updates_after"):
+                                snap["updates_available"] = upd_res.get("updates_after", 0)
                             snap["last_update"] = {
                                 "status": upd_res["status"],
                                 "timestamp": upd_res["timestamp"],
@@ -5082,7 +5553,7 @@ class ArcaneJobManager:
                                 log_fn=lambda m: self._append_log(job_id, m),
                                 executor=executor,
                             )
-                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            snap = _safe_summarize(aid, agent_meta, reb_res.get("cve_counts"))
                             cves = reb_res.get("cve_counts") or snap.get("cve_counts") or {}
                             total_rebuilt += int(reb_res.get("rebuilt_count") or 0)
                             total_crit += int(cves.get("critical", 0))
@@ -5113,8 +5584,19 @@ class ArcaneJobManager:
                             local_info = {"local_images_total": 0, "local_images_vulnerable": 0, "local_images": []}
                             try:
                                 local_info = client.inspect_agent_local_images(aid, use_cache=False)
-                            except ArcaneAPIError:
-                                pass
+                            except ArcaneAPIError as local_err:
+                                if local_err.code in ("ARCANE_UNREACHABLE", "ARCANE_TIMEOUT"):
+                                    if client.wait_for_manager_reconnect(
+                                        grace=60.0,
+                                        poll_interval=2.0,
+                                        log_fn=lambda m: self._append_log(job_id, m),
+                                    ):
+                                        try:
+                                            local_info = client.inspect_agent_local_images(aid, use_cache=False)
+                                        except ArcaneAPIError:
+                                            pass
+                                    else:
+                                        raise
                             if int(local_info.get("local_images_total") or 0) > 0:
                                 self._append_log(
                                     job_id,
@@ -5147,7 +5629,7 @@ class ArcaneJobManager:
                                 job_unit=job_id,
                                 log_fn=lambda m: self._append_log(job_id, m),
                             )
-                            snap = client.summarize_agent(aid, agent_meta, force=True)
+                            snap = _safe_summarize(aid, agent_meta, patch_res.get("cve_counts"))
                             cves = patch_res.get("cve_counts") or snap.get("cve_counts") or {}
                             rebuilt_cnt = int((reb_res or {}).get("rebuilt_count") or 0)
                             patched_cnt = int(patch_res.get("patched_images") or 0)
@@ -5213,6 +5695,8 @@ class ArcaneJobManager:
                     except Exception as error:
                         failed += 1
                         err_text = str(error) or "Unknown Arcane error"
+                        if isinstance(error, ArcaneAPIError) and error.code in ("ARCANE_UNREACHABLE", "ARCANE_TIMEOUT"):
+                            manager_down_err = err_text
                         error_samples.append(f"{label}: {err_text}")
                         self._append_log(job_id, f"[ERROR] {label}: {err_text}")
                         job_meta["results"][aid] = {
