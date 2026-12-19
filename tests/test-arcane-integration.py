@@ -2495,6 +2495,8 @@ def test_updater_zero_updated_fallback_and_honest_reporting():
             pulled_bodies.append(dict(body or {}))
             state_a["available"] = 0
             return {"done": True}
+        if method == "GET" and ("/images?updates=" in path or path.endswith("/updater/overview")):
+            return {"data": []}
         if method == "GET" and path.endswith("/images/updates/summary"):
             return {"imagesWithUpdates": state_a["available"], "imagesUpToDate": 100}
         raise AssertionError(f"Unexpected request in Scenario A: {method} {path}")
@@ -2532,6 +2534,8 @@ def test_updater_zero_updated_fallback_and_honest_reporting():
             return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "15ms"}}
         if method == "GET" and path.endswith("/images"):
             return {"data": [{"id": "sha256:rad1", "repoTags": ["lscr.io/linuxserver/radarr:latest"], "inUse": False}]}
+        if method == "GET" and ("/images?updates=" in path or path.endswith("/updater/overview")):
+            return {"data": []}
         if method == "GET" and path.endswith("/containers"):
             return {"data": [{"id": "c-rad", "name": "radarr", "image": "lscr.io/linuxserver/radarr:latest-patched", "labels": {}}]}
         if method == "GET" and path.endswith("/projects"):
@@ -2566,6 +2570,8 @@ def test_updater_zero_updated_fallback_and_honest_reporting():
             return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "22ms"}}
         if method == "GET" and path.endswith("/images"):
             return {"data": [{"id": "sha256:p1", "repoTags": ["lscr.io/linuxserver/prowlarr:latest"], "inUse": False}]}
+        if method == "GET" and ("/images?updates=" in path or path.endswith("/updater/overview")):
+            return {"data": []}
         if method == "GET" and path.endswith("/containers"):
             return {"data": [{"id": "c-p1", "name": "prowlarr", "image": "lscr.io/linuxserver/prowlarr:latest-patched", "labels": {}}]}
         if method == "GET" and path.endswith("/projects"):
@@ -2583,6 +2589,64 @@ def test_updater_zero_updated_fallback_and_honest_reporting():
     assert "updated 0 containers" in res_c["message"]
     assert "prowlarr" in res_c["message"]
     assert "-patched" in res_c["message"]
+
+    # 6. Scenario D: check payload has no refs, /images has no updateInfo, but /images?updates=has_update returns the outdated image
+    assert arcane.is_allowed_request("GET", "/api/agents/agent-105/images?updates=has_update")
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/images/prune")
+    assert arcane.ARCANE_JOB_ID_RE.fullmatch("arcane-prune-20261219-223000-abcdef")
+    assert 'id="arcane-bulk-prune"' in server_mod.PAGE
+
+    pulled_d: list[dict] = []
+    state_d = {"available": 1}
+    client.check_agent_updates = lambda aid, **kw: {"available": state_d["available"], "total": 137}
+
+    def fake_req_d(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "20ms"}}
+        if method == "GET" and path.endswith("/images"):
+            return {
+                "data": [
+                    {"id": "sha256:i1", "repoTags": ["lscr.io/linuxserver/sabnzbd:latest"], "inUse": False},
+                    {"id": "sha256:i2", "repoTags": ["lscr.io/linuxserver/sabnzbd:latest-patched"], "inUse": True},
+                ]
+            }
+        if method == "GET" and path.endswith("/images?updates=has_update"):
+            return {"data": [{"id": "sha256:i1", "repoTags": ["lscr.io/linuxserver/sabnzbd:latest"], "inUse": False}]}
+        if method == "GET" and path.endswith("/containers"):
+            return {"data": [{"id": "c1", "name": "sabnzbd", "image": "lscr.io/linuxserver/sabnzbd:latest-patched", "labels": {}}]}
+        if method == "GET" and (path.endswith("/projects") or path.endswith("/updater/overview")):
+            return {"data": []}
+        if method == "POST" and path.endswith("/images/pull"):
+            pulled_d.append(dict(body or {}))
+            state_d["available"] = 0
+            return {"done": True}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": state_d["available"], "imagesUpToDate": 137}
+        raise AssertionError(f"Unexpected request in Scenario D: {method} {path}")
+
+    client.request = fake_req_d
+    res_d = client.run_coordinated_update("agent-arr", block_on="high", block_mode="warn", log_fn=lambda _m: None)
+    assert pulled_d == [{"imageName": "lscr.io/linuxserver/sabnzbd", "tag": "latest"}]
+    assert res_d["updates_after"] == 0
+
+    # 7. Scenario E: prune_agent_images removes unused images and refreshes counts
+    prune_bodies: list[dict] = []
+
+    def fake_req_prune(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/images/prune"):
+            prune_bodies.append(dict(body or {}))
+            return {"data": {"imagesDeleted": ["sha256:a", "sha256:b", "sha256:c"], "spaceReclaimed": 157286400}}
+        raise AssertionError(f"Unexpected prune request: {method} {path}")
+
+    client.request = fake_req_prune
+    client.check_agent_updates = lambda aid, **kw: {"available": 0, "total": 14}
+    client.fetch_agent_vulnerabilities = lambda aid, **kw: {"counts": {"critical": 0, "high": 2, "medium": 0, "low": 0, "unknown": 0}}
+    prune_res = client.prune_agent_images("agent-arr", log_fn=lambda _m: None)
+    assert prune_bodies == [{"all": True, "dangling": False}]
+    assert prune_res["deleted_images"] == 3
+    assert prune_res["updates_after"] == 0
+    assert "Pruned 3 unused image(s)" in prune_res["message"]
+    assert "150.0 MB reclaimed" in prune_res["message"]
 
 
 if __name__ == "__main__":

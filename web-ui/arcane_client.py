@@ -125,7 +125,7 @@ ALLOWED_GET_PATTERNS = (
 ALLOWED_GET_QUERY_PATTERNS = (
     re.compile(
         rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images\?"
-        r"(?:start=[0-9]{1,5}&limit=[0-9]{1,3}|page=[0-9]{1,4}&limit=[0-9]{1,3}|limit=[0-9]{1,3})$"
+        r"(?:start=[0-9]{1,5}&limit=[0-9]{1,3}|page=[0-9]{1,4}&limit=[0-9]{1,3}|limit=[0-9]{1,3}|updates=(?:has_update|true|outdated))$"
     ),
 )
 
@@ -148,6 +148,7 @@ ALLOWED_POST_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/vulnerabilities/summaries$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/build$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/pull$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/prune$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/check$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/run$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/updater/projects/(?P<pid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/check$"),
@@ -1606,6 +1607,19 @@ def _extract_outdated_images_from_payload(payload: Any) -> tuple[list[str], list
                 found_ref = True
         repo = str(obj.get("repository") or obj.get("repo") or "").strip()
         tag = str(obj.get("tag") or obj.get("currentTag") or "").strip()
+        if not repo:
+            for nested_key in ("updateInfo", "update_info", "update"):
+                sub = obj.get(nested_key)
+                if isinstance(sub, dict):
+                    sub_ref = str(sub.get("imageRef") or sub.get("image_ref") or sub.get("imageName") or "").strip()
+                    if sub_ref and "<none>" not in sub_ref:
+                        _add_ref(sub_ref)
+                        found_ref = True
+                    sub_repo = str(sub.get("repository") or sub.get("repo") or "").strip()
+                    sub_tag = str(sub.get("tag") or sub.get("currentTag") or "").strip()
+                    if sub_repo and "<none>" not in sub_repo:
+                        repo, tag = sub_repo, sub_tag
+                        break
         if repo and "<none>" not in repo:
             _add_ref(f"{repo}:{tag or 'latest'}" if ":" not in repo.rsplit("/", 1)[-1] else repo)
             found_ref = True
@@ -1622,7 +1636,7 @@ def _extract_outdated_images_from_payload(payload: Any) -> tuple[list[str], list
     data = _extract_dict(payload)
     if data:
         map_candidates = [data]
-        for wrap in ("results", "images", "checks", "items", "updates"):
+        for wrap in ("results", "images", "checks", "items", "updates", "records", "pending", "pendingUpdates"):
             sub = data.get(wrap)
             if isinstance(sub, dict):
                 map_candidates.append(sub)
@@ -1631,7 +1645,7 @@ def _extract_outdated_images_from_payload(payload: Any) -> tuple[list[str], list
                 if isinstance(v, dict):
                     _collect_item(v, key_hint=str(k))
 
-    items = _extract_list(payload, ("images", "updates", "items", "results", "checks"))
+    items = _extract_list(payload, ("images", "updates", "items", "results", "checks", "records", "pending", "pendingUpdates", "containers"))
     for item in items:
         if isinstance(item, dict):
             _collect_item(item)
@@ -3215,7 +3229,11 @@ class ArcaneClient:
             return added
 
         _append_batch(first_page)
-        pagination = payload.get("pagination") if isinstance(payload, dict) else None
+        pagination = None
+        if isinstance(payload, dict):
+            pagination = payload.get("pagination") or payload.get("meta")
+            if not isinstance(pagination, dict) and isinstance(payload.get("data"), dict):
+                pagination = payload["data"].get("pagination") or payload["data"].get("meta")
         if not isinstance(pagination, dict):
             return results
 
@@ -3232,7 +3250,7 @@ class ArcaneClient:
             return results
 
         # Try fetching a larger page window first (Arcane v3 start/limit)
-        target_limit = min(200, max(per_page, total_items or 200))
+        target_limit = min(500, max(per_page, total_items or 200))
         try:
             wide = self.request(
                 "GET",
@@ -4928,6 +4946,16 @@ class ArcaneClient:
                 if fallback_info["direct_containers"]:
                     names = ", ".join(fallback_info["direct_containers"][:4])
                     reasons.append(f"container(s) {names} are excluded from Arcane auto-update or managed externally")
+                unused_total = int(fallback_info.get("unused_image_count") or 0)
+                total_imgs = int(fallback_info.get("total_images") or 0)
+                patched_total = int(fallback_info.get("patched_container_count") or 0)
+                if not reasons:
+                    if unused_total > 0:
+                        reasons.append(
+                            f"{unused_total}/{total_imgs} images on this host are unused in Docker cache — run 'Prune unused' to clear stale images & phantom CVEs"
+                        )
+                    if patched_total > 0:
+                        reasons.append(f"{patched_total} container(s) are running Copacetic '-patched' tags")
                 if not reasons:
                     reasons.append("outdated images may be unused in cache, running '-patched' tags, or excluded from auto-update")
                 img_note = ""
@@ -4946,6 +4974,131 @@ class ArcaneClient:
             log(f"[Arcane] WARNING: {result['message']}")
 
         return result
+
+    def prune_agent_images(
+        self,
+        agent_id: str,
+        *,
+        all_unused: bool = True,
+        initiator: str = "porkmox",
+        job_unit: str = "",
+        log_fn=None,
+    ) -> dict[str, Any]:
+        """Prune unused/old Docker images on an Arcane agent and refresh updates & CVE counts."""
+        aid = validate_agent_id(agent_id)
+        log = log_fn or (lambda _msg: None)
+        try:
+            self.list_agents(force=False)
+        except ArcaneAPIError:
+            pass
+
+        log(f"[Arcane] Pruning {'all unused' if all_unused else 'dangling'} Docker images on agent {aid}...")
+        bodies = (
+            [{"all": True, "dangling": False}, {"all": True}, {"dangling": False}, {}]
+            if all_unused
+            else [{"dangling": True}, {}]
+        )
+        prune_payload: Any = None
+        last_err: ArcaneAPIError | None = None
+        for body in bodies:
+            try:
+                prune_payload = self.request(
+                    "POST",
+                    self._agent_path(aid, "images/prune"),
+                    body,
+                    initiator=initiator,
+                    job_unit=job_unit,
+                    timeout=180.0,
+                )
+                last_err = None
+                break
+            except ArcaneAPIError as error:
+                last_err = error
+                if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"}:
+                    raise
+                if error.status_code in (400, 422):
+                    continue
+                if error.status_code in (404, 405):
+                    break
+                raise
+
+        if last_err is not None:
+            if last_err.status_code in (404, 405):
+                return {
+                    "agent_id": aid,
+                    "deleted_images": 0,
+                    "space_reclaimed_bytes": 0,
+                    "updates_after": 0,
+                    "cve_counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0},
+                    "warning": True,
+                    "message": (
+                        f"Arcane agent {aid} did not expose POST /images/prune ({last_err}). "
+                        "Use Images -> Prune Unused in Arcane Manager."
+                    ),
+                }
+            raise last_err
+
+        data = _extract_dict(prune_payload)
+        deleted_list = (
+            data.get("imagesDeleted")
+            or data.get("images_deleted")
+            or data.get("deleted")
+            or data.get("removed")
+            or []
+        )
+        if isinstance(deleted_list, list):
+            deleted_count = len(deleted_list)
+        else:
+            deleted_count = _parse_int(
+                data.get("deletedCount")
+                or data.get("deleted_count")
+                or data.get("imagesRemoved")
+                or data.get("count")
+                or deleted_list,
+                0,
+            )
+        reclaimed = _parse_int(
+            data.get("spaceReclaimed")
+            or data.get("space_reclaimed")
+            or data.get("reclaimedSpace")
+            or data.get("reclaimed"),
+            0,
+        )
+        reclaimed_mb = reclaimed / (1024 * 1024) if reclaimed > 0 else 0.0
+        size_txt = f" ({reclaimed_mb:.1f} MB reclaimed)" if reclaimed_mb >= 0.1 else ""
+        log(f"[Arcane] Pruned {deleted_count} unused image(s) on agent {aid}{size_txt}.")
+
+        # Refresh update check & vulnerability summary so phantom CVEs/updates clear immediately
+        updates_after = 0
+        try:
+            upd = self.check_agent_updates(aid, initiator=initiator, job_unit=job_unit, log_fn=lambda _m: None)
+            updates_after = int(upd.get("available") or 0)
+        except ArcaneAPIError as err:
+            log(f"[Arcane] Post-prune update check skipped: {err}")
+
+        vuln_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}
+        try:
+            vuln = summarize_vulnerabilities(
+                self.fetch_agent_vulnerabilities(aid, use_cache=False, initiator=initiator, job_unit=job_unit)
+            )
+            vuln_counts = vuln["counts"]
+        except ArcaneAPIError as err:
+            log(f"[Arcane] Post-prune CVE summary unavailable: {err}")
+
+        msg = (
+            f"Pruned {deleted_count} unused image(s){size_txt} · "
+            f"{updates_after} update(s) remaining · "
+            f"{vuln_counts.get('critical', 0)} Crit / {vuln_counts.get('high', 0)} High CVEs"
+        )
+        return {
+            "agent_id": aid,
+            "deleted_images": deleted_count,
+            "space_reclaimed_bytes": reclaimed,
+            "updates_after": updates_after,
+            "cve_counts": vuln_counts,
+            "warning": False,
+            "message": msg,
+        }
 
     def _pull_agent_image(
         self,
@@ -5065,7 +5218,7 @@ class ArcaneClient:
         job_unit: str,
         log_fn,
     ) -> dict[str, Any]:
-        """Inspect outdated images when POST /updater/run updates 0 containers, then redeploy/pull them."""
+        """Inspect outdated images across all Arcane endpoints when POST /updater/run updates 0 containers."""
         info: dict[str, Any] = {
             "projects_redeployed": [],
             "images_pulled": [],
@@ -5074,62 +5227,24 @@ class ArcaneClient:
             "direct_containers": [],
             "unused_images": [],
             "pull_errors": [],
+            "total_images": 0,
+            "unused_image_count": 0,
+            "patched_container_count": 0,
         }
         images = self.fetch_agent_images(agent_id, use_cache=False)
-        img_refs_by_id: dict[str, list[str]] = {}
-        img_in_use_by_ref: dict[str, bool] = {}
+        info["total_images"] = len(images)
 
-        outdated_refs: list[str] = []
-        seen_outdated_norm: set[str] = set()
-
-        def _add_outdated(raw_ref: str) -> None:
-            clean = str(raw_ref or "").strip()
-            if not clean or "<none>" in clean or clean.startswith("sha256:"):
-                return
-            norm = _normalize_image_ref_for_match(clean)
-            if not norm or norm in seen_outdated_norm:
-                return
-            seen_outdated_norm.add(norm)
-            outdated_refs.append(clean)
-
-        for img in images:
-            if not isinstance(img, dict):
+        # Also query filtered images?updates=has_update in case full /images omits updateInfo or truncates
+        filtered_outdated_images: list[dict[str, Any]] = []
+        for qs in ("images?updates=has_update", "images?updates=true"):
+            try:
+                filt_payload = self.request("GET", self._agent_path(agent_id, qs), use_cache=False)
+                batch = [x for x in _extract_list(filt_payload, ("images", "items")) if isinstance(x, dict)]
+                if batch:
+                    filtered_outdated_images = batch
+                    break
+            except ArcaneAPIError:
                 continue
-            iid = str(img.get("id") or img.get("imageId") or img.get("Id") or "").strip()
-            tags = img.get("repoTags") or img.get("RepoTags") or img.get("tags") or []
-            if isinstance(tags, str):
-                tags = [tags]
-            clean_tags = [str(t).strip() for t in tags if str(t or "").strip() and "<none>" not in str(t)]
-            if not clean_tags:
-                repo = str(img.get("repository") or img.get("repo") or "").strip()
-                tag = str(img.get("tag") or "").strip()
-                if repo and tag and "<none>" not in repo and "<none>" not in tag:
-                    clean_tags = [f"{repo}:{tag}"]
-            if iid and clean_tags:
-                img_refs_by_id[iid] = clean_tags
-            in_use_val = img.get("inUse")
-            if in_use_val is None:
-                in_use_val = img.get("in_use")
-            if isinstance(in_use_val, bool):
-                for t in clean_tags:
-                    img_in_use_by_ref[_normalize_image_ref_for_match(t)] = in_use_val
-
-        for r in seed_refs:
-            _add_outdated(r)
-        for iid in seed_ids:
-            for t in img_refs_by_id.get(iid, []):
-                _add_outdated(t)
-        img_list_refs, img_list_ids = _extract_outdated_images_from_payload(images)
-        for r in img_list_refs:
-            _add_outdated(r)
-        for iid in img_list_ids:
-            for t in img_refs_by_id.get(iid, []):
-                _add_outdated(t)
-
-        info["outdated_images"] = list(outdated_refs)
-        if not outdated_refs:
-            log_fn(f"[Arcane] No individual outdated image tags were returned by Arcane on agent {agent_id}.")
-            return info
 
         try:
             containers = _extract_list(
@@ -5147,17 +5262,149 @@ class ArcaneClient:
         except ArcaneAPIError:
             projects = []
 
+        overview_payload: Any = None
+        try:
+            overview_payload = self.request("GET", self._agent_path(agent_id, "updater/overview"), use_cache=False)
+        except ArcaneAPIError:
+            overview_payload = None
+
+        def _id_keys(raw_id: str) -> list[str]:
+            s = str(raw_id or "").strip().lower()
+            if not s:
+                return []
+            bare = s[7:] if s.startswith("sha256:") else s
+            keys = [s, bare]
+            if len(bare) >= 12:
+                keys.append(bare[:12])
+            return list(dict.fromkeys(k for k in keys if k))
+
+        img_refs_by_id: dict[str, list[str]] = {}
+        img_in_use_by_ref: dict[str, bool] = {}
+        outdated_refs: list[str] = []
+        seen_outdated_norm: set[str] = set()
+        unused_count = 0
+
+        def _add_outdated(raw_ref: str) -> None:
+            clean = str(raw_ref or "").strip()
+            if not clean or "<none>" in clean or clean.startswith("sha256:"):
+                return
+            norm = _normalize_image_ref_for_match(clean)
+            if not norm or norm in seen_outdated_norm:
+                return
+            seen_outdated_norm.add(norm)
+            outdated_refs.append(clean)
+
+        container_norm_imgs: set[str] = set()
+        patched_ctr_names: list[str] = []
+        for ctr in containers:
+            if not isinstance(ctr, dict):
+                continue
+            cimg = str(ctr.get("image") or ctr.get("Image") or "").strip()
+            cnorm = _normalize_image_ref_for_match(cimg)
+            if cnorm:
+                container_norm_imgs.add(cnorm)
+                if cnorm.endswith("-patched"):
+                    cname = str(ctr.get("name") or ctr.get("id") or "").strip().lstrip("/")
+                    if isinstance(ctr.get("names"), list) and ctr["names"]:
+                        cname = str(ctr["names"][0]).strip().lstrip("/")
+                    patched_ctr_names.append(cname or cimg)
+        info["patched_container_count"] = len(patched_ctr_names)
+
+        def _extract_img_tags(img: dict[str, Any]) -> list[str]:
+            tags = img.get("repoTags") or img.get("RepoTags") or img.get("tags") or []
+            if isinstance(tags, str):
+                tags = [tags]
+            clean_tags = [str(t).strip() for t in tags if str(t or "").strip() and "<none>" not in str(t)]
+            if not clean_tags:
+                repo = str(img.get("repository") or img.get("repo") or "").strip()
+                tag = str(img.get("tag") or "").strip()
+                if repo and tag and "<none>" not in repo and "<none>" not in tag:
+                    clean_tags = [f"{repo}:{tag}"]
+            return clean_tags
+
+        for img in images:
+            if not isinstance(img, dict):
+                continue
+            iid = str(img.get("id") or img.get("imageId") or img.get("Id") or "").strip()
+            clean_tags = _extract_img_tags(img)
+            if iid and clean_tags:
+                for k in _id_keys(iid):
+                    img_refs_by_id[k] = clean_tags
+            in_use_val = img.get("inUse")
+            if in_use_val is None:
+                in_use_val = img.get("in_use")
+            if isinstance(in_use_val, bool):
+                if not in_use_val:
+                    unused_count += 1
+                for t in clean_tags:
+                    img_in_use_by_ref[_normalize_image_ref_for_match(t)] = in_use_val
+            else:
+                if not clean_tags or not any(_normalize_image_ref_for_match(t) in container_norm_imgs for t in clean_tags):
+                    unused_count += 1
+        info["unused_image_count"] = unused_count
+
+        # Collect outdated refs from all 6 sources
+        all_seed_ids = list(seed_ids)
+        for r in seed_refs:
+            _add_outdated(r)
+        for source_payload in (images, filtered_outdated_images, containers, overview_payload):
+            if not source_payload:
+                continue
+            s_refs, s_ids = _extract_outdated_images_from_payload(source_payload)
+            for r in s_refs:
+                _add_outdated(r)
+            all_seed_ids.extend(s_ids)
+        # If filtered_outdated_images returned entries directly (e.g. /images?updates=has_update),
+        # only include entries that actually have an update flag or when the filter narrowed the list
+        if filtered_outdated_images and len(filtered_outdated_images) < len(images):
+            for fimg in filtered_outdated_images:
+                for t in _extract_img_tags(fimg):
+                    _add_outdated(t)
+        for iid in all_seed_ids:
+            for k in _id_keys(iid):
+                if k in img_refs_by_id:
+                    for t in img_refs_by_id[k]:
+                        _add_outdated(t)
+                    break
+
         projects_by_name: dict[str, dict[str, Any]] = {}
+        matched_projects: dict[str, dict[str, Any]] = {}
         for proj in projects:
             if not isinstance(proj, dict):
                 continue
             pid = str(proj.get("id") or "").strip()
             pname = str(proj.get("name") or pid).strip()
-            if pid and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", pid):
-                projects_by_name[pname.lower()] = {"id": pid, "name": pname}
-                projects_by_name[pid.lower()] = {"id": pid, "name": pname}
+            if not pid or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", pid):
+                continue
+            projects_by_name[pname.lower()] = {"id": pid, "name": pname}
+            projects_by_name[pid.lower()] = {"id": pid, "name": pname}
+            # Direct project-level update flags
+            proj_upd_info = proj.get("updateInfo") if isinstance(proj.get("updateInfo"), dict) else {}
+            proj_has_upd = bool(
+                proj.get("hasUpdate")
+                or proj.get("hasUpdates")
+                or proj.get("has_update")
+                or _parse_int(proj.get("updatesAvailable") or proj.get("updates_available") or proj.get("outdatedCount"), 0) > 0
+                or proj_upd_info.get("hasUpdate")
+                or proj_upd_info.get("has_update")
+            )
+            if proj_has_upd:
+                matched_projects[pid] = {"id": pid, "name": pname, "refs": set()}
 
-        matched_projects: dict[str, dict[str, Any]] = {}
+        info["outdated_images"] = list(outdated_refs)
+        if not outdated_refs and not matched_projects:
+            log_fn(
+                f"[Arcane] Inspected {len(images)} image(s) ({unused_count} unused), "
+                f"{len(containers)} container(s) ({len(patched_ctr_names)} on '-patched' tags), "
+                f"{len(projects)} Arcane project(s) — Arcane did not expose individual outdated tags. "
+                + (
+                    f"Run 'Prune unused' to remove {unused_count} stale/unused images and clear phantom CVEs."
+                    if unused_count > 0
+                    else "Check Images -> Updates in Arcane Manager."
+                )
+            )
+            return info
+
         covered_norms: set[str] = set()
         details_log: list[str] = []
 
@@ -5213,7 +5460,11 @@ class ArcaneClient:
                     info["unused_images"].append(ref)
                 details_log.append(f"{ref} (unused cached image)")
 
-        log_fn(f"[Arcane] Outdated image(s) detected: {'; '.join(details_log[:8])}")
+        if details_log:
+            log_fn(f"[Arcane] Outdated image(s) detected: {'; '.join(details_log[:8])}")
+        elif matched_projects:
+            pnames = ", ".join(p["name"] for p in matched_projects.values())
+            log_fn(f"[Arcane] Outdated Arcane project(s) detected: {pnames}")
 
         # 1. Redeploy matching Arcane Compose projects so running containers get updated too
         for pid, pinfo in matched_projects.items():
@@ -5670,8 +5921,8 @@ def execute_target_install_script(
     return int(proc.returncode)
 
 
-ARCANE_JOB_ID_RE = re.compile(r"^arcane-(?:check|update|scan|patch|rebuild|remediate|enroll)-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$")
-ARCANE_JOB_ACTIONS = frozenset({"check", "update", "scan", "patch", "rebuild", "remediate"})
+ARCANE_JOB_ID_RE = re.compile(r"^arcane-(?:check|update|scan|patch|rebuild|remediate|prune|enroll)-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$")
+ARCANE_JOB_ACTIONS = frozenset({"check", "update", "scan", "patch", "rebuild", "remediate", "prune"})
 MAX_STORED_ARCANE_JOBS = 50
 
 
@@ -5826,6 +6077,7 @@ class ArcaneJobManager:
             "patch": "Patching Docker CVEs (Copacetic)",
             "rebuild": "Rebuilding local Docker images",
             "remediate": "Fixing CVEs (rebuild local + patch)",
+            "prune": "Pruning unused Docker images",
         }
         job_meta: dict[str, Any] = {
             "id": job_id,
@@ -5882,6 +6134,7 @@ class ArcaneJobManager:
             total_updates_found = 0
             total_patched = 0
             total_rebuilt = 0
+            total_pruned = 0
             total_crit = 0
             total_high = 0
             specs_map = dict(target_specs_by_agent or {})
@@ -6040,6 +6293,38 @@ class ArcaneJobManager:
                             if has_crit:
                                 warned += 1
                                 warning_samples.append(f"{label}: {cves.get('critical', 0)} Critical CVE(s)")
+                            else:
+                                succeeded += 1
+
+                        elif clean_action == "prune":
+                            prune_res = client.prune_agent_images(
+                                aid,
+                                all_unused=True,
+                                initiator=initiator,
+                                job_unit=job_id,
+                                log_fn=lambda m: self._append_log(job_id, m),
+                            )
+                            snap = _safe_summarize(aid, agent_meta, prune_res.get("cve_counts"))
+                            cves = prune_res.get("cve_counts") or snap.get("cve_counts") or {}
+                            total_pruned += int(prune_res.get("deleted_images") or 0)
+                            total_crit += int(cves.get("critical", 0))
+                            total_high += int(cves.get("high", 0))
+                            if mapped_tid and status_file:
+                                record_docker_status(status_file, mapped_tid, snap)
+                            is_warn = bool(prune_res.get("warning"))
+                            self._append_log(job_id, f"[{'WARN' if is_warn else 'OK'}] {label}: {prune_res['message']}")
+                            job_meta["results"][aid] = {
+                                "agent_id": aid,
+                                "agent_name": label,
+                                "status": "completed_with_warnings" if is_warn else "completed",
+                                "deleted_images": prune_res.get("deleted_images", 0),
+                                "updates_available": prune_res.get("updates_after", 0),
+                                "cve_counts": cves,
+                                "message": prune_res["message"],
+                            }
+                            if is_warn:
+                                warned += 1
+                                warning_samples.append(f"{label}: {prune_res['message']}")
                             else:
                                 succeeded += 1
 
@@ -6328,6 +6613,12 @@ class ArcaneJobManager:
                             f"({total_rebuilt} local stack{'s' if total_rebuilt != 1 else ''} rebuilt, "
                             f"{total_patched} image{'s' if total_patched != 1 else ''} patched · "
                             f"{total_crit} Crit / {total_high} High remaining)."
+                        )
+                    elif clean_action == "prune":
+                        summary_msg = (
+                            f"Pruned unused images across {total}/{total} agent{'s' if total != 1 else ''} "
+                            f"({total_pruned} image{'s' if total_pruned != 1 else ''} removed · "
+                            f"{total_crit} Crit / {total_high} High CVEs remaining)."
                         )
                     else:
                         summary_msg = f"Updated {total}/{total} agent{'s' if total != 1 else ''} via Arcane."
