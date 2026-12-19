@@ -2405,6 +2405,186 @@ def test_patch_gomap_summaries_clean_skip_and_reconnect_handling():
     )
 
 
+def test_updater_zero_updated_fallback_and_honest_reporting():
+    # 1. Allowlist permits POST /images/pull and POST /projects/{pid}/pull
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/images/pull")
+    assert arcane.is_allowed_request("POST", "/api/environments/agent-105/images/pull")
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/projects/proj-arr/pull")
+    assert not arcane.is_allowed_request("POST", "/api/agents/agent-105/images/pull/extra")
+
+    # 2. Image ref splitting & outdated extraction helpers handle ports, digests, maps, and updateInfo
+    assert arcane._split_image_ref("localhost:5000/ns/app:1.2@sha256:aaa") == ("localhost:5000/ns/app", "1.2")
+    assert arcane._split_image_ref("nginx") == ("nginx", "latest")
+    refs, ids = arcane._extract_outdated_images_from_payload({
+        "data": {
+            "sha256:old1": {"hasUpdate": True, "repository": "lscr.io/linuxserver/sonarr", "tag": "latest"},
+            "sha256:cur2": {"hasUpdate": False, "repository": "nginx", "tag": "latest"},
+        }
+    })
+    assert refs == ["lscr.io/linuxserver/sonarr:latest"]
+    assert ids == ["sha256:old1"]
+
+    # 3. Scenario A: updater/run returns checked=0, updated=0 with 2 pending updates:
+    #    one container running :latest-patched in an Arcane project, plus one unused cached image.
+    client = arcane.ArcaneClient("http://127.0.0.1:3552", "arc_test_key_1234567890", verify_tls=False)
+    client._resource_prefix = "agents"
+    client._resource_prefix_detected = True
+    client.list_agents = lambda force=False: [{"id": "agent-arr", "name": "docker-arr", "status": "online"}]
+    client.fetch_agent_vulnerabilities = lambda aid, **kw: {"counts": {"critical": 1, "high": 5, "medium": 0, "low": 0, "unknown": 0}}
+    client._scan_agent_images = lambda aid, **kw: 2
+
+    pulled_bodies: list[dict] = []
+    redeployed_paths: list[str] = []
+    state_a = {"available": 2}
+
+    def fake_check_a(aid, **kw):
+        if state_a["available"] > 0:
+            return {
+                "available": 2,
+                "total": 100,
+                "outdated_refs": [
+                    "lscr.io/linuxserver/sonarr:latest",
+                    "ghcr.io/seerr-team/seerr:latest",
+                ],
+            }
+        return {"available": 0, "total": 100}
+
+    client.check_agent_updates = fake_check_a
+
+    def fake_req_a(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "26.6ms"}}
+        if method == "GET" and path.endswith("/images"):
+            return {
+                "data": [
+                    {
+                        "id": "sha256:sonarr-base",
+                        "repoTags": ["lscr.io/linuxserver/sonarr:latest"],
+                        "inUse": False,
+                        "updateInfo": {"hasUpdate": True},
+                    },
+                    {
+                        "id": "sha256:seerr-base",
+                        "repoTags": ["ghcr.io/seerr-team/seerr:latest"],
+                        "inUse": False,
+                        "updateInfo": {"hasUpdate": True},
+                    },
+                ]
+            }
+        if method == "GET" and path.endswith("/containers"):
+            return {
+                "data": [
+                    {
+                        "id": "c-sonarr",
+                        "name": "sonarr",
+                        "image": "lscr.io/linuxserver/sonarr:latest-patched",
+                        "labels": {"com.docker.compose.project": "media-arr"},
+                    }
+                ]
+            }
+        if method == "GET" and path.endswith("/projects"):
+            return {"data": [{"id": "proj-arr", "name": "media-arr"}]}
+        if method == "POST" and path.endswith("/projects/proj-arr/pull"):
+            redeployed_paths.append(path)
+            return {"ok": True}
+        if method == "POST" and path.endswith("/projects/proj-arr/redeploy"):
+            redeployed_paths.append(path)
+            state_a["available"] = max(0, state_a["available"] - 1)
+            return {"ok": True}
+        if method == "POST" and path.endswith("/images/pull"):
+            pulled_bodies.append(dict(body or {}))
+            state_a["available"] = 0
+            return {"done": True}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": state_a["available"], "imagesUpToDate": 100}
+        raise AssertionError(f"Unexpected request in Scenario A: {method} {path}")
+
+    client.request = fake_req_a
+    logs_a: list[str] = []
+    res_a = client.run_coordinated_update(
+        "agent-arr",
+        block_on="high",
+        block_mode="warn",
+        poll_interval=0.1,
+        log_fn=logs_a.append,
+    )
+    assert res_a["updates_after"] == 0, f"Expected updates_after to drop to 0: {res_a}"
+    assert any(p.endswith("/projects/proj-arr/redeploy") for p in redeployed_paths)
+    assert pulled_bodies == [{"imageName": "ghcr.io/seerr-team/seerr", "tag": "latest"}]
+    assert "Redeployed 1 Arcane project(s) and pulled 1 image(s)" in res_a["message"]
+
+    # 4. Scenario B: External stack (no Arcane projects) with container on -patched tag;
+    #    images/pull succeeds, but 0 containers are recreated -> honest warning naming container
+    pulled_b: list[dict] = []
+    state_b = {"available": 1}
+
+    def fake_check_b(aid, **kw):
+        return (
+            {"available": 1, "total": 50, "outdated_refs": ["lscr.io/linuxserver/radarr:latest"]}
+            if state_b["available"] > 0
+            else {"available": 0, "total": 50}
+        )
+
+    client.check_agent_updates = fake_check_b
+
+    def fake_req_b(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "15ms"}}
+        if method == "GET" and path.endswith("/images"):
+            return {"data": [{"id": "sha256:rad1", "repoTags": ["lscr.io/linuxserver/radarr:latest"], "inUse": False}]}
+        if method == "GET" and path.endswith("/containers"):
+            return {"data": [{"id": "c-rad", "name": "radarr", "image": "lscr.io/linuxserver/radarr:latest-patched", "labels": {}}]}
+        if method == "GET" and path.endswith("/projects"):
+            return {"data": []}
+        if method == "POST" and path.endswith("/images/pull"):
+            pulled_b.append(dict(body or {}))
+            state_b["available"] = 0
+            return {"done": True}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": state_b["available"], "imagesUpToDate": 50}
+        raise AssertionError(f"Unexpected request in Scenario B: {method} {path}")
+
+    client.request = fake_req_b
+    res_b = client.run_coordinated_update("agent-arr", block_on="high", block_mode="warn", log_fn=lambda _m: None)
+    assert res_b["warning"] is True
+    assert res_b["updates_after"] == 0
+    assert pulled_b == [{"imageName": "lscr.io/linuxserver/radarr", "tag": "latest"}]
+    assert "Docker containers updated" not in res_b["message"]
+    assert "Pulled 1 outdated image(s)" in res_b["message"]
+    assert "radarr" in res_b["message"]
+
+    # 5. Scenario C: updater/run returns checked=0, updated=0 and /images/pull returns 404 ->
+    #    must NEVER claim "Docker containers updated", must warn with actionable reason
+    client.check_agent_updates = lambda aid, **kw: {
+        "available": 2,
+        "total": 100,
+        "outdated_refs": ["lscr.io/linuxserver/prowlarr:latest"],
+    }
+
+    def fake_req_c(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "22ms"}}
+        if method == "GET" and path.endswith("/images"):
+            return {"data": [{"id": "sha256:p1", "repoTags": ["lscr.io/linuxserver/prowlarr:latest"], "inUse": False}]}
+        if method == "GET" and path.endswith("/containers"):
+            return {"data": [{"id": "c-p1", "name": "prowlarr", "image": "lscr.io/linuxserver/prowlarr:latest-patched", "labels": {}}]}
+        if method == "GET" and path.endswith("/projects"):
+            return {"data": []}
+        if method == "POST" and path.endswith("/images/pull"):
+            raise arcane.ArcaneAPIError("not found", status_code=404, code="ARCANE_HTTP_ERROR")
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 2, "imagesUpToDate": 98}
+        raise AssertionError(f"Unexpected request in Scenario C: {method} {path}")
+
+    client.request = fake_req_c
+    res_c = client.run_coordinated_update("agent-arr", block_on="high", block_mode="warn", log_fn=lambda _m: None)
+    assert res_c["warning"] is True
+    assert "Docker containers updated" not in res_c["message"]
+    assert "updated 0 containers" in res_c["message"]
+    assert "prowlarr" in res_c["message"]
+    assert "-patched" in res_c["message"]
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -2424,5 +2604,7 @@ if __name__ == "__main__":
     test_paginated_images_and_untagged_patch_skip()
     test_updater_reconnect_resilience()
     test_patch_gomap_summaries_clean_skip_and_reconnect_handling()
+    test_updater_zero_updated_fallback_and_honest_reporting()
     print("OK: all Arcane integration tests passed")
+
 
