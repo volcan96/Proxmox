@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import difflib
 from http.client import HTTPException
 import json
@@ -126,6 +126,10 @@ ALLOWED_GET_QUERY_PATTERNS = (
     re.compile(
         rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images\?"
         r"(?:start=[0-9]{1,5}&limit=[0-9]{1,3}|page=[0-9]{1,4}&limit=[0-9]{1,3}|limit=[0-9]{1,3}|updates=(?:has_update|true|outdated))$"
+    ),
+    re.compile(
+        rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/all\?"
+        r"(?:start=[0-9]{1,5}&limit=[0-9]{1,3}|page=[0-9]{1,4}&limit=[0-9]{1,3}|limit=[0-9]{1,3}|severity=[A-Za-z,]{1,48}(?:&(?:start=[0-9]{1,5}|page=[0-9]{1,4}|limit=[0-9]{1,3})){0,2})$"
     ),
 )
 
@@ -979,6 +983,627 @@ def summarize_vulnerabilities(payload: Any) -> dict[str, Any]:
         "counts": counts,
         "total": sum(counts.values()),
         "worst": worst_severity(severities),
+    }
+
+
+_OS_PKG_TYPES = frozenset({
+    "debian", "ubuntu", "alpine", "redhat", "rhel", "centos", "rocky", "almalinux",
+    "alma", "amazon", "oracle", "suse", "opensuse", "opensuse.leap", "opensuse.tumbleweed",
+    "sles", "cbl-mariner", "azurelinux", "photon", "wolfi", "chainguard", "arch",
+    "gentoo", "fedora", "mariner", "os-pkgs", "apk", "dpkg", "deb", "rpm", "os",
+})
+_APP_PKG_TYPES = frozenset({
+    "gomod", "gobinary", "go", "golang", "npm", "yarn", "pnpm", "node-pkg", "nodejs",
+    "pip", "python-pkg", "poetry", "pipenv", "uv", "conda", "python", "dotnet-core",
+    "nuget", "dotnet", "jar", "pom", "gradle", "java", "java-archive", "bundler",
+    "gemspec", "ruby", "cargo", "rustbinary", "rust", "composer", "php", "hex",
+    "elixir", "pub", "dart", "swift", "cocoapods", "conan", "cran", "lang-pkgs",
+    "library", "app",
+})
+_UNFIXED_STATUSES = frozenset({"will_not_fix", "end_of_life", "affected", "under_investigation", "not_affected"})
+_EMPTY_FIX_MARKERS = frozenset({"", "none", "n/a", "na", "-", "null", "unfixed", "no fix"})
+_CVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{1,95}$")
+_IGNORE_RULE_ID_RE = re.compile(r"^ign-[0-9a-f]{8,32}$")
+_IGNORE_SCOPES = frozenset({"cve", "image", "agent_unfixable"})
+_MAX_CVE_IGNORE_RULES = 500
+_CVE_IGNORES_LOCK = threading.Lock()
+
+
+def _looks_like_app_path(path_val: str) -> bool:
+    low = str(path_val or "").strip().lower()
+    if not low:
+        return False
+    return any(
+        marker in low
+        for marker in (
+            "node_modules", "package-lock.json", "yarn.lock", "pnpm-lock",
+            "go.mod", "site-packages", "dist-packages", "requirements.txt",
+            "poetry.lock", "pipfile", ".jar", ".war", ".dll", ".deps.json",
+            "composer.lock", "gemfile.lock", "cargo.lock", "/app/", "/usr/local/bin/",
+        )
+    )
+
+
+def classify_vulnerability_item(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize a single Trivy/Arcane vulnerability record and classify its fixability.
+
+    Categories:
+      - ``os_fixable``: OS package with a non-empty upstream ``fixedVersion`` (Copacetic can patch this).
+      - ``app_fixable``: Application/language library CVE with a ``fixedVersion`` (requires upstream image update or local rebuild; Copacetic cannot patch compiled app binaries).
+      - ``unfixed``: No upstream ``fixedVersion`` exists yet (waiting on distro/upstream).
+    """
+    if not isinstance(item, dict):
+        return None
+    cve_id = ""
+    for key in ("vulnerabilityId", "vulnerabilityID", "VulnerabilityID", "cveId", "cve_id", "cve", "id"):
+        val = str(item.get(key) or "").strip()
+        if val:
+            cve_id = val[:96]
+            break
+    raw_sev = str(item.get("severity") or item.get("Severity") or "").strip().lower()
+    if raw_sev not in ("critical", "high", "medium", "low", "unknown"):
+        return None
+    if not cve_id:
+        return None
+
+    fixed_version = ""
+    for key in ("fixedVersion", "FixedVersion", "fixed_version", "fixVersion", "fix_version"):
+        val = str(item.get(key) or "").strip()
+        if val and val.lower() not in _EMPTY_FIX_MARKERS:
+            fixed_version = val[:128]
+            break
+
+    pkg_name = ""
+    for key in ("pkgName", "PkgName", "packageName", "package_name", "pkg", "package"):
+        val = str(item.get(key) or "").strip()
+        if val:
+            pkg_name = val[:128]
+            break
+
+    installed_version = ""
+    for key in ("installedVersion", "InstalledVersion", "installed_version", "version"):
+        val = str(item.get(key) or "").strip()
+        if val:
+            installed_version = val[:128]
+            break
+
+    pkg_type = ""
+    for key in ("pkgType", "PkgType", "packageType", "package_type", "type", "class", "Class", "targetClass"):
+        val = str(item.get(key) or "").strip().lower()
+        if val:
+            pkg_type = val[:48]
+            break
+
+    pkg_path = ""
+    for key in ("pkgPath", "PkgPath", "pkg_path", "target", "Target"):
+        val = str(item.get(key) or "").strip()
+        if val:
+            pkg_path = val[:200]
+            break
+
+    image = ""
+    for key in ("imageName", "ImageName", "image_name", "imageRef", "image_ref", "image"):
+        val = str(item.get(key) or "").strip()
+        if val and not val.startswith("sha256:"):
+            image = val[:192]
+            break
+    if not image:
+        repo = str(item.get("repository") or item.get("repo") or "").strip()
+        tag = str(item.get("tag") or "").strip()
+        if repo:
+            image = f"{repo}:{tag}" if tag else repo
+    if not image:
+        img_id = str(item.get("imageId") or item.get("image_id") or "").strip()
+        if img_id:
+            image = img_id[:64]
+
+    status = str(item.get("status") or item.get("Status") or item.get("fixStatus") or "").strip().lower()
+    title = str(item.get("title") or item.get("Title") or "").strip()[:160]
+
+    is_app_pkg = (pkg_type in _APP_PKG_TYPES) or (pkg_type not in _OS_PKG_TYPES and _looks_like_app_path(pkg_path))
+    is_os_pkg = (pkg_type in _OS_PKG_TYPES) or (not is_app_pkg)
+
+    if not fixed_version or (status in _UNFIXED_STATUSES and not fixed_version):
+        category = "unfixed"
+        fixable = False
+    elif is_app_pkg:
+        category = "app_fixable"
+        fixable = False
+    else:
+        category = "os_fixable"
+        fixable = True
+
+    return {
+        "cve_id": cve_id,
+        "severity": raw_sev,
+        "pkg_name": pkg_name,
+        "pkg_type": pkg_type,
+        "installed_version": installed_version,
+        "fixed_version": fixed_version,
+        "image": image,
+        "status": status,
+        "title": title,
+        "is_os_pkg": is_os_pkg,
+        "fixable": fixable,
+        "category": category,
+    }
+
+
+def extract_vulnerability_items(payload: Any) -> list[dict[str, Any]]:
+    """Extract and classify individual vulnerability records from an Arcane/Trivy payload."""
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(payload, list):
+        raw_items = [x for x in payload if isinstance(x, dict)]
+    elif isinstance(payload, dict):
+        top_list = _extract_list(payload, ("vulnerabilities", "items", "results", "findings", "records"))
+        for entry in top_list:
+            if not isinstance(entry, dict):
+                continue
+            # Support nested Trivy Results[].Vulnerabilities[] structure too
+            nested = entry.get("vulnerabilities") or entry.get("Vulnerabilities")
+            if isinstance(nested, list):
+                parent_img = str(
+                    entry.get("imageName") or entry.get("image") or entry.get("Target") or entry.get("target") or ""
+                ).strip()
+                parent_type = str(entry.get("Type") or entry.get("type") or entry.get("Class") or entry.get("class") or "").strip()
+                for child in nested:
+                    if isinstance(child, dict):
+                        merged = dict(child)
+                        if parent_img and not (merged.get("imageName") or merged.get("image") or merged.get("image_name")):
+                            merged["imageName"] = parent_img
+                        if parent_type and not (merged.get("pkgType") or merged.get("type") or merged.get("class")):
+                            merged["pkgType"] = parent_type
+                        raw_items.append(merged)
+            else:
+                raw_items.append(entry)
+
+    classified: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for raw in raw_items:
+        rec = classify_vulnerability_item(raw)
+        if not rec:
+            continue
+        dedupe_key = (rec["cve_id"], rec["image"], rec["pkg_name"], rec["installed_version"])
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        classified.append(rec)
+    return classified
+
+
+def cve_ignores_path(config_path: Path | str | None = None) -> Path:
+    """Return the root-only JSON file storing CVE acknowledge/ignore rules beside ``arcane.conf``."""
+    base = Path(config_path) if config_path else DEFAULT_ARCANE_CONFIG_FILE
+    return base.with_name("arcane-cve-ignores.json")
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _sanitize_ignore_rule(entry: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    rule_id = str(entry.get("id") or "").strip()
+    if not _IGNORE_RULE_ID_RE.fullmatch(rule_id):
+        return None
+    scope = str(entry.get("scope") or "").strip().lower()
+    if scope not in _IGNORE_SCOPES:
+        return None
+    agent_id = str(entry.get("agent_id") or "").strip()
+    if agent_id != "*":
+        try:
+            agent_id = validate_agent_id(agent_id)
+        except ArcaneConfigError:
+            return None
+    cve_id = str(entry.get("cve_id") or "").strip()
+    if scope == "cve":
+        if not cve_id or not _CVE_ID_RE.fullmatch(cve_id):
+            return None
+    else:
+        cve_id = ""
+    image = re.sub(r"[\r\n\t\x00]+", "", str(entry.get("image") or "")).strip()[:192]
+    if scope == "image" and not image:
+        return None
+    agent_name = re.sub(r"[\r\n\t\x00]+", " ", str(entry.get("agent_name") or "")).strip()[:128]
+    reason = re.sub(r"[\r\n\t\x00]+", " ", str(entry.get("reason") or "")).strip()[:240]
+    created_at = str(entry.get("created_at") or _utc_now_iso()).strip()[:40]
+    expires_at_raw = entry.get("expires_at")
+    expires_at = str(expires_at_raw).strip()[:40] if expires_at_raw else None
+    ack_fixed = re.sub(r"[\r\n\t\x00]+", "", str(entry.get("acknowledged_fixed_version") or "")).strip()[:128]
+    ack_cat = str(entry.get("acknowledged_category") or "unknown").strip().lower()
+    if ack_cat not in ("os_fixable", "app_fixable", "unfixed", "unknown"):
+        ack_cat = "unknown"
+    ack_upd = max(0, _parse_int(entry.get("acknowledged_updates_available"), 0))
+    ack_hp = max(0, _parse_int(entry.get("acknowledged_high_plus_count"), 0))
+    raw_ids = entry.get("acknowledged_cve_ids")
+    ack_ids: list[str] = []
+    if isinstance(raw_ids, list):
+        seen_ids: set[str] = set()
+        for cid in raw_ids[:200]:
+            clean = str(cid or "").strip()
+            if clean and _CVE_ID_RE.fullmatch(clean) and clean not in seen_ids:
+                seen_ids.add(clean)
+                ack_ids.append(clean)
+    return {
+        "id": rule_id,
+        "scope": scope,
+        "agent_id": agent_id,
+        "agent_name": agent_name,
+        "cve_id": cve_id,
+        "image": image,
+        "reason": reason,
+        "created_at": created_at,
+        "expires_at": expires_at,
+        "acknowledged_fixed_version": ack_fixed,
+        "acknowledged_category": ack_cat,
+        "acknowledged_updates_available": ack_upd,
+        "acknowledged_high_plus_count": ack_hp,
+        "acknowledged_cve_ids": ack_ids,
+    }
+
+
+def load_cve_ignores(path: Path | str | None = None) -> list[dict[str, Any]]:
+    """Load persisted CVE acknowledge/ignore rules from disk (returns [] if absent)."""
+    ignores_file = Path(path) if path else cve_ignores_path()
+    with _CVE_IGNORES_LOCK:
+        if not ignores_file.exists():
+            return []
+        try:
+            st = ignores_file.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return []
+            if st.st_size > MAX_CONFIG_BYTES * 4:
+                return []
+            raw = json.loads(ignores_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+    entries = raw.get("rules") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    cleaned: list[dict[str, Any]] = []
+    for entry in entries:
+        san = _sanitize_ignore_rule(entry)
+        if san:
+            cleaned.append(san)
+    return cleaned[:_MAX_CVE_IGNORE_RULES]
+
+
+def save_cve_ignores(path: Path | str, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Atomically write CVE ignore rules with mode 0600."""
+    ignores_file = Path(path)
+    cleaned: list[dict[str, Any]] = []
+    for entry in (rules or [])[:_MAX_CVE_IGNORE_RULES]:
+        san = _sanitize_ignore_rule(entry)
+        if san:
+            cleaned.append(san)
+    payload = json.dumps({"version": 1, "rules": cleaned}, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+    with _CVE_IGNORES_LOCK:
+        ignores_file.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=f".{ignores_file.name}.", dir=ignores_file.parent)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                descriptor = None
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, ignores_file)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+    invalidate_cache()
+    return cleaned
+
+
+def add_cve_ignore_rule(path: Path | str, payload: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Validate and add (or refresh) an auto-reopening CVE/image/agent ignore rule."""
+    if not isinstance(payload, dict):
+        raise ArcaneConfigError("Ignore rule payload must be a JSON object.")
+    scope = str(payload.get("scope") or "agent_unfixable").strip().lower()
+    if scope not in _IGNORE_SCOPES:
+        raise ArcaneConfigError("Ignore scope must be cve, image, or agent_unfixable.")
+    raw_agent = str(payload.get("agent_id") or "").strip()
+    if raw_agent == "*":
+        agent_id = "*"
+    else:
+        agent_id = validate_agent_id(raw_agent)
+    cve_id = str(payload.get("cve_id") or "").strip()
+    if scope == "cve":
+        if not cve_id or not _CVE_ID_RE.fullmatch(cve_id):
+            raise ArcaneConfigError("A valid CVE ID is required when ignoring a specific CVE.")
+    else:
+        cve_id = ""
+    image = re.sub(r"[\r\n\t\x00]+", "", str(payload.get("image") or "")).strip()[:192]
+    if scope == "image" and not image:
+        raise ArcaneConfigError("An image reference is required when ignoring an image.")
+    agent_name = re.sub(r"[\r\n\t\x00]+", " ", str(payload.get("agent_name") or agent_id)).strip()[:128]
+    reason = re.sub(r"[\r\n\t\x00]+", " ", str(payload.get("reason") or "")).strip()[:240]
+    if not reason:
+        if scope == "cve":
+            reason = "Acknowledged until fix or upstream image update arrives"
+        elif scope == "image":
+            reason = "Image CVEs acknowledged until fix or upstream image update arrives"
+        else:
+            reason = "Unfixable / upstream-only CVEs acknowledged until fix or update arrives"
+    snooze_days = _parse_int(payload.get("snooze_days"), 0)
+    if snooze_days < 0 or snooze_days > 365:
+        raise ArcaneConfigError("snooze_days must be between 0 and 365.")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    expires_at = (
+        (now + timedelta(days=snooze_days)).isoformat().replace("+00:00", "Z")
+        if snooze_days > 0
+        else None
+    )
+    ack_fixed = re.sub(r"[\r\n\t\x00]+", "", str(payload.get("acknowledged_fixed_version") or "")).strip()[:128]
+    ack_cat = str(payload.get("acknowledged_category") or "unknown").strip().lower()
+    if ack_cat not in ("os_fixable", "app_fixable", "unfixed", "unknown"):
+        ack_cat = "unknown"
+    ack_upd = max(0, _parse_int(payload.get("acknowledged_updates_available"), 0))
+    ack_hp = max(0, _parse_int(payload.get("acknowledged_high_plus_count"), 0))
+    raw_ids = payload.get("acknowledged_cve_ids")
+    ack_ids = [
+        str(x).strip()
+        for x in (raw_ids if isinstance(raw_ids, list) else [])[:200]
+        if str(x or "").strip() and _CVE_ID_RE.fullmatch(str(x).strip())
+    ]
+
+    existing = load_cve_ignores(path)
+    match_key = (scope, agent_id, cve_id, image)
+    matched_id = None
+    filtered: list[dict[str, Any]] = []
+    for r in existing:
+        if (r["scope"], r["agent_id"], r["cve_id"], r["image"]) == match_key:
+            matched_id = r["id"]
+        else:
+            filtered.append(r)
+
+    new_rule = _sanitize_ignore_rule({
+        "id": matched_id or f"ign-{secrets.token_hex(6)}",
+        "scope": scope,
+        "agent_id": agent_id,
+        "agent_name": agent_name,
+        "cve_id": cve_id,
+        "image": image,
+        "reason": reason,
+        "created_at": now.isoformat().replace("+00:00", "Z"),
+        "expires_at": expires_at,
+        "acknowledged_fixed_version": ack_fixed,
+        "acknowledged_category": ack_cat,
+        "acknowledged_updates_available": ack_upd,
+        "acknowledged_high_plus_count": ack_hp,
+        "acknowledged_cve_ids": ack_ids,
+    })
+    assert new_rule is not None
+    filtered.insert(0, new_rule)
+    saved = save_cve_ignores(path, filtered)
+    return new_rule, saved
+
+
+def remove_cve_ignore_rule(path: Path | str, rule_id: str) -> tuple[bool, list[dict[str, Any]]]:
+    """Delete a CVE ignore rule by ID."""
+    rid = str(rule_id or "").strip()
+    if not _IGNORE_RULE_ID_RE.fullmatch(rid):
+        raise ArcaneConfigError("Invalid ignore rule ID.")
+    existing = load_cve_ignores(path)
+    remaining = [r for r in existing if r.get("id") != rid]
+    removed = len(remaining) != len(existing)
+    if removed:
+        remaining = save_cve_ignores(path, remaining)
+    return removed, remaining
+
+
+def evaluate_agent_vulnerabilities(
+    agent_id: str,
+    raw_counts: dict[str, int],
+    vuln_items: list[dict[str, Any]],
+    *,
+    updates_available: int = 0,
+    rules: list[dict[str, Any]] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute fixability breakdown and evaluate auto-reopening acknowledge/ignore rules for one agent.
+
+    Auto-reopen triggers:
+      1. A fix version appears (``fixed_version`` becomes non-empty) for a CVE acknowledged while unfixed.
+      2. A new upstream image update is detected (``updates_available > acknowledged_updates_available``).
+      3. A brand-new Critical/High CVE appears (or high+ count increases when item-level data is unavailable).
+      4. The optional review/snooze period (``expires_at``) has elapsed.
+    """
+    now_dt = now or datetime.now(timezone.utc)
+    raw_crit = max(0, int((raw_counts or {}).get("critical", 0)))
+    raw_high = max(0, int((raw_counts or {}).get("high", 0)))
+    matching_rules = [
+        r for r in (rules or [])
+        if isinstance(r, dict) and r.get("agent_id") in (agent_id, "*")
+    ]
+
+    hp_items = [
+        dict(it) for it in (vuln_items or [])
+        if isinstance(it, dict) and it.get("severity") in ("critical", "high")
+    ]
+    fixability_known = bool(vuln_items)
+
+    def _rule_matches_item(rule: dict[str, Any], item: dict[str, Any]) -> bool:
+        scope = rule.get("scope")
+        if scope == "cve":
+            if item["cve_id"] != rule.get("cve_id"):
+                return False
+            r_img = rule.get("image") or ""
+            return not r_img or item.get("image") == r_img
+        if scope == "image":
+            return bool(rule.get("image")) and item.get("image") == rule.get("image")
+        if scope == "agent_unfixable":
+            return item.get("category") in ("app_fixable", "unfixed")
+        return False
+
+    # Evaluate every matching rule for reopen triggers
+    evaluated_rules: list[dict[str, Any]] = []
+    active_rules: list[dict[str, Any]] = []
+    reopened_rules: list[dict[str, Any]] = []
+    reopened_reasons: list[str] = []
+
+    for rule in matching_rules:
+        reasons: list[str] = []
+        exp_dt = _parse_iso_utc(rule.get("expires_at"))
+        if exp_dt is not None and now_dt >= exp_dt:
+            reasons.append("Review period expired")
+
+        ack_upd = int(rule.get("acknowledged_updates_available") or 0)
+        if updates_available > ack_upd:
+            reasons.append(f"New upstream image update available ({updates_available})")
+
+        scope = rule.get("scope")
+        if fixability_known:
+            scoped_items = [it for it in hp_items if _rule_matches_item(rule, it)]
+            if scope == "cve":
+                ack_fixed = str(rule.get("acknowledged_fixed_version") or "").strip()
+                ack_cat = str(rule.get("acknowledged_category") or "unknown").strip().lower()
+                for it in scoped_items:
+                    cur_fixed = str(it.get("fixed_version") or "").strip()
+                    if not ack_fixed and cur_fixed:
+                        reasons.append(f"Fix available for {it['cve_id']} ({cur_fixed})")
+                        break
+                    if ack_cat == "app_fixable" and it.get("category") == "os_fixable":
+                        reasons.append(f"{it['cve_id']} is now patchable via OS update")
+                        break
+            elif scope in ("image", "agent_unfixable"):
+                ack_ids = set(rule.get("acknowledged_cve_ids") or [])
+                # Check if any matching image/agent item is now OS-fixable (for image scope) or newly introduced
+                if scope == "image":
+                    all_img_items = [it for it in hp_items if it.get("image") == rule.get("image")]
+                    os_now = [it for it in all_img_items if it.get("category") == "os_fixable"]
+                    if os_now:
+                        reasons.append(f"OS fix now available on {rule.get('image')} ({os_now[0]['cve_id']})")
+                    if ack_ids:
+                        new_ids = [it["cve_id"] for it in all_img_items if it["cve_id"] not in ack_ids]
+                        if new_ids:
+                            reasons.append(f"New CVE detected on {rule.get('image')}: {new_ids[0]}")
+                else:
+                    if ack_ids:
+                        new_ids = [it["cve_id"] for it in scoped_items if it["cve_id"] not in ack_ids]
+                        if new_ids:
+                            reasons.append(f"New unfixable CVE detected: {new_ids[0]}")
+        else:
+            # Summary-only fallback when Arcane doesn't return item-level /vulnerabilities/all
+            if scope in ("agent_unfixable", "image"):
+                ack_hp = int(rule.get("acknowledged_high_plus_count") or 0)
+                cur_hp = raw_crit + raw_high
+                if ack_hp > 0 and cur_hp > ack_hp:
+                    reasons.append(f"CVE count increased ({ack_hp} → {cur_hp})")
+
+        is_reopened = bool(reasons)
+        reason_text = "; ".join(reasons)
+        rule_view = dict(rule)
+        rule_view["status"] = "reopened" if is_reopened else "active"
+        rule_view["reopen_reason"] = reason_text
+        evaluated_rules.append(rule_view)
+        if is_reopened:
+            reopened_rules.append(rule_view)
+            if reason_text and reason_text not in reopened_reasons:
+                reopened_reasons.append(reason_text)
+        else:
+            active_rules.append(rule_view)
+
+    os_fix = {"critical": 0, "high": 0}
+    app_fix = {"critical": 0, "high": 0}
+    unfixed = {"critical": 0, "high": 0}
+    active_counts = {"critical": 0, "high": 0}
+    unfixable_unack = {"critical": 0, "high": 0}
+    acknowledged_count = 0
+    sample_items: list[dict[str, Any]] = []
+
+    if fixability_known:
+        enriched: list[dict[str, Any]] = []
+        for it in hp_items:
+            sev = it["severity"]
+            cat = it["category"]
+            if cat == "os_fixable":
+                os_fix[sev] += 1
+            elif cat == "app_fixable":
+                app_fix[sev] += 1
+            else:
+                unfixed[sev] += 1
+
+            matched_active = next((r for r in active_rules if _rule_matches_item(r, it)), None)
+            matched_reopened = next((r for r in reopened_rules if _rule_matches_item(r, it)), None)
+            is_ack = matched_active is not None
+            is_reopened = (not is_ack) and (matched_reopened is not None)
+            if is_ack:
+                acknowledged_count += 1
+            elif is_reopened or cat == "os_fixable":
+                active_counts[sev] += 1
+            else:
+                unfixable_unack[sev] += 1
+
+            enriched.append({
+                "cve_id": it["cve_id"],
+                "severity": sev,
+                "pkg_name": it["pkg_name"],
+                "pkg_type": it["pkg_type"],
+                "installed_version": it["installed_version"],
+                "fixed_version": it["fixed_version"],
+                "image": it["image"],
+                "category": cat,
+                "acknowledged": is_ack,
+                "reopened": is_reopened,
+                "reopen_reason": matched_reopened["reopen_reason"] if is_reopened and matched_reopened else "",
+                "rule_id": (matched_active or matched_reopened or {}).get("id", ""),
+            })
+
+        cat_rank = {"os_fixable": 0, "app_fixable": 1, "unfixed": 2}
+        enriched.sort(key=lambda x: (
+            0 if x["reopened"] else 1,
+            1 if x["acknowledged"] else 0,
+            cat_rank.get(x["category"], 3),
+            0 if x["severity"] == "critical" else 1,
+            x["cve_id"],
+        ))
+        sample_items = enriched[:40]
+        actionable_total = active_counts["critical"] + active_counts["high"]
+        unfixable_total = unfixable_unack["critical"] + unfixable_unack["high"]
+        all_hp_cve_ids = sorted({it["cve_id"] for it in hp_items})[:200]
+    else:
+        # Summary-only fallback: if an active agent_unfixable rule covers this agent, mute counts until reopen trigger
+        has_active_agent_ack = any(r.get("scope") == "agent_unfixable" for r in active_rules)
+        if has_active_agent_ack and (raw_crit + raw_high) > 0:
+            acknowledged_count = raw_crit + raw_high
+            active_counts = {"critical": 0, "high": 0}
+        else:
+            active_counts = {"critical": raw_crit, "high": raw_high}
+        actionable_total = active_counts["critical"] + active_counts["high"]
+        unfixable_total = 0
+        all_hp_cve_ids = []
+
+    return {
+        "active_cve_counts": active_counts,
+        "cve_breakdown": {
+            "fixability_known": fixability_known,
+            "os_fixable": os_fix,
+            "app_fixable": app_fix,
+            "unfixed": unfixed,
+            "actionable_total": actionable_total,
+            "unfixable_total": unfixable_total,
+            "acknowledged_count": acknowledged_count,
+            "reopened_count": len(reopened_rules),
+            "reopened_reasons": reopened_reasons[:5],
+            "high_plus_cve_ids": all_hp_cve_ids,
+            "sample_items": sample_items,
+        },
+        "agent_ignore_rules": evaluated_rules,
     }
 
 
@@ -3096,6 +3721,84 @@ class ArcaneClient:
                 raise last_error
             raise
 
+    def fetch_agent_vulnerability_items(
+        self,
+        agent_id: str,
+        *,
+        vuln_payload: Any = None,
+        use_cache: bool = True,
+        max_pages: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Fetch individual CVE records (with ``fixedVersion`` and ``pkgType``) for fixability classification.
+
+        Gracefully returns ``[]`` if the connected Arcane version does not expose ``/vulnerabilities/all``.
+        """
+        if vuln_payload is not None:
+            inline_items = extract_vulnerability_items(vuln_payload)
+            if inline_items:
+                return inline_items
+
+        aid = validate_agent_id(agent_id)
+        collected: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str, str, str]] = set()
+
+        def _append_from(payload_obj: Any) -> int:
+            added = 0
+            for rec in extract_vulnerability_items(payload_obj):
+                k = (rec["cve_id"], rec["image"], rec["pkg_name"], rec["installed_version"])
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    collected.append(rec)
+                    added += 1
+            return added
+
+        # Try paginated high/critical query first, then full list with limit, then bare endpoint
+        first_payload: Any = None
+        used_paginated = False
+        for suffix in (
+            "vulnerabilities/all?limit=500",
+            "vulnerabilities/all",
+        ):
+            try:
+                first_payload = self.request("GET", self._agent_path(aid, suffix), use_cache=use_cache)
+                used_paginated = "?" in suffix
+                break
+            except ArcaneAPIError as error:
+                if error.code == "ARCANE_AUTH_FAILED":
+                    raise
+                if error.status_code in (400, 404, 405, 422, 501):
+                    continue
+                return []
+
+        if first_payload is None:
+            return []
+
+        _append_from(first_payload)
+
+        # Follow up to max_pages if Arcane paginated /vulnerabilities/all
+        if used_paginated and isinstance(first_payload, dict):
+            pagination = first_payload.get("pagination") if isinstance(first_payload.get("pagination"), dict) else {}
+            total_pages = _parse_int(pagination.get("totalPages") or pagination.get("total_pages"), 1)
+            total_items = _parse_int(pagination.get("totalItems") or pagination.get("total_items") or pagination.get("total"), 0)
+            if total_pages > 1 or (total_items > len(collected) and len(collected) >= 50):
+                page_size = max(50, len(collected))
+                pages_to_fetch = min(max_pages, total_pages if total_pages > 1 else max_pages)
+                for page_idx in range(2, pages_to_fetch + 1):
+                    start_offset = (page_idx - 1) * page_size
+                    page_payload = None
+                    for qs in (f"vulnerabilities/all?start={start_offset}&limit=500", f"vulnerabilities/all?page={page_idx}&limit=500"):
+                        try:
+                            page_payload = self.request("GET", self._agent_path(aid, qs), use_cache=use_cache)
+                            break
+                        except ArcaneAPIError:
+                            continue
+                    if page_payload is None:
+                        break
+                    if _append_from(page_payload) == 0:
+                        break
+
+        return collected
+
     def wait_for_manager_reconnect(
         self,
         *,
@@ -4249,7 +4952,14 @@ class ArcaneClient:
             "message": message,
         }
 
-    def summarize_agent(self, agent_id: str, agent_meta: dict[str, Any] | None = None, *, force: bool = False) -> dict[str, Any]:
+    def summarize_agent(
+        self,
+        agent_id: str,
+        agent_meta: dict[str, Any] | None = None,
+        *,
+        force: bool = False,
+        ignore_rules: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Collect read-only Phase 1 inventory, update summary, and CVE summary for one agent."""
         aid = validate_agent_id(agent_id)
         meta = agent_meta if isinstance(agent_meta, dict) else {}
@@ -4282,6 +4992,7 @@ class ArcaneClient:
         updates_available = 0
         vuln_summary = {"counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}, "total": 0, "worst": "none"}
         vuln_payload: Any = None
+        vuln_items: list[dict[str, Any]] = []
         local_info = {"local_images": [], "local_images_total": 0, "local_images_vulnerable": 0, "local_images_high_plus": 0}
         errors: list[str] = []
         if health_err:
@@ -4330,10 +5041,37 @@ class ArcaneClient:
             except ArcaneAPIError as error:
                 errors.append(str(error))
 
+            # Fetch item-level fixability breakdown whenever crit/high CVEs exist (or rules exist for this agent)
+            has_agent_rules = any(
+                isinstance(r, dict) and r.get("agent_id") in (aid, "*")
+                for r in (ignore_rules or [])
+            )
+            if (
+                int(vuln_summary["counts"].get("critical", 0)) > 0
+                or int(vuln_summary["counts"].get("high", 0)) > 0
+                or has_agent_rules
+            ):
+                try:
+                    vuln_items = self.fetch_agent_vulnerability_items(
+                        aid,
+                        vuln_payload=vuln_payload,
+                        use_cache=not force,
+                    )
+                except ArcaneAPIError:
+                    vuln_items = []
+
             try:
                 local_info = self.inspect_agent_local_images(aid, vuln_payload=vuln_payload, use_cache=not force)
             except ArcaneAPIError:
                 pass
+
+        eval_res = evaluate_agent_vulnerabilities(
+            aid,
+            vuln_summary["counts"],
+            vuln_items,
+            updates_available=updates_available,
+            rules=ignore_rules,
+        )
 
         return {
             "agent_id": aid,
@@ -4346,6 +5084,9 @@ class ArcaneClient:
             "updates_available": updates_available,
             "worst_cve": vuln_summary["worst"],
             "cve_counts": vuln_summary["counts"],
+            "active_cve_counts": eval_res["active_cve_counts"],
+            "cve_breakdown": eval_res["cve_breakdown"],
+            "agent_ignore_rules": eval_res["agent_ignore_rules"],
             "cve_total": vuln_summary["total"],
             "local_images_total": local_info["local_images_total"],
             "local_images_vulnerable": local_info["local_images_vulnerable"],
@@ -4355,11 +5096,18 @@ class ArcaneClient:
             "error": errors[0] if errors else None,
         }
 
-    def summarize_mapped_targets(self, cfg: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+    def summarize_mapped_targets(
+        self,
+        cfg: dict[str, Any],
+        *,
+        force: bool = False,
+        ignore_rules: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Build the merged per-agent & per-guest dashboard summary for ``GET /api/arcane/summary``."""
         mappings = cfg.get("mappings") or {}
+        rules_list = list(ignore_rules) if isinstance(ignore_rules, list) else []
         if not cfg.get("enabled"):
-            return {"enabled": False, "configured": False, "agents": [], "targets": {}, "totals": {}}
+            return {"enabled": False, "configured": False, "agents": [], "targets": {}, "totals": {}, "cve_ignores": rules_list}
         agents = self.list_agents(force=force)
         agents_by_id: dict[str, dict[str, Any]] = {}
         ordered_agent_ids: list[str] = []
@@ -4384,12 +5132,16 @@ class ArcaneClient:
         summaries_by_agent: dict[str, dict[str, Any]] = {}
         if len(ordered_agent_ids) <= 1:
             for aid in ordered_agent_ids:
-                summaries_by_agent[aid] = self.summarize_agent(aid, agents_by_id.get(aid), force=force)
+                summaries_by_agent[aid] = self.summarize_agent(
+                    aid, agents_by_id.get(aid), force=force, ignore_rules=rules_list
+                )
         else:
             max_workers = min(6, len(ordered_agent_ids))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 future_map = {
-                    pool.submit(self.summarize_agent, aid, agents_by_id.get(aid), force=force): aid
+                    pool.submit(
+                        self.summarize_agent, aid, agents_by_id.get(aid), force=force, ignore_rules=rules_list
+                    ): aid
                     for aid in ordered_agent_ids
                 }
                 for fut in as_completed(future_map):
@@ -4409,6 +5161,21 @@ class ArcaneClient:
                             "updates_available": 0,
                             "worst_cve": "none",
                             "cve_counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0},
+                            "active_cve_counts": {"critical": 0, "high": 0},
+                            "cve_breakdown": {
+                                "fixability_known": False,
+                                "os_fixable": {"critical": 0, "high": 0},
+                                "app_fixable": {"critical": 0, "high": 0},
+                                "unfixed": {"critical": 0, "high": 0},
+                                "actionable_total": 0,
+                                "unfixable_total": 0,
+                                "acknowledged_count": 0,
+                                "reopened_count": 0,
+                                "reopened_reasons": [],
+                                "high_plus_cve_ids": [],
+                                "sample_items": [],
+                            },
+                            "agent_ignore_rules": [],
                             "cve_total": 0,
                             "deep_link": agent_deep_link(self.base_url, aid, self._resource_prefix),
                             "checked_at": _utc_now_iso(),
@@ -4419,6 +5186,11 @@ class ArcaneClient:
         total_updates = 0
         total_critical = 0
         total_high = 0
+        total_actionable_crit = 0
+        total_actionable_high = 0
+        total_unfixable = 0
+        total_acknowledged = 0
+        total_reopened = 0
         total_containers_running = 0
         total_containers = 0
         total_local_images = 0
@@ -4426,6 +5198,7 @@ class ArcaneClient:
         online_count = 0
         offline_count = 0
         attention_count = 0
+        evaluated_rules_by_id: dict[str, dict[str, Any]] = {}
 
         for aid in ordered_agent_ids:
             snap = dict(summaries_by_agent[aid])
@@ -4447,6 +5220,13 @@ class ArcaneClient:
             upd = int(snap.get("updates_available") or 0)
             crit = int((snap.get("cve_counts") or {}).get("critical", 0))
             high = int((snap.get("cve_counts") or {}).get("high", 0))
+            act_counts = snap.get("active_cve_counts") or {"critical": crit, "high": high}
+            act_crit = int(act_counts.get("critical", 0))
+            act_high = int(act_counts.get("high", 0))
+            bd = snap.get("cve_breakdown") or {}
+            unfix = int(bd.get("unfixable_total", 0))
+            ack = int(bd.get("acknowledged_count", 0))
+            reop = int(bd.get("reopened_count", 0))
             loc_tot = int(snap.get("local_images_total") or 0)
             loc_vuln = int(snap.get("local_images_vulnerable") or 0)
             total_containers_running += c_run
@@ -4454,14 +5234,27 @@ class ArcaneClient:
             total_updates += upd
             total_critical += crit
             total_high += high
+            total_actionable_crit += act_crit
+            total_actionable_high += act_high
+            total_unfixable += unfix
+            total_acknowledged += ack
+            total_reopened += reop
             total_local_images += loc_tot
             total_local_vulnerable += loc_vuln
-            if (not is_online) or upd > 0 or crit > 0 or high > 0 or snap.get("error"):
+            if (not is_online) or upd > 0 or act_crit > 0 or act_high > 0 or reop > 0 or loc_vuln > 0 or snap.get("error"):
                 attention_count += 1
+            for r in snap.get("agent_ignore_rules") or []:
+                rid = str(r.get("id") or "")
+                if rid:
+                    prev = evaluated_rules_by_id.get(rid)
+                    if prev is None or r.get("status") == "reopened":
+                        evaluated_rules_by_id[rid] = r
 
         agents_list.sort(key=lambda item: (
             0 if item.get("status") == "online" else 1,
-            -(int((item.get("cve_counts") or {}).get("critical", 0))),
+            -(int((item.get("cve_breakdown") or {}).get("reopened_count", 0))),
+            -(int((item.get("active_cve_counts") or item.get("cve_counts") or {}).get("critical", 0))),
+            -(int((item.get("active_cve_counts") or item.get("cve_counts") or {}).get("high", 0))),
             -(int(item.get("updates_available") or 0)),
             str(item.get("agent_name") or "").lower(),
         ))
@@ -4477,6 +5270,15 @@ class ArcaneClient:
                 summary["project_backup"] = bool(opts.get("project_backup", cfg.get("project_backup", False)))
                 targets_summary[target_id] = summary
 
+        # Merge evaluated rule status back onto the full rules list
+        rules_view: list[dict[str, Any]] = []
+        for r in rules_list:
+            rid = str(r.get("id") or "")
+            merged_r = dict(evaluated_rules_by_id.get(rid) or r)
+            merged_r.setdefault("status", "active")
+            merged_r.setdefault("reopen_reason", "")
+            rules_view.append(merged_r)
+
         return {
             "enabled": True,
             "configured": True,
@@ -4486,6 +5288,7 @@ class ArcaneClient:
             "checked_at": _utc_now_iso(),
             "agents": agents_list,
             "targets": targets_summary,
+            "cve_ignores": rules_view,
             "totals": {
                 "agents_total": len(agents_list),
                 "agents_online": online_count,
@@ -4496,6 +5299,11 @@ class ArcaneClient:
                 "updates_available": total_updates,
                 "critical_cves": total_critical,
                 "high_cves": total_high,
+                "actionable_critical_cves": total_actionable_crit,
+                "actionable_high_cves": total_actionable_high,
+                "unfixable_cves": total_unfixable,
+                "acknowledged_cves": total_acknowledged,
+                "reopened_alerts": total_reopened,
                 "local_images_total": total_local_images,
                 "local_images_vulnerable": total_local_vulnerable,
                 "needs_attention": attention_count,

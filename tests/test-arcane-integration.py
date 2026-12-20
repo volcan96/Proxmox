@@ -2649,6 +2649,250 @@ def test_updater_zero_updated_fallback_and_honest_reporting():
     assert "150.0 MB reclaimed" in prune_res["message"]
 
 
+def test_cve_fixability_and_auto_reopening_ignores():
+    from datetime import datetime, timedelta, timezone
+
+    # 1. Allowlist permits paginated /vulnerabilities/all
+    assert arcane.is_allowed_request("GET", "/api/agents/agent-105/vulnerabilities/all?limit=500")
+    assert arcane.is_allowed_request("GET", "/api/environments/agent-105/vulnerabilities/all?start=500&limit=500")
+    assert arcane.is_allowed_request("GET", "/api/agents/agent-105/vulnerabilities/all?page=2&limit=500")
+    assert not arcane.is_allowed_request("GET", "/api/agents/agent-105/vulnerabilities/all?foo=bar")
+
+    # 2. Classification: OS-fixable (both Critical & High), App-only (gomod/npm/pip), and Unfixed
+    os_crit = arcane.classify_vulnerability_item({
+        "vulnerabilityId": "CVE-2025-1001",
+        "severity": "CRITICAL",
+        "pkgName": "openssl",
+        "pkgType": "debian",
+        "installedVersion": "3.0.11-1",
+        "fixedVersion": "3.0.15-1",
+        "imageName": "lscr.io/linuxserver/sonarr:latest",
+    })
+    assert os_crit and os_crit["category"] == "os_fixable" and os_crit["fixable"] is True
+
+    os_high = arcane.classify_vulnerability_item({
+        "vulnerabilityId": "CVE-2025-1002",
+        "severity": "HIGH",
+        "pkgName": "libcurl4",
+        "pkgType": "alpine",
+        "installedVersion": "8.5.0-r0",
+        "fixedVersion": "8.11.0-r0",
+        "imageName": "lscr.io/linuxserver/sonarr:latest",
+    })
+    assert os_high and os_high["category"] == "os_fixable" and os_high["fixable"] is True
+
+    app_go = arcane.classify_vulnerability_item({
+        "vulnerabilityId": "CVE-2025-2001",
+        "severity": "HIGH",
+        "pkgName": "golang.org/x/net",
+        "pkgType": "gomod",
+        "installedVersion": "v0.25.0",
+        "fixedVersion": "v0.33.0",
+        "imageName": "ghcr.io/getarcaneapp/agent:latest",
+    })
+    assert app_go and app_go["category"] == "app_fixable" and app_go["fixable"] is False
+
+    app_npm = arcane.classify_vulnerability_item({
+        "vulnerabilityId": "CVE-2025-2002",
+        "severity": "CRITICAL",
+        "pkgName": "lodash",
+        "pkgPath": "/app/node_modules/lodash/package.json",
+        "installedVersion": "4.17.20",
+        "fixedVersion": "4.17.21",
+        "imageName": "louislam/dockge:1",
+    })
+    assert app_npm and app_npm["category"] == "app_fixable" and app_npm["fixable"] is False
+
+    unfixed_os = arcane.classify_vulnerability_item({
+        "vulnerabilityId": "CVE-2025-3001",
+        "severity": "HIGH",
+        "pkgName": "zlib1g",
+        "pkgType": "debian",
+        "installedVersion": "1.2.13",
+        "fixedVersion": "",
+        "status": "will_not_fix",
+        "imageName": "lscr.io/linuxserver/sonarr:latest",
+    })
+    assert unfixed_os and unfixed_os["category"] == "unfixed" and unfixed_os["fixable"] is False
+
+    # 3. Persistence roundtrip & independence from save_config
+    with tempfile.TemporaryDirectory() as tmp:
+        conf_path = Path(tmp) / "arcane.conf"
+        ign_path = arcane.cve_ignores_path(conf_path)
+        assert ign_path.name == "arcane-cve-ignores.json"
+        rule, rules = arcane.add_cve_ignore_rule(ign_path, {
+            "scope": "cve",
+            "agent_id": "agent-arr",
+            "agent_name": "docker-arr",
+            "cve_id": "CVE-2025-3001",
+            "image": "lscr.io/linuxserver/sonarr:latest",
+            "acknowledged_fixed_version": "",
+            "acknowledged_category": "unfixed",
+            "acknowledged_updates_available": 0,
+            "snooze_days": 30,
+        })
+        assert rule["id"].startswith("ign-")
+        assert len(rules) == 1
+        assert (ign_path.stat().st_mode & 0o777) == 0o600
+
+        # Saving arcane.conf must never touch arcane-cve-ignores.json
+        arcane.save_config(conf_path, {
+            "enabled": True,
+            "url": "http://192.168.1.124:3552",
+            "api_key": "arc_key_abc1234567890",
+        })
+        assert len(arcane.load_cve_ignores(ign_path)) == 1
+
+        # Removing rule works cleanly
+        removed, rem_rules = arcane.remove_cve_ignore_rule(ign_path, rule["id"])
+        assert removed is True and rem_rules == []
+
+    # 4. Auto-reopen evaluation: all 4 triggers
+    now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+    base_rule = {
+        "id": "ign-111111111111",
+        "scope": "cve",
+        "agent_id": "agent-arr",
+        "agent_name": "docker-arr",
+        "cve_id": "CVE-2025-3001",
+        "image": "lscr.io/linuxserver/sonarr:latest",
+        "reason": "No upstream fix yet",
+        "created_at": "2026-12-19T12:00:00Z",
+        "expires_at": "2027-01-18T12:00:00Z",
+        "acknowledged_fixed_version": "",
+        "acknowledged_category": "unfixed",
+        "acknowledged_updates_available": 0,
+        "acknowledged_high_plus_count": 1,
+        "acknowledged_cve_ids": ["CVE-2025-3001"],
+    }
+    # 4a. Still unfixed, 0 updates, before expiry -> actively suppressed (0 actionable)
+    ev_quiet = arcane.evaluate_agent_vulnerabilities(
+        "agent-arr",
+        {"critical": 0, "high": 1, "medium": 0, "low": 0, "unknown": 0},
+        [unfixed_os],
+        updates_available=0,
+        rules=[base_rule],
+        now=now,
+    )
+    assert ev_quiet["active_cve_counts"] == {"critical": 0, "high": 0}
+    assert ev_quiet["cve_breakdown"]["acknowledged_count"] == 1
+    assert ev_quiet["cve_breakdown"]["reopened_count"] == 0
+
+    # 4b. Trigger 1: fixedVersion appears -> auto-reopens!
+    now_fixed = dict(unfixed_os, fixed_version="1.2.14", category="os_fixable", fixable=True)
+    ev_fixed = arcane.evaluate_agent_vulnerabilities(
+        "agent-arr",
+        {"critical": 0, "high": 1, "medium": 0, "low": 0, "unknown": 0},
+        [now_fixed],
+        updates_available=0,
+        rules=[base_rule],
+        now=now,
+    )
+    assert ev_fixed["cve_breakdown"]["reopened_count"] == 1
+    assert any("Fix available for CVE-2025-3001 (1.2.14)" in r for r in ev_fixed["cve_breakdown"]["reopened_reasons"])
+    assert ev_fixed["active_cve_counts"]["high"] == 1
+
+    # 4c. Trigger 2: new upstream image update arrives -> auto-reopens!
+    ev_upd = arcane.evaluate_agent_vulnerabilities(
+        "agent-arr",
+        {"critical": 0, "high": 1, "medium": 0, "low": 0, "unknown": 0},
+        [unfixed_os],
+        updates_available=1,
+        rules=[base_rule],
+        now=now,
+    )
+    assert ev_upd["cve_breakdown"]["reopened_count"] == 1
+    assert any("New upstream image update available" in r for r in ev_upd["cve_breakdown"]["reopened_reasons"])
+
+    # 4d. Trigger 3: review/snooze period expires -> auto-reopens!
+    ev_exp = arcane.evaluate_agent_vulnerabilities(
+        "agent-arr",
+        {"critical": 0, "high": 1, "medium": 0, "low": 0, "unknown": 0},
+        [unfixed_os],
+        updates_available=0,
+        rules=[base_rule],
+        now=now + timedelta(days=45),
+    )
+    assert ev_exp["cve_breakdown"]["reopened_count"] == 1
+    assert any("Review period expired" in r for r in ev_exp["cve_breakdown"]["reopened_reasons"])
+
+    # 4e. Trigger 4: summary-only fallback (no /vulnerabilities/all) -> agent_unfixable quiets until CVE count increases
+    agent_rule = dict(base_rule, id="ign-222222222222", scope="agent_unfixable", cve_id="", image="", acknowledged_high_plus_count=9)
+    ev_sum_quiet = arcane.evaluate_agent_vulnerabilities(
+        "agent-arr",
+        {"critical": 1, "high": 8, "medium": 0, "low": 0, "unknown": 0},
+        [],
+        updates_available=0,
+        rules=[agent_rule],
+        now=now,
+    )
+    assert ev_sum_quiet["active_cve_counts"] == {"critical": 0, "high": 0}
+    assert ev_sum_quiet["cve_breakdown"]["acknowledged_count"] == 9
+    assert ev_sum_quiet["cve_breakdown"]["reopened_count"] == 0
+
+    ev_sum_reop = arcane.evaluate_agent_vulnerabilities(
+        "agent-arr",
+        {"critical": 2, "high": 8, "medium": 0, "low": 0, "unknown": 0},
+        [],
+        updates_available=0,
+        rules=[agent_rule],
+        now=now,
+    )
+    assert ev_sum_reop["cve_breakdown"]["reopened_count"] == 1
+    assert ev_sum_reop["active_cve_counts"] == {"critical": 2, "high": 8}
+
+    # 5. End-to-end summarize_mapped_targets with /vulnerabilities/all separates actionable vs unfixable
+    client = arcane.ArcaneClient("http://127.0.0.1:3552", "arc_test_key_1234567890", verify_tls=False)
+    client._resource_prefix = "agents"
+    client._resource_prefix_detected = True
+    client.list_agents = lambda force=False: [
+        {"id": "agent-patchable", "name": "docker-arr", "status": "online"},
+        {"id": "agent-upstream-only", "name": "dockge", "status": "online"},
+    ]
+
+    def fake_summary_req(method, path, body=None, **kw):
+        if method == "GET" and path.endswith("/containers"):
+            return {"data": [{"name": "app", "image": "app:latest", "state": "running"}]}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0, "imagesUpToDate": 5}
+        if method == "GET" and path.endswith("/images"):
+            return {"data": []}
+        if method == "GET" and "/agent-patchable/" in path and path.endswith("/vulnerabilities/summary"):
+            return {"counts": {"critical": 1, "high": 2, "medium": 0, "low": 0, "unknown": 0}}
+        if method == "GET" and "/agent-patchable/" in path and "vulnerabilities/all" in path:
+            return {"data": [
+                {"vulnerabilityId": "CVE-2025-1001", "severity": "CRITICAL", "pkgName": "openssl", "pkgType": "debian", "fixedVersion": "3.0.15-1", "imageName": "sonarr:latest"},
+                {"vulnerabilityId": "CVE-2025-2001", "severity": "HIGH", "pkgName": "golang.org/x/net", "pkgType": "gomod", "fixedVersion": "v0.33.0", "imageName": "sonarr:latest"},
+                {"vulnerabilityId": "CVE-2025-3001", "severity": "HIGH", "pkgName": "zlib1g", "pkgType": "debian", "fixedVersion": "", "imageName": "sonarr:latest"},
+            ]}
+        if method == "GET" and "/agent-upstream-only/" in path and path.endswith("/vulnerabilities/summary"):
+            return {"counts": {"critical": 0, "high": 2, "medium": 0, "low": 0, "unknown": 0}}
+        if method == "GET" and "/agent-upstream-only/" in path and "vulnerabilities/all" in path:
+            return {"data": [
+                {"vulnerabilityId": "CVE-2025-2002", "severity": "HIGH", "pkgName": "lodash", "pkgType": "npm", "fixedVersion": "4.17.21", "imageName": "louislam/dockge:1"},
+                {"vulnerabilityId": "CVE-2025-3002", "severity": "HIGH", "pkgName": "libfoo", "pkgType": "debian", "fixedVersion": "", "imageName": "louislam/dockge:1"},
+            ]}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_summary_req
+    cfg = {"enabled": True, "url": "http://127.0.0.1:3552", "api_key": "arc_test_key_1234567890", "mappings": {}}
+    summary = client.summarize_mapped_targets(cfg, force=True, ignore_rules=[])
+    totals = summary["totals"]
+    assert totals["actionable_critical_cves"] == 1
+    assert totals["actionable_high_cves"] == 0
+    assert totals["unfixable_cves"] == 4
+    # Only agent-patchable needs attention; agent-upstream-only has 0 OS-fixable CVEs and 0 updates
+    assert totals["needs_attention"] == 1
+
+    # 6. UI markers for fixability & acknowledge controls
+    assert 'id="arcane-ignores-bar"' in server_mod.PAGE
+    assert 'id="arcane-kpi-cves-sub"' in server_mod.PAGE
+    assert "Acknowledge until fixed" in server_mod.PAGE
+    assert "Ignore until fixed" in server_mod.PAGE
+    assert "/api/arcane/ignores/add" in server_mod.PAGE
+    assert "/api/arcane/ignores/remove" in server_mod.PAGE
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -2669,6 +2913,8 @@ if __name__ == "__main__":
     test_updater_reconnect_resilience()
     test_patch_gomap_summaries_clean_skip_and_reconnect_handling()
     test_updater_zero_updated_fallback_and_honest_reporting()
+    test_cve_fixability_and_auto_reopening_ignores()
     print("OK: all Arcane integration tests passed")
+
 
 
