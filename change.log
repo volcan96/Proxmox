@@ -4,6 +4,10 @@ Changelog:
 **Unreleased**
 
 Added:
+- Melodious page in the Web UI for Logitech Harmony hubs running Melodious:
+  shows installed and latest versions, and updates one hub or all of them. Each
+  update verifies the release checksum, backs up the hub, and stops if the
+  installer's preflight check does not pass. Hubs in use need confirmation.
 - `WEB_UI_ENABLED=false` in `web-ui.conf` (default `true`, no change for
   existing installs) keeps the installer from enabling, starting or restarting
   the Web UI service, and the initial system inventory is skipped without

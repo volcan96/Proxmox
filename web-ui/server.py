@@ -79,6 +79,14 @@ except ImportError:  # pragma: no cover - direct module-loading fallback for tes
     )
     arcane_mod = importlib.util.module_from_spec(_arcane_spec)
     _arcane_spec.loader.exec_module(arcane_mod)
+try:
+    import melodious_hubs as melodious_mod
+except ImportError:  # pragma: no cover - direct module-loading fallback for tests
+    _melodious_spec = importlib.util.spec_from_file_location(
+        "ultimate_updater_melodious_hubs", Path(__file__).with_name("melodious_hubs.py")
+    )
+    melodious_mod = importlib.util.module_from_spec(_melodious_spec)
+    _melodious_spec.loader.exec_module(melodious_mod)
 
 
 DEFAULT_STATUS_FILE = Path("/etc/ultimate-updater/status.json")
@@ -1258,7 +1266,7 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     async function cancelTfa(){const challenge=pendingTfa;resetTfaFormState();setLoginLoading(false);document.querySelectorAll('[data-login-factor="first"]').forEach(item=>item.hidden=false);if(challenge?.challenge_id){await fetch('/api/login/tfa/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({challenge_id:challenge.challenge_id})}).catch(()=>{})}document.getElementById('login-message').textContent='Login cancelled.'}
     function showDashboard(){beginAuthenticatedSession();document.getElementById('auth-loading').classList.remove('open');document.getElementById('login-screen').classList.remove('open');document.getElementById('dashboard').hidden=false;window.dispatchEvent(new Event('uu-auth-ready'))}
     function startDashboardLoad(generation=authGeneration){beginInitialSystemDataLoad(generation);loadStatus(generation);loadJobs(generation);loadTargets(generation);loadTargetSelection(generation);loadGlobalActionSelectionPreviews();scheduleUpdaterVersionCheck()}
-    function applyPageRoute(push=false,requestedPage=null){let page=requestedPage||(location.pathname==='/settings'?'settings':location.pathname==='/api'?'api':location.pathname==='/scheduler'?'scheduler':location.pathname==='/arcane'?'arcane':'overview');if(push)history.pushState({},'',page==='overview'?'/':`/${page}`);const subtitles={overview:'PorkMox Updater · A clear overview of updates across your systems.',settings:'Manage configuration without leaving your authenticated session.',api:'Manage API access and token metadata securely.',scheduler:'',arcane:'Connect Arcane Manager for Docker visibility, coordinated updates, and Trivy CVE gating.'};document.querySelectorAll('.page-nav a').forEach(link=>{const active=link.dataset.page===page;link.classList.toggle('active',active);link.setAttribute('aria-current',active?'page':'false')});document.getElementById('page-subtitle').textContent=subtitles[page];document.querySelector('.dashboard-kpis').hidden=page!=='overview';document.getElementById('overview-page').hidden=page!=='overview';document.getElementById('settings-page').hidden=page!=='settings';document.getElementById('api-page').hidden=page!=='api';document.getElementById('scheduler-page').hidden=page!=='scheduler';const arcanePage=document.getElementById('arcane-page');if(arcanePage)arcanePage.hidden=page!=='arcane';if(page==='settings')loadConfig();if(page==='api'&&window.loadApiManagement)window.loadApiManagement()}
+    function applyPageRoute(push=false,requestedPage=null){let page=requestedPage||(location.pathname==='/settings'?'settings':location.pathname==='/api'?'api':location.pathname==='/scheduler'?'scheduler':location.pathname==='/arcane'?'arcane':location.pathname==='/melodious'?'melodious':'overview');if(push)history.pushState({},'',page==='overview'?'/':`/${page}`);const subtitles={overview:'PorkMox Updater · A clear overview of updates across your systems.',settings:'Manage configuration without leaving your authenticated session.',api:'Manage API access and token metadata securely.',scheduler:'',arcane:'Connect Arcane Manager for Docker visibility, coordinated updates, and Trivy CVE gating.',melodious:'Check and update the Melodious software on your Harmony hubs.'};document.querySelectorAll('.page-nav a').forEach(link=>{const active=link.dataset.page===page;link.classList.toggle('active',active);link.setAttribute('aria-current',active?'page':'false')});document.getElementById('page-subtitle').textContent=subtitles[page];document.querySelector('.dashboard-kpis').hidden=page!=='overview';document.getElementById('overview-page').hidden=page!=='overview';document.getElementById('settings-page').hidden=page!=='settings';document.getElementById('api-page').hidden=page!=='api';document.getElementById('scheduler-page').hidden=page!=='scheduler';const arcanePage=document.getElementById('arcane-page');if(arcanePage)arcanePage.hidden=page!=='arcane';const melodiousPage=document.getElementById('melodious-page');if(melodiousPage)melodiousPage.hidden=page!=='melodious';if(page==='settings')loadConfig();if(page==='api'&&window.loadApiManagement)window.loadApiManagement()}
     document.getElementById('theme-select')?.addEventListener('change',event=>applyTheme(event.target.value,true));
     document.getElementById('theme-quick-toggle')?.addEventListener('click',()=>toggleLightDarkTheme());
     document.getElementById('clear-errors-btn')?.addEventListener('click',event=>clearTargetErrors(null,event.currentTarget));
@@ -1832,7 +1840,7 @@ PAGE = PAGE.replace('</head>', '<style>.api-development-banner{border-color:#c43
 header_nav = header_nav.replace('h3.6l.5.6 1.4.6', 'h3.6l.5 1.4 1.4.6')
 header_nav = header_nav.replace(
     '</svg><span>Settings</span></a><a href="/scheduler"',
-    '</svg><span>Settings</span></a><a href="/api" data-page="api"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="12" r="1"/><circle cx="7" cy="17" r="1"/></svg><span>API</span></a><a href="/arcane" data-page="arcane"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z"/><path d="M12 12 4 7.5M12 12l8-4.5M12 12v9"/></svg><span>Arcane</span></a><a href="/scheduler"',
+    '</svg><span>Settings</span></a><a href="/api" data-page="api"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="12" r="1"/><circle cx="7" cy="17" r="1"/></svg><span>API</span></a><a href="/arcane" data-page="arcane"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z"/><path d="M12 12 4 7.5M12 12l8-4.5M12 12v9"/></svg><span>Arcane</span></a><a href="/melodious" data-page="melodious"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="8" y="2.5" width="8" height="19" rx="2.5"/><circle cx="12" cy="7.5" r="1.7"/><path d="M11 12.5h2M11 15.5h2"/></svg><span>Melodious</span></a><a href="/scheduler"',
     1,
 )
 PAGE = PAGE.replace('<button id="logout" type="button">Log out</button></div></div></header>', '<button id="logout" type="button">Log out</button>' + header_nav + '</div></div></header>', 1)
@@ -4159,6 +4167,80 @@ PAGE = PAGE.replace(
     1,
 )
 PAGE = PAGE.replace('    bootstrap();', ARCANE_JS + '\n    bootstrap();', 1)
+
+MELODIOUS_STYLES = """<style>
+.melodious-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.melodious-actions{display:flex;gap:8px;flex-wrap:wrap}
+.melodious-row{display:grid;grid-template-columns:minmax(150px,1.4fr) minmax(90px,.7fr) minmax(90px,.7fr) minmax(170px,1.4fr) 84px;gap:10px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}
+.melodious-row.head{border-top:0;padding:0 0 8px;color:var(--muted);font-size:.74rem}
+.melodious-row small{display:block;color:var(--muted)}
+.melodious-edit{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:end;margin-bottom:8px}
+.melodious-log,.melodious-command{max-height:340px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0;padding:12px;border:1px solid var(--line);border-radius:8px;background:#0006;color:#dbeafe;font-size:.74rem;line-height:1.5}
+.melodious-command+button{margin-top:10px}
+.melodious-job{padding:11px 0;border-top:1px solid var(--line)}
+.melodious-job-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.melodious-job-head button{margin-left:auto}
+@media(max-width:760px){.melodious-row{grid-template-columns:1fr 1fr}.melodious-row.head{display:none}.melodious-row>:first-child,.melodious-row>:nth-child(4){grid-column:1/-1}.melodious-row [data-label]::before{content:attr(data-label) " ";color:var(--muted)}.melodious-edit{grid-template-columns:1fr}}
+</style></head>"""
+
+MELODIOUS_PAGE_HTML = (
+    '<section id="melodious-page" class="page-section" hidden>'
+    '<div class="section-title"><div><h2>Melodious hubs</h2>'
+    '<span class="hint" id="melodious-latest">Checking for the latest release…</span></div>'
+    '<div class="melodious-actions"><button type="button" id="melodious-refresh">Check now</button>'
+    '<button type="button" class="primary" id="melodious-update-all" disabled>Update all</button></div></div>'
+    '<div class="melodious-grid">'
+    '<section class="management-panel"><div id="melodious-hubs" aria-live="polite"></div></section>'
+    '<section class="management-panel" id="melodious-access"><div class="section-title"><div><h2>SSH access</h2>'
+    '<span class="hint">Updating a hub needs an SSH key that the hub trusts.</span></div></div><div id="melodious-access-body"></div></section>'
+    '<section class="management-panel"><div class="section-title"><div><h2>Update history</h2>'
+    '<span class="hint">Updates keep running if you close this page.</span></div></div><div id="melodious-jobs"></div></section>'
+    '<section class="management-panel"><div class="section-title"><div><h2>Your hubs</h2>'
+    '<span class="hint">Use the address each hub has on your network.</span></div></div>'
+    '<form id="melodious-form" class="management-form open"><div id="melodious-edit-list"></div>'
+    '<div class="form-actions"><button type="button" id="melodious-add">Add hub</button><button type="submit" class="primary">Save hubs</button></div></form></section>'
+    '</div></section>'
+)
+
+MELODIOUS_JS = """
+    let melodiousData={hubs:[],jobs:[],latest:null,public_key:null},melodiousOpenLog=null,melodiousTimer=null,melodiousLoaded=false;
+    const melodiousRunning=()=>melodiousData.jobs.some(j=>j.state==='running');
+    const melodiousStateLabel={waiting:'Waiting',running:'Updating',completed:'Updated',skipped:'No update needed',failed:'Failed',interrupted:'Interrupted'};
+    const melodiousTone=s=>s==='completed'?'good':s==='failed'||s==='interrupted'?'bad':s==='running'?'warn':'neutral';
+    const melodiousReady=h=>h.online&&h.ssh_ready&&h.update_available;
+    function melodiousStatus(h){if(!h.online)return['bad','Not responding'];if(h.update_available===null)return['neutral','Could not compare versions'];if(!h.update_available)return['good','Up to date'];return h.ssh_ready?['warn','Update available']:['warn','Update available, needs SSH access']}
+    function renderMelodious(){
+      const d=melodiousData,busy=melodiousRunning(),hubs=document.getElementById('melodious-hubs');
+      document.getElementById('melodious-latest').innerHTML=d.latest?`Latest release: <a href="${esc(d.latest.url)}" target="_blank" rel="noopener noreferrer">${esc(d.latest.version)}</a>`:esc(d.release_error||'');
+      document.getElementById('melodious-update-all').disabled=busy||!d.hubs.some(melodiousReady);
+      hubs.innerHTML=d.hubs.length?'<div class="melodious-row head"><span>Hub</span><span>Installed</span><span>Latest</span><span>Status</span><span></span></div>'+d.hubs.map(h=>{const [tone,label]=melodiousStatus(h);return `<div class="melodious-row"><div><strong>${esc(h.name)}</strong><small>${esc(h.host)}</small></div><span data-label="Installed">${esc(h.version||'Unknown')}</span><span data-label="Latest">${esc(d.latest?.version||'Unknown')}</span><div><span class="pill ${tone}">${esc(label)}</span>${h.in_use?'<small>In use right now</small>':''}</div><button type="button" data-melodious-update="${esc(h.id)}" ${busy||!melodiousReady(h)?'disabled':''}>Update</button></div>`}).join(''):'<div class="empty">No hubs yet. Add one under Your hubs.</div>';
+      const missing=d.hubs.filter(h=>h.online&&!h.ssh_ready),access=document.getElementById('melodious-access'),body=document.getElementById('melodious-access-body');
+      access.hidden=!missing.length;
+      if(!d.public_key)body.innerHTML='<p class="hint">Create a key used only for hub updates. The private half stays on this server.</p><button type="button" class="primary" id="melodious-key">Create SSH key</button>';
+      else body.innerHTML=`<p class="hint">Run this on the computer that already has SSH access to your hubs. Change the key path if yours is different. Then choose Check now.</p><pre class="melodious-command">${esc(`for hub in ${missing.map(h=>h.host).join(' ')}; do\n  ssh -i ~/.ssh/harmony_owner_ed25519 root@$hub "(echo; echo '${d.public_key}') >> /home/root/.ssh/authorized_keys"\ndone`)}</pre><button type="button" id="melodious-copy">Copy command</button>`;
+      const jobsNode=document.getElementById('melodious-jobs');
+      jobsNode.innerHTML=d.jobs.length?d.jobs.map(j=>`<div class="melodious-job"><div class="melodious-job-head"><strong>${esc(j.version)}</strong><span class="pill ${melodiousTone(j.state)}">${esc(melodiousStateLabel[j.state]||j.state)}</span><small>${esc(new Date(j.started_at).toLocaleString())}</small><button type="button" data-melodious-log="${esc(j.id)}" aria-expanded="${melodiousOpenLog===j.id}">${melodiousOpenLog===j.id?'Hide log':'Show log'}</button></div>${j.hubs.map(h=>`<small>${esc(h.name)}: ${esc(h.message||melodiousStateLabel[h.state]||h.state)}</small>`).join('<br>')}${melodiousOpenLog===j.id?'<pre class="melodious-log" id="melodious-log">Loading…</pre>':''}</div>`).join(''):'<div class="empty">No updates yet.</div>';
+      if(melodiousOpenLog)loadMelodiousLog();
+    }
+    async function loadMelodiousLog(){const id=melodiousOpenLog;try{const d=await api(`/api/melodious/jobs/${encodeURIComponent(id)}/log`),node=document.getElementById('melodious-log');if(node&&melodiousOpenLog===id){node.textContent=d.log||'Starting…';node.scrollTop=node.scrollHeight}}catch(e){const node=document.getElementById('melodious-log');if(node)node.textContent=e.message}}
+    function melodiousEditRow(h={name:'',host:''}){const row=document.createElement('div');row.className='melodious-edit';row.innerHTML=`<label>Name<input name="name" required maxlength="60" value="${esc(h.name)}" autocomplete="off"></label><label>Address<input name="host" required maxlength="253" value="${esc(h.host)}" autocomplete="off"></label><button type="button" data-melodious-remove>Remove</button>`;return row}
+    function melodiousPoll(){clearTimeout(melodiousTimer);if(melodiousRunning()&&!document.getElementById('melodious-page').hidden)melodiousTimer=setTimeout(async()=>{try{melodiousData.jobs=(await api('/api/melodious/jobs')).jobs;if(melodiousRunning())renderMelodious();else{await loadMelodious(false);return}}catch(_e){}melodiousPoll()},4000)}
+    async function loadMelodious(force=false){if(!window.__uu_authenticated)return;const btn=document.getElementById('melodious-refresh');btn.disabled=true;btn.textContent='Checking…';try{melodiousData=await api(`/api/melodious${force?'?force=1':''}`);renderMelodious();if(!melodiousLoaded){melodiousLoaded=true;const list=document.getElementById('melodious-edit-list');list.replaceChildren(...(melodiousData.hubs.length?melodiousData.hubs:[{}]).map(h=>melodiousEditRow({name:h.name||'',host:h.host||''})))}}catch(e){notice(e.message,true)}finally{btn.disabled=false;btn.textContent='Check now';melodiousPoll()}}
+    async function updateMelodious(ids){const picked=melodiousData.hubs.filter(h=>ids.includes(h.id)),busy=picked.filter(h=>h.in_use).map(h=>h.name);let text=`Update ${picked.map(h=>h.name).join(' and ')} to ${melodiousData.latest.version}?\n\nEach hub is backed up first. Its remote stops working for about 5 to 15 minutes. Keep the hub plugged in.`;if(busy.length)text+=`\n\nIn use right now: ${busy.join(', ')}.`;if(!confirm(text))return;try{const d=await api('/api/melodious/update',{method:'POST',body:JSON.stringify({hubs:ids,allow_in_use:busy.length>0})});melodiousOpenLog=d.job.id;notice('Melodious update started.');await loadMelodious(false)}catch(e){notice(e.message,true)}}
+    document.getElementById('melodious-refresh').addEventListener('click',()=>loadMelodious(true));
+    document.getElementById('melodious-update-all').addEventListener('click',()=>updateMelodious(melodiousData.hubs.filter(melodiousReady).map(h=>h.id)));
+    document.getElementById('melodious-add').addEventListener('click',()=>document.getElementById('melodious-edit-list').append(melodiousEditRow()));
+    document.getElementById('melodious-form').addEventListener('submit',async event=>{event.preventDefault();const hubs=[...document.querySelectorAll('#melodious-edit-list .melodious-edit')].map(r=>({name:r.querySelector('[name=name]').value,host:r.querySelector('[name=host]').value}));try{await api('/api/melodious/hubs',{method:'POST',body:JSON.stringify({hubs})});notice('Hubs saved.');await loadMelodious(false)}catch(e){notice(e.message,true)}});
+    document.getElementById('melodious-page').addEventListener('click',async event=>{const b=event.target.closest('button');if(!b)return;if(b.dataset.melodiousUpdate)updateMelodious([b.dataset.melodiousUpdate]);else if(b.dataset.melodiousLog){melodiousOpenLog=melodiousOpenLog===b.dataset.melodiousLog?null:b.dataset.melodiousLog;renderMelodious()}else if('melodiousRemove' in b.dataset)b.closest('.melodious-edit').remove();else if(b.id==='melodious-key'){b.disabled=true;try{melodiousData.public_key=(await api('/api/melodious/key',{method:'POST',body:'{}'})).public_key;renderMelodious()}catch(e){b.disabled=false;notice(e.message,true)}}else if(b.id==='melodious-copy'){const ok=await copyTextToClipboard(document.querySelector('.melodious-command').textContent);b.textContent=ok?'Copied':'Copy failed'}});
+    const _baseApplyPageRouteBeforeMelodious=applyPageRoute;
+    applyPageRoute=function(push=false,requestedPage=null){_baseApplyPageRouteBeforeMelodious(push,requestedPage);if(window.__uu_authenticated&&!document.getElementById('melodious-page').hidden)loadMelodious(false)};
+    const _baseStartDashboardLoadBeforeMelodious=startDashboardLoad;
+    startDashboardLoad=function(generation=authGeneration){_baseStartDashboardLoadBeforeMelodious(generation);if(!document.getElementById('melodious-page').hidden)loadMelodious(false)};
+"""
+
+PAGE = PAGE.replace('</head>', MELODIOUS_STYLES, 1)
+PAGE = PAGE.replace('<section id="scheduler-page"', MELODIOUS_PAGE_HTML + '<section id="scheduler-page"', 1)
+PAGE = PAGE.replace('    bootstrap();', MELODIOUS_JS + '\n    bootstrap();', 1)
 
 
 def error_payload(code, message):
@@ -9902,7 +9984,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         if path == "/api/v1" or path.startswith("/api/v1/"):
             self.api_v1(path, request.query)
             return
-        if path in ("/", "/overview", "/settings", "/scheduler", "/api", "/arcane"):
+        if path in ("/", "/overview", "/settings", "/scheduler", "/api", "/arcane", "/melodious"):
             self.send_bytes(PAGE.encode(), "text/html; charset=utf-8")
             return
         if path in UI_ASSETS:
@@ -10021,6 +10103,9 @@ class StatusHandler(BaseHTTPRequestHandler):
                 self.send_json(external_backup_status(self.server.backup_state_file, target_id))
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 self.send_json(error_payload("BACKUP_STATUS_UNAVAILABLE", "Backup verification status is unavailable."), HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        if path == "/api/melodious" or path.startswith("/api/melodious/"):
+            self.handle_melodious_get([unquote(part) for part in path.split("/") if part], request.query)
             return
         if path == "/api/arcane/config":
             try:
@@ -10293,6 +10378,9 @@ class StatusHandler(BaseHTTPRequestHandler):
             self.send_json_with_cookie({"authenticated": False}, "UU_SESSION=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
             return
         if not self.write_allowed():
+            return
+        if len(parts) == 3 and parts[:2] == ["api", "melodious"]:
+            self.handle_melodious_post(parts[2], payload)
             return
         if parts == ["api", "api-tokens"]:
             try:
@@ -10918,6 +11006,46 @@ class StatusHandler(BaseHTTPRequestHandler):
             "state": "running",
             "message": f"{REPAIR_ACTIONS[action]} started.",
         }, HTTPStatus.ACCEPTED)
+
+    def _melodious_paths(self):
+        config = Path(getattr(self.server, "config_file", DEFAULT_ARCANE_CONFIG_FILE)).parent / "melodious.json"
+        state = Path(getattr(self.server, "jobs_dir", DEFAULT_JOBS_DIR)).parent / "melodious"
+        return config, state
+
+    def handle_melodious_get(self, parts, query):
+        config, state = self._melodious_paths()
+        try:
+            if parts == ["api", "melodious"]:
+                force = parse_qs(query).get("force", ["0"])[0] == "1"
+                self.send_json({**melodious_mod.summary(config, force=force), "jobs": melodious_mod.list_jobs(state)})
+            elif parts == ["api", "melodious", "jobs"]:
+                self.send_json({"jobs": melodious_mod.list_jobs(state)})
+            elif len(parts) == 5 and parts[2] == "jobs" and parts[4] == "log":
+                self.send_json({"log": melodious_mod.job_log(state, parts[3])})
+            else:
+                self.send_json(error_payload("NOT_FOUND", "Not found."), HTTPStatus.NOT_FOUND)
+        except melodious_mod.MelodiousError as error:
+            self.send_json(error_payload("MELODIOUS_UNAVAILABLE", str(error)), HTTPStatus.UNPROCESSABLE_ENTITY)
+        except OSError:
+            self.send_json(error_payload("MELODIOUS_UNAVAILABLE", "Melodious data is unavailable."), HTTPStatus.SERVICE_UNAVAILABLE)
+
+    def handle_melodious_post(self, action, payload):
+        config, state = self._melodious_paths()
+        payload = payload if isinstance(payload, dict) else {}
+        try:
+            if action == "hubs":
+                self.send_json({"hubs": melodious_mod.save_hubs(config, payload.get("hubs"))})
+            elif action == "key":
+                self.send_json({"public_key": melodious_mod.create_key(config)})
+            elif action == "update":
+                job = melodious_mod.start_job(config, state, payload.get("hubs"), payload.get("allow_in_use") is True)
+                self.send_json({"job": job}, HTTPStatus.ACCEPTED)
+            else:
+                self.send_json(error_payload("NOT_FOUND", "Not found."), HTTPStatus.NOT_FOUND)
+        except melodious_mod.MelodiousError as error:
+            self.send_json(error_payload("MELODIOUS_REJECTED", str(error)), HTTPStatus.UNPROCESSABLE_ENTITY)
+        except (OSError, subprocess.TimeoutExpired):
+            self.send_json(error_payload("MELODIOUS_FAILED", "The Melodious request could not be completed."), HTTPStatus.BAD_GATEWAY)
 
     def _arcane_config_path(self):
         path = getattr(self.server, "arcane_config_file", None)
