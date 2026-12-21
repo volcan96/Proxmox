@@ -4233,16 +4233,24 @@ PAGE = PAGE.replace('    bootstrap();', ARCANE_JS + '\n    bootstrap();', 1)
 MELODIOUS_STYLES = """<style>
 .melodious-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 .melodious-actions{display:flex;gap:8px;flex-wrap:wrap}
-.melodious-row{display:grid;grid-template-columns:minmax(150px,1.4fr) minmax(90px,.7fr) minmax(90px,.7fr) minmax(170px,1.4fr) 84px;gap:10px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}
+.melodious-row{display:grid;grid-template-columns:minmax(150px,1.4fr) minmax(85px,.6fr) minmax(85px,.6fr) minmax(165px,1.3fr) auto;gap:10px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}
 .melodious-row.head{border-top:0;padding:0 0 8px;color:var(--muted);font-size:.74rem}
 .melodious-row small{display:block;color:var(--muted)}
+.melodious-row-actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .melodious-edit{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:end;margin-bottom:8px}
 .melodious-log,.melodious-command{max-height:340px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0;padding:12px;border:1px solid var(--line);border-radius:8px;background:#0006;color:#dbeafe;font-size:.74rem;line-height:1.5}
 .melodious-command+button{margin-top:10px}
+.melodious-setup-banner{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.03)}
+.melodious-setup-banner p{margin:4px 0 0}
+.melodious-setup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-top:14px}
+.melodious-setup-card{padding:14px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.02)}
+.melodious-setup-card h3{margin:0 0 6px;font-size:.92rem}
+.melodious-setup-card p{margin:0 0 8px}
+.melodious-btn-link{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 14px;border-radius:8px;text-decoration:none;font-size:.82rem;font-weight:600;white-space:nowrap}
 .melodious-job{padding:11px 0;border-top:1px solid var(--line)}
 .melodious-job-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .melodious-job-head button{margin-left:auto}
-@media(max-width:760px){.melodious-row{grid-template-columns:1fr 1fr}.melodious-row.head{display:none}.melodious-row>:first-child,.melodious-row>:nth-child(4){grid-column:1/-1}.melodious-row [data-label]::before{content:attr(data-label) " ";color:var(--muted)}.melodious-edit{grid-template-columns:1fr}}
+@media(max-width:760px){.melodious-row{grid-template-columns:1fr 1fr}.melodious-row.head{display:none}.melodious-row>:first-child,.melodious-row>:nth-child(4),.melodious-row-actions{grid-column:1/-1}.melodious-row-actions{justify-content:flex-start}.melodious-row [data-label]::before{content:attr(data-label) " ";color:var(--muted)}.melodious-edit{grid-template-columns:1fr}}
 </style></head>"""
 
 MELODIOUS_PAGE_HTML = (
@@ -4250,11 +4258,13 @@ MELODIOUS_PAGE_HTML = (
     '<div class="section-title"><div><h2>Melodious hubs</h2>'
     '<span class="hint" id="melodious-latest">Checking for the latest release…</span></div>'
     '<div class="melodious-actions"><button type="button" id="melodious-refresh">Check now</button>'
+    '<button type="button" id="melodious-toggle-ssh">SSH setup</button>'
+    '<button type="button" id="melodious-force-all" disabled title="Ignore in-use status and reinstall the latest release on all SSH-ready hubs">Force update all</button>'
     '<button type="button" class="primary" id="melodious-update-all" disabled>Update all</button></div></div>'
     '<div class="melodious-grid">'
     '<section class="management-panel"><div id="melodious-hubs" aria-live="polite"></div></section>'
-    '<section class="management-panel" id="melodious-access"><div class="section-title"><div><h2>SSH access</h2>'
-    '<span class="hint">Updating a hub needs an SSH key that the hub trusts.</span></div></div><div id="melodious-access-body"></div></section>'
+    '<section class="management-panel" id="melodious-access"><div class="section-title"><div><h2>SSH access &amp; Mac key setup</h2>'
+    '<span class="hint">Copy an existing SSH key from your Mac to this PorkMox server, or authorize PorkMox\'s dedicated key on your hubs.</span></div></div><div id="melodious-access-body"></div></section>'
     '<section class="management-panel"><div class="section-title"><div><h2>Update history</h2>'
     '<span class="hint">Updates keep running if you close this page.</span></div></div><div id="melodious-jobs"></div></section>'
     '<section class="management-panel"><div class="section-title"><div><h2>Your hubs</h2>'
@@ -4265,35 +4275,47 @@ MELODIOUS_PAGE_HTML = (
 )
 
 MELODIOUS_JS = """
-    let melodiousData={hubs:[],jobs:[],latest:null,public_key:null},melodiousOpenLog=null,melodiousTimer=null,melodiousLoaded=false;
+    let melodiousData={hubs:[],jobs:[],latest:null,public_key:null,key_present:false,key_path:'/etc/ultimate-updater/melodious_ed25519'},melodiousOpenLog=null,melodiousTimer=null,melodiousLoaded=false,melodiousShowSsh=null;
     const melodiousRunning=()=>melodiousData.jobs.some(j=>j.state==='running');
     const melodiousStateLabel={waiting:'Waiting',running:'Updating',completed:'Updated',skipped:'No update needed',failed:'Failed',interrupted:'Interrupted'};
     const melodiousTone=s=>s==='completed'?'good':s==='failed'||s==='interrupted'?'bad':s==='running'?'warn':'neutral';
     const melodiousReady=h=>h.online&&h.ssh_ready&&h.update_available;
+    const melodiousCanForce=h=>h.online&&h.ssh_ready&&Boolean(melodiousData.latest);
     function melodiousStatus(h){if(!h.online)return['bad','Not responding'];if(h.update_available===null)return['neutral','Could not compare versions'];if(!h.update_available)return['good','Up to date'];return h.ssh_ready?['warn','Update available']:['warn','Update available, needs SSH access']}
     function renderMelodious(){
       const d=melodiousData,busy=melodiousRunning(),hubs=document.getElementById('melodious-hubs');
       document.getElementById('melodious-latest').innerHTML=d.latest?`Latest release: <a href="${esc(d.latest.url)}" target="_blank" rel="noopener noreferrer">${esc(d.latest.version)}</a>`:esc(d.release_error||'');
       document.getElementById('melodious-update-all').disabled=busy||!d.hubs.some(melodiousReady);
-      hubs.innerHTML=d.hubs.length?'<div class="melodious-row head"><span>Hub</span><span>Installed</span><span>Latest</span><span>Status</span><span></span></div>'+d.hubs.map(h=>{const [tone,label]=melodiousStatus(h);return `<div class="melodious-row"><div><strong>${esc(h.name)}</strong><small>${esc(h.host)}</small></div><span data-label="Installed">${esc(h.version||'Unknown')}</span><span data-label="Latest">${esc(d.latest?.version||'Unknown')}</span><div><span class="pill ${tone}">${esc(label)}</span>${h.in_use?'<small>In use right now</small>':''}</div><button type="button" data-melodious-update="${esc(h.id)}" ${busy||!melodiousReady(h)?'disabled':''}>Update</button></div>`}).join(''):'<div class="empty">No hubs yet. Add one under Your hubs.</div>';
-      const missing=d.hubs.filter(h=>h.online&&!h.ssh_ready),access=document.getElementById('melodious-access'),body=document.getElementById('melodious-access-body');
-      access.hidden=!missing.length;
-      if(!d.public_key)body.innerHTML='<p class="hint">Create a key used only for hub updates. The private half stays on this server.</p><button type="button" class="primary" id="melodious-key">Create SSH key</button>';
-      else body.innerHTML=`<p class="hint">Run this on the computer that already has SSH access to your hubs. Change the key path if yours is different. Then choose Check now.</p><pre class="melodious-command">${esc(`for hub in ${missing.map(h=>h.host).join(' ')}; do\n  ssh -i ~/.ssh/harmony_owner_ed25519 root@$hub "(echo; echo '${d.public_key}') >> /home/root/.ssh/authorized_keys"\ndone`)}</pre><button type="button" id="melodious-copy">Copy command</button>`;
+      document.getElementById('melodious-force-all').disabled=busy||!d.hubs.some(melodiousCanForce);
+      hubs.innerHTML=d.hubs.length?'<div class="melodious-row head"><span>Hub</span><span>Installed</span><span>Latest</span><span>Status</span><span>Actions</span></div>'+d.hubs.map(h=>{const [tone,label]=melodiousStatus(h);return `<div class="melodious-row"><div><strong>${esc(h.name)}</strong><small>${esc(h.host)}</small></div><span data-label="Installed">${esc(h.version||'Unknown')}</span><span data-label="Latest">${esc(d.latest?.version||'Unknown')}</span><div><span class="pill ${tone}">${esc(label)}</span>${h.in_use?'<small>In use right now — use Force update if stuck</small>':''}</div><div class="melodious-row-actions"><button type="button" data-melodious-update="${esc(h.id)}" ${busy||!melodiousReady(h)?'disabled':''}>Update</button><button type="button" data-melodious-force="${esc(h.id)}" ${busy||!melodiousCanForce(h)?'disabled':''} title="Ignore in-use status and reinstall the latest release (still runs backup and flash safety check)">Force update</button></div></div>`}).join(''):'<div class="empty">No hubs yet. Add one under Your hubs.</div>';
+      const missing=d.hubs.filter(h=>h.online&&!h.ssh_ready),access=document.getElementById('melodious-access'),body=document.getElementById('melodious-access-body'),toggleBtn=document.getElementById('melodious-toggle-ssh');
+      const needsSsh=!d.hubs.length||missing.length>0||!d.key_present;
+      const showSsh=melodiousShowSsh===null?needsSsh:melodiousShowSsh;
+      access.hidden=!showSsh;
+      toggleBtn.textContent=showSsh?'Hide SSH setup':'SSH setup';
+      const serverHost=(window.location&&window.location.hostname)||'YOUR_PORKMOX_IP';
+      const keyDest=d.key_path||'/etc/ultimate-updater/melodious_ed25519';
+      const keyDir=keyDest.replace(/\\/[^/]+$/,'')||'/etc/ultimate-updater';
+      const macCopyCmd=`ssh root@${serverHost} "umask 077 && mkdir -p '${keyDir}' && cat > '${keyDest}' && chmod 600 '${keyDest}' && ssh-keygen -y -P '' -f '${keyDest}' > '${keyDest}.pub' && chmod 644 '${keyDest}.pub'" < ~/.ssh/harmony_owner_ed25519`;
+      const authHosts=(missing.length?missing:d.hubs).map(h=>h.host).join(' ')||'192.168.1.50 192.168.1.51';
+      const authCmd=d.public_key?`for hub in ${authHosts}; do\n  ssh -i ~/.ssh/harmony_owner_ed25519 -o IdentitiesOnly=yes root@$hub "mkdir -p /home/root/.ssh && chmod 700 /home/root/.ssh && touch /home/root/.ssh/authorized_keys && chmod 600 /home/root/.ssh/authorized_keys && grep -qxF '${d.public_key}' /home/root/.ssh/authorized_keys || printf '\\\\n%s\\\\n' '${d.public_key}' >> /home/root/.ssh/authorized_keys"\ndone`:'';
+      body.innerHTML=`<div class="melodious-setup-banner"><div><strong>Guided Mac/Linux setup script (recommended)</strong><p class="hint">Download and run <code>bash ~/Downloads/porkmox-melodious-ssh-setup.sh</code> on your Mac. It pre-fills this server (${esc(serverHost)}) and your configured hubs, handles passphrases safely, and tests SSH automatically.</p></div><a class="button primary melodious-btn-link" href="/api/melodious/ssh-setup.sh" download="porkmox-melodious-ssh-setup.sh">Download setup script (.sh)</a></div><div class="melodious-setup-grid"><div class="melodious-setup-card"><h3>Option 1 — Copy your existing Mac SSH key to PorkMox</h3><p class="hint">Run this in Terminal on your Mac (replace <code>~/.ssh/harmony_owner_ed25519</code> with your key path). PorkMox stores it at <code>${esc(keyDest)}</code> (mode <code>0600</code>). If your Mac key has a passphrase, run the downloaded script above instead so your original key stays protected.</p><pre class="melodious-command" data-melodious-cmd="mac">${esc(macCopyCmd)}</pre><button type="button" data-melodious-copy="mac">Copy Mac command</button></div><div class="melodious-setup-card"><h3>Option 2 — Keep your Mac key private &amp; authorize PorkMox's key</h3>${d.public_key?`<p class="hint">Run this on your Mac to append PorkMox's dedicated public key to each hub's <code>authorized_keys</code> without copying your Mac's private key. Then click <strong>Check now</strong>.</p><pre class="melodious-command" data-melodious-cmd="auth">${esc(authCmd)}</pre><button type="button" data-melodious-copy="auth">Copy hub command</button>`:`<p class="hint">Generate a dedicated SSH keypair on this PorkMox server so your Mac's private key never leaves your Mac.</p><button type="button" class="primary" id="melodious-key">Create SSH key</button>`}</div></div>`;
       const jobsNode=document.getElementById('melodious-jobs');
-      jobsNode.innerHTML=d.jobs.length?d.jobs.map(j=>`<div class="melodious-job"><div class="melodious-job-head"><strong>${esc(j.version)}</strong><span class="pill ${melodiousTone(j.state)}">${esc(melodiousStateLabel[j.state]||j.state)}</span><small>${esc(new Date(j.started_at).toLocaleString())}</small><button type="button" data-melodious-log="${esc(j.id)}" aria-expanded="${melodiousOpenLog===j.id}">${melodiousOpenLog===j.id?'Hide log':'Show log'}</button></div>${j.hubs.map(h=>`<small>${esc(h.name)}: ${esc(h.message||melodiousStateLabel[h.state]||h.state)}</small>`).join('<br>')}${melodiousOpenLog===j.id?'<pre class="melodious-log" id="melodious-log">Loading…</pre>':''}</div>`).join(''):'<div class="empty">No updates yet.</div>';
+      jobsNode.innerHTML=d.jobs.length?d.jobs.map(j=>`<div class="melodious-job"><div class="melodious-job-head"><strong>${esc(j.version)}</strong><span class="pill ${melodiousTone(j.state)}">${esc(melodiousStateLabel[j.state]||j.state)}</span>${j.force?'<span class="pill warn">Forced</span>':''}<small>${esc(new Date(j.started_at).toLocaleString())}</small><button type="button" data-melodious-log="${esc(j.id)}" aria-expanded="${melodiousOpenLog===j.id}">${melodiousOpenLog===j.id?'Hide log':'Show log'}</button></div>${j.hubs.map(h=>`<small>${esc(h.name)}: ${esc(h.message||melodiousStateLabel[h.state]||h.state)}</small>`).join('<br>')}${melodiousOpenLog===j.id?'<pre class="melodious-log" id="melodious-log">Loading…</pre>':''}</div>`).join(''):'<div class="empty">No updates yet.</div>';
       if(melodiousOpenLog)loadMelodiousLog();
     }
     async function loadMelodiousLog(){const id=melodiousOpenLog;try{const d=await api(`/api/melodious/jobs/${encodeURIComponent(id)}/log`),node=document.getElementById('melodious-log');if(node&&melodiousOpenLog===id){node.textContent=d.log||'Starting…';node.scrollTop=node.scrollHeight}}catch(e){const node=document.getElementById('melodious-log');if(node)node.textContent=e.message}}
     function melodiousEditRow(h={name:'',host:''}){const row=document.createElement('div');row.className='melodious-edit';row.innerHTML=`<label>Name<input name="name" required maxlength="60" value="${esc(h.name)}" autocomplete="off"></label><label>Address<input name="host" required maxlength="253" value="${esc(h.host)}" autocomplete="off"></label><button type="button" data-melodious-remove>Remove</button>`;return row}
     function melodiousPoll(){clearTimeout(melodiousTimer);if(melodiousRunning()&&!document.getElementById('melodious-page').hidden)melodiousTimer=setTimeout(async()=>{try{melodiousData.jobs=(await api('/api/melodious/jobs')).jobs;if(melodiousRunning())renderMelodious();else{await loadMelodious(false);return}}catch(_e){}melodiousPoll()},4000)}
     async function loadMelodious(force=false){if(!window.__uu_authenticated)return;const btn=document.getElementById('melodious-refresh');btn.disabled=true;btn.textContent='Checking…';try{melodiousData=await api(`/api/melodious${force?'?force=1':''}`);renderMelodious();if(!melodiousLoaded){melodiousLoaded=true;const list=document.getElementById('melodious-edit-list');list.replaceChildren(...(melodiousData.hubs.length?melodiousData.hubs:[{}]).map(h=>melodiousEditRow({name:h.name||'',host:h.host||''})))}}catch(e){notice(e.message,true)}finally{btn.disabled=false;btn.textContent='Check now';melodiousPoll()}}
-    async function updateMelodious(ids){const picked=melodiousData.hubs.filter(h=>ids.includes(h.id)),busy=picked.filter(h=>h.in_use).map(h=>h.name);let text=`Update ${picked.map(h=>h.name).join(' and ')} to ${melodiousData.latest.version}?\n\nEach hub is backed up first. Its remote stops working for about 5 to 15 minutes. Keep the hub plugged in.`;if(busy.length)text+=`\n\nIn use right now: ${busy.join(', ')}.`;if(!confirm(text))return;try{const d=await api('/api/melodious/update',{method:'POST',body:JSON.stringify({hubs:ids,allow_in_use:busy.length>0})});melodiousOpenLog=d.job.id;notice('Melodious update started.');await loadMelodious(false)}catch(e){notice(e.message,true)}}
+    async function updateMelodious(ids,force=false){if(!ids.length||!melodiousData.latest)return;const picked=melodiousData.hubs.filter(h=>ids.includes(h.id)),busy=picked.filter(h=>h.in_use).map(h=>h.name),names=picked.map(h=>h.name).join(' and ');let text=force?`Force update ${names} to ${melodiousData.latest.version}?\n\nThis ignores any "In use" remote status and reinstalls ${melodiousData.latest.version} even if the hub already reports it.\n\nSafety checks still run: each hub is backed up first and must pass the flash safety preflight. Its remote stops working for about 5 to 15 minutes. Keep the hub plugged in.`:`Update ${names} to ${melodiousData.latest.version}?\n\nEach hub is backed up first. Its remote stops working for about 5 to 15 minutes. Keep the hub plugged in.`;if(!force&&busy.length)text+=`\n\nIn use right now: ${busy.join(', ')}.`;if(!confirm(text))return;try{const d=await api('/api/melodious/update',{method:'POST',body:JSON.stringify({hubs:ids,allow_in_use:force||busy.length>0,force})});melodiousOpenLog=d.job.id;notice(force?'Forced Melodious update started.':'Melodious update started.');await loadMelodious(false)}catch(e){notice(e.message,true)}}
     document.getElementById('melodious-refresh').addEventListener('click',()=>loadMelodious(true));
-    document.getElementById('melodious-update-all').addEventListener('click',()=>updateMelodious(melodiousData.hubs.filter(melodiousReady).map(h=>h.id)));
+    document.getElementById('melodious-toggle-ssh').addEventListener('click',()=>{melodiousShowSsh=document.getElementById('melodious-access').hidden;renderMelodious()});
+    document.getElementById('melodious-update-all').addEventListener('click',()=>updateMelodious(melodiousData.hubs.filter(melodiousReady).map(h=>h.id),false));
+    document.getElementById('melodious-force-all').addEventListener('click',()=>updateMelodious(melodiousData.hubs.filter(melodiousCanForce).map(h=>h.id),true));
     document.getElementById('melodious-add').addEventListener('click',()=>document.getElementById('melodious-edit-list').append(melodiousEditRow()));
     document.getElementById('melodious-form').addEventListener('submit',async event=>{event.preventDefault();const hubs=[...document.querySelectorAll('#melodious-edit-list .melodious-edit')].map(r=>({name:r.querySelector('[name=name]').value,host:r.querySelector('[name=host]').value}));try{await api('/api/melodious/hubs',{method:'POST',body:JSON.stringify({hubs})});notice('Hubs saved.');await loadMelodious(false)}catch(e){notice(e.message,true)}});
-    document.getElementById('melodious-page').addEventListener('click',async event=>{const b=event.target.closest('button');if(!b)return;if(b.dataset.melodiousUpdate)updateMelodious([b.dataset.melodiousUpdate]);else if(b.dataset.melodiousLog){melodiousOpenLog=melodiousOpenLog===b.dataset.melodiousLog?null:b.dataset.melodiousLog;renderMelodious()}else if('melodiousRemove' in b.dataset)b.closest('.melodious-edit').remove();else if(b.id==='melodious-key'){b.disabled=true;try{melodiousData.public_key=(await api('/api/melodious/key',{method:'POST',body:'{}'})).public_key;renderMelodious()}catch(e){b.disabled=false;notice(e.message,true)}}else if(b.id==='melodious-copy'){const ok=await copyTextToClipboard(document.querySelector('.melodious-command').textContent);b.textContent=ok?'Copied':'Copy failed'}});
+    document.getElementById('melodious-page').addEventListener('click',async event=>{const b=event.target.closest('button');if(!b)return;if(b.dataset.melodiousUpdate)updateMelodious([b.dataset.melodiousUpdate],false);else if(b.dataset.melodiousForce)updateMelodious([b.dataset.melodiousForce],true);else if(b.dataset.melodiousLog){melodiousOpenLog=melodiousOpenLog===b.dataset.melodiousLog?null:b.dataset.melodiousLog;renderMelodious()}else if('melodiousRemove' in b.dataset)b.closest('.melodious-edit').remove();else if(b.id==='melodious-key'){b.disabled=true;try{melodiousData.public_key=(await api('/api/melodious/key',{method:'POST',body:'{}'})).public_key;melodiousData.key_present=true;renderMelodious()}catch(e){b.disabled=false;notice(e.message,true)}}else if(b.dataset.melodiousCopy){const cmd=document.querySelector(`[data-melodious-cmd="${b.dataset.melodiousCopy}"]`);if(!cmd)return;const ok=await copyTextToClipboard(cmd.textContent);b.textContent=ok?'Copied':'Copy failed'}});
     const _baseApplyPageRouteBeforeMelodious=applyPageRoute;
     applyPageRoute=function(push=false,requestedPage=null){_baseApplyPageRouteBeforeMelodious(push,requestedPage);if(window.__uu_authenticated&&!document.getElementById('melodious-page').hidden)loadMelodious(false)};
     const _baseStartDashboardLoadBeforeMelodious=startDashboardLoad;
@@ -7316,6 +7338,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -11098,6 +11121,16 @@ class StatusHandler(BaseHTTPRequestHandler):
             if parts == ["api", "melodious"]:
                 force = parse_qs(query).get("force", ["0"])[0] == "1"
                 self.send_json({**melodious_mod.summary(config, force=force), "jobs": melodious_mod.list_jobs(state)})
+            elif parts == ["api", "melodious", "ssh-setup.sh"]:
+                script = melodious_mod.build_ssh_setup_script(
+                    config,
+                    server_host=self.headers.get("Host") or socket.gethostname(),
+                )
+                self.send_attachment(
+                    script.encode("utf-8"),
+                    "porkmox-melodious-ssh-setup.sh",
+                    content_type="text/x-shellscript; charset=utf-8",
+                )
             elif parts == ["api", "melodious", "jobs"]:
                 self.send_json({"jobs": melodious_mod.list_jobs(state)})
             elif len(parts) == 5 and parts[2] == "jobs" and parts[4] == "log":
@@ -11118,7 +11151,15 @@ class StatusHandler(BaseHTTPRequestHandler):
             elif action == "key":
                 self.send_json({"public_key": melodious_mod.create_key(config)})
             elif action == "update":
-                job = melodious_mod.start_job(config, state, payload.get("hubs"), payload.get("allow_in_use") is True)
+                force = payload.get("force") is True
+                allow_in_use = (payload.get("allow_in_use") is True) or force
+                job = melodious_mod.start_job(
+                    config,
+                    state,
+                    payload.get("hubs"),
+                    allow_in_use=allow_in_use,
+                    force=force,
+                )
                 self.send_json({"job": job}, HTTPStatus.ACCEPTED)
             else:
                 self.send_json(error_payload("NOT_FOUND", "Not found."), HTTPStatus.NOT_FOUND)

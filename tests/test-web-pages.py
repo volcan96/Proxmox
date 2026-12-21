@@ -204,4 +204,12 @@ assert 'name="frequency"' not in scheduler
 assert 'name="day"' not in scheduler
 assert 'single system' not in scheduler.lower()
 
+# Melodious hubs page includes Mac SSH setup script download and Force update controls.
+melodious = page.split('id="melodious-page"', 1)[1].split('id="scheduler-page"', 1)[0]
+assert 'id="melodious-toggle-ssh"' in melodious
+assert 'id="melodious-force-all"' in melodious
+assert '/api/melodious/ssh-setup.sh' in page
+assert 'data-melodious-force' in page
+assert 'Force update' in page
+
 print("web page structure regression tests: PASS")

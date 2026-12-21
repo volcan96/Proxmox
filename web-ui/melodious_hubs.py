@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -127,11 +128,41 @@ def save_hubs(config_file: Path, raw) -> list[dict]:
     return hubs
 
 
-def public_key(config_file: Path) -> str | None:
+_PUBKEY_RE = re.compile(
+    r"^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com) "
+    r"[A-Za-z0-9+/=]{20,4096}(?: [A-Za-z0-9._@+-]{1,128})?$"
+)
+
+
+def key_present(config_file: Path) -> bool:
+    """Return True when the private SSH key file exists and is non-empty."""
+    path = key_path(config_file)
     try:
-        return key_path(config_file).with_suffix(".pub").read_text(encoding="utf-8").strip() or None
+        return path.is_file() and path.stat().st_size > 0
     except OSError:
+        return False
+
+
+def public_key(config_file: Path) -> str | None:
+    path = key_path(config_file)
+    try:
+        text = path.with_suffix(".pub").read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    if not key_present(config_file):
         return None
+    try:
+        result = subprocess.run(
+            ["ssh-keygen", "-y", "-P", "", "-f", str(path)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
+        derived = (result.stdout or "").strip()
+        if result.returncode == 0 and _PUBKEY_RE.fullmatch(derived):
+            return derived
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
 
 
 def create_key(config_file: Path) -> str:
@@ -148,6 +179,193 @@ def create_key(config_file: Path) -> str:
     if not value:
         raise MelodiousError("The SSH public key is missing.")
     return value
+
+
+def sanitize_server_host(raw: str | None) -> str:
+    """Extract a safe hostname or IPv4 address from a Host header or server name."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("["):
+        return ""
+    host = text.split(":", 1)[0].strip().lower()
+    if not host:
+        return ""
+    if re.fullmatch(r"[\d.]+", host):
+        try:
+            ipaddress.IPv4Address(host)
+            return host
+        except ValueError:
+            return ""
+    return host if HOSTNAME_RE.fullmatch(host) else ""
+
+
+def build_ssh_setup_script(config_file: Path, server_host: str | None = None) -> str:
+    """Build a downloadable shell script for macOS/Linux to set up Melodious SSH access.
+
+    Supports two modes when run on the machine that already has SSH access to the hubs:
+      1. Copy an existing SSH private key from this Mac/computer onto the PorkMox server
+         at ``/etc/ultimate-updater/melodious_ed25519`` (mode 0600, root-only).
+      2. Authorize PorkMox's own generated public key on each configured Melodious hub
+         so the Mac's private key never leaves the Mac.
+    """
+    hubs = load_hubs(config_file)
+    safe_hosts = [h["host"] for h in hubs if valid_host(h["host"])]
+    safe_server = sanitize_server_host(server_host) or "YOUR_PORKMOX_IP"
+    target_key = str(key_path(config_file))
+    target_key_dir = str(key_path(config_file).parent)
+    pub = public_key(config_file)
+    safe_pub = pub if (pub and _PUBKEY_RE.fullmatch(pub)) else ""
+
+    hosts_literal = " ".join(shlex.quote(h) for h in safe_hosts)
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        "# PorkMox Updater — Melodious Hub SSH Setup Helper (run on your Mac/workstation)",
+        "# Transfers an existing SSH key to PorkMox OR authorizes PorkMox's own key on your hubs.",
+        "set -euo pipefail",
+        "",
+        f"PORKMOX_HOST={shlex.quote(safe_server)}",
+        f"PORKMOX_KEY_DIR={shlex.quote(target_key_dir)}",
+        f"PORKMOX_KEY_PATH={shlex.quote(target_key)}",
+        f"HUB_HOSTS=({hosts_literal})",
+        f"PORKMOX_PUBKEY={shlex.quote(safe_pub)}",
+        'SSH_USER="root"',
+        'LOCAL_KEY=""',
+        'MODE=""',
+        "",
+        "usage() {",
+        "  cat <<'EOF'",
+        "Usage: bash porkmox-melodious-ssh-setup.sh [options]",
+        "",
+        "Options:",
+        "  --copy-key              Copy an existing SSH key from this computer to the PorkMox server",
+        "  --authorize-hubs        Authorize PorkMox's own public key on your Melodious hubs",
+        "  --key PATH              Path to your existing SSH private key (e.g. ~/.ssh/harmony_owner_ed25519)",
+        "  --porkmox HOST          PorkMox server IP or hostname (default: prefilled from Web UI)",
+        "  --user USER             SSH user on the PorkMox server (default: root)",
+        "  -h, --help              Show this help message",
+        "EOF",
+        "}",
+        "",
+        "while [[ $# -gt 0 ]]; do",
+        '  case "$1" in',
+        '    --copy-key) MODE="copy"; shift ;;',
+        '    --authorize-hubs) MODE="authorize"; shift ;;',
+        '    --key) LOCAL_KEY="${2:-}"; shift 2 ;;',
+        '    --porkmox) PORKMOX_HOST="${2:-}"; shift 2 ;;',
+        '    --user) SSH_USER="${2:-}"; shift 2 ;;',
+        '    -h|--help) usage; exit 0 ;;',
+        '    *) echo "Unknown option: $1" >&2; usage; exit 2 ;;',
+        "  esac",
+        "done",
+        "",
+        'echo "=== PorkMox Melodious SSH Setup ==="',
+        'if [[ ${#HUB_HOSTS[@]} -gt 0 ]]; then',
+        '  echo "Configured hubs: ${HUB_HOSTS[*]}"',
+        "else",
+        '  echo "Configured hubs: (none saved yet in PorkMox)"',
+        "fi",
+        'echo ""',
+        "",
+        'if [[ -z "$MODE" ]]; then',
+        '  echo "Choose how you want PorkMox to connect to your Melodious hubs:"',
+        '  echo "  1) Copy an existing SSH key from this Mac to the PorkMox server"',
+        '  if [[ -n "$PORKMOX_PUBKEY" ]]; then',
+        '    echo "  2) Keep this Mac\'s key private & authorize PorkMox\'s dedicated key on your hubs"',
+        "  fi",
+        '  read -r -p "Selection [1]: " choice',
+        '  if [[ "${choice:-1}" == "2" && -n "$PORKMOX_PUBKEY" ]]; then',
+        '    MODE="authorize"',
+        "  else",
+        '    MODE="copy"',
+        "  fi",
+        "fi",
+        "",
+        'if [[ -z "$LOCAL_KEY" ]]; then',
+        '  echo ""',
+        '  echo "Available SSH keys in ~/.ssh:"',
+        '  find "$HOME/.ssh" -maxdepth 1 -type f ! -name "*.pub" ! -name "known_hosts*" ! -name "config" ! -name "authorized_keys" 2>/dev/null | sort || true',
+        '  echo ""',
+        '  DEFAULT_KEY="$HOME/.ssh/harmony_owner_ed25519"',
+        '  if [[ ! -f "$DEFAULT_KEY" && -f "$HOME/.ssh/id_ed25519" ]]; then',
+        '    DEFAULT_KEY="$HOME/.ssh/id_ed25519"',
+        "  fi",
+        '  read -r -p "Path to your existing hub SSH private key [$DEFAULT_KEY]: " input_key',
+        '  LOCAL_KEY="${input_key:-$DEFAULT_KEY}"',
+        "fi",
+        'LOCAL_KEY="${LOCAL_KEY/#\\~/$HOME}"',
+        'if [[ ! -f "$LOCAL_KEY" ]]; then',
+        '  echo "Error: SSH private key not found at: $LOCAL_KEY" >&2',
+        "  exit 1",
+        "fi",
+        "",
+        'if [[ "$MODE" == "authorize" ]]; then',
+        '  if [[ -z "$PORKMOX_PUBKEY" ]]; then',
+        '    echo "Error: PorkMox has not generated a Melodious public key yet. Click \'Create SSH key\' in PorkMox first, or re-run with --copy-key." >&2',
+        "    exit 1",
+        "  fi",
+        '  if [[ ${#HUB_HOSTS[@]} -eq 0 ]]; then',
+        '    read -r -p "Enter space-separated hub IP addresses: " raw_hubs',
+        '    read -r -a HUB_HOSTS <<< "$raw_hubs"',
+        "  fi",
+        '  for hub in "${HUB_HOSTS[@]}"; do',
+        '    echo "Authorizing PorkMox key on root@$hub ..."',
+        '    ssh -i "$LOCAL_KEY" -o IdentitiesOnly=yes "root@$hub" "mkdir -p /home/root/.ssh && chmod 700 /home/root/.ssh && touch /home/root/.ssh/authorized_keys && chmod 600 /home/root/.ssh/authorized_keys && grep -qxF \'$PORKMOX_PUBKEY\' /home/root/.ssh/authorized_keys || printf \'\\n%s\\n\' \'$PORKMOX_PUBKEY\' >> /home/root/.ssh/authorized_keys"',
+        "  done",
+        '  echo "Done! Return to PorkMox -> Melodious hubs and click \'Check now\'."',
+        "  exit 0",
+        "fi",
+        "",
+        "# Mode: copy existing SSH private key from this computer to the PorkMox server",
+        'if ! ssh-keygen -y -P "" -f "$LOCAL_KEY" >/dev/null 2>&1; then',
+        '  echo ""',
+        '  echo "Note: $LOCAL_KEY is protected by a passphrase."',
+        '  echo "PorkMox runs unattended updates with BatchMode=yes, so the copy on PorkMox cannot require a passphrase."',
+        '  echo "Tip: You can either (a) use --authorize-hubs so PorkMox uses its own passphrase-less key, or"',
+        '  echo "     (b) create a passphrase-less copy just for PorkMox right now (your original key stays untouched)."',
+        '  read -r -p "Create a temporary passphrase-less copy to upload to PorkMox? [y/N]: " strip_ans',
+        '  if [[ "${strip_ans:-n}" =~ ^[Yy]$ ]]; then',
+        '    TMP_KEY="$(mktemp)"',
+        '    trap \'rm -f "$TMP_KEY"\' EXIT',
+        '    cp "$LOCAL_KEY" "$TMP_KEY"',
+        '    chmod 600 "$TMP_KEY"',
+        '    ssh-keygen -p -N "" -f "$TMP_KEY"',
+        '    LOCAL_KEY="$TMP_KEY"',
+        "  else",
+        '    echo "Aborted. Re-run with --authorize-hubs or choose an unencrypted key." >&2',
+        "    exit 1",
+        "  fi",
+        "fi",
+        "",
+        'if [[ "$PORKMOX_HOST" == "YOUR_PORKMOX_IP" || -z "$PORKMOX_HOST" ]]; then',
+        '  read -r -p "PorkMox server IP or hostname: " PORKMOX_HOST',
+        "else",
+        '  read -r -p "PorkMox server IP or hostname [$PORKMOX_HOST]: " input_host',
+        '  PORKMOX_HOST="${input_host:-$PORKMOX_HOST}"',
+        "fi",
+        'if [[ -z "$PORKMOX_HOST" ]]; then',
+        '  echo "Error: PorkMox host is required." >&2',
+        "  exit 1",
+        "fi",
+        "",
+        'echo "Installing SSH key onto ${SSH_USER}@${PORKMOX_HOST}:${PORKMOX_KEY_PATH} (mode 0600)..."',
+        'ssh "${SSH_USER}@${PORKMOX_HOST}" "umask 077 && mkdir -p \"$PORKMOX_KEY_DIR\" && cat > \"$PORKMOX_KEY_PATH\" && chmod 600 \"$PORKMOX_KEY_PATH\" && ssh-keygen -y -P \"\" -f \"$PORKMOX_KEY_PATH\" > \"${PORKMOX_KEY_PATH}.pub\" && chmod 644 \"${PORKMOX_KEY_PATH}.pub\"" < "$LOCAL_KEY"',
+        'echo "Key installed on ${PORKMOX_HOST}."',
+        "",
+        'if [[ ${#HUB_HOSTS[@]} -gt 0 ]]; then',
+        '  echo "Testing SSH from ${PORKMOX_HOST} to each hub..."',
+        '  for hub in "${HUB_HOSTS[@]}"; do',
+        '    if ssh "${SSH_USER}@${PORKMOX_HOST}" "ssh -i \"$PORKMOX_KEY_PATH\" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 root@${hub} true"; then',
+        '      echo "  [OK] ${PORKMOX_HOST} -> root@${hub}"',
+        "    else",
+        '      echo "  [WARN] ${PORKMOX_HOST} could not connect to root@${hub} with this key"',
+        "    fi",
+        "  done",
+        "fi",
+        'echo ""',
+        'echo "All set! Return to PorkMox -> Melodious hubs and click \'Check now\'."',
+        "",
+    ])
 
 
 # ------------------------------------------------------------------ versions
@@ -243,7 +461,9 @@ def summary(config_file: Path, force: bool = False) -> dict:
     with ThreadPoolExecutor(max_workers=8) as pool:
         items = list(pool.map(describe, hubs))
     return {"hubs": items, "latest": release, "release_error": release_error,
-            "public_key": public_key(config_file)}
+            "public_key": public_key(config_file),
+            "key_present": key_present(config_file),
+            "key_path": str(key_path(config_file))}
 
 
 # ---------------------------------------------------------------------- jobs
@@ -296,7 +516,7 @@ def job_log(state_dir: Path, job_id: str) -> str:
         return ""
 
 
-def start_job(config_file: Path, state_dir: Path, hub_ids, allow_in_use: bool = False) -> dict:
+def start_job(config_file: Path, state_dir: Path, hub_ids, allow_in_use: bool = False, force: bool = False) -> dict:
     hubs = {hub["id"]: hub for hub in load_hubs(config_file)}
     if (not isinstance(hub_ids, list) or not hub_ids or len(hub_ids) > MAX_HUBS
             or not all(isinstance(item, str) and item in hubs for item in hub_ids)):
@@ -304,14 +524,15 @@ def start_job(config_file: Path, state_dir: Path, hub_ids, allow_in_use: bool = 
     selected = [hubs[item] for item in dict.fromkeys(hub_ids)]
     if any(job.get("state") == "running" for job in list_jobs(state_dir)):
         raise MelodiousError("A Melodious update is already running.")
-    if not allow_in_use:
+    effective_allow_in_use = bool(allow_in_use or force)
+    if not effective_allow_in_use:
         busy = [hub["name"] for hub in selected if hub_status(hub)["in_use"]]
         if busy:
-            raise MelodiousError(f"In use right now: {', '.join(busy)}. Confirm to update anyway.")
+            raise MelodiousError(f"In use right now: {', '.join(busy)}. Use Force update or confirm to update anyway.")
     release = latest_release()
     job_id = f"mel-{datetime.now(timezone.utc):%Y%m%d%H%M%S}-{secrets.token_hex(4)}"
     job = {"id": job_id, "state": "running", "version": release["version"], "started_at": _now(),
-           "finished_at": None, "allow_in_use": bool(allow_in_use),
+           "finished_at": None, "allow_in_use": effective_allow_in_use, "force": bool(force),
            "hubs": [{**hub, "state": "waiting", "message": ""} for hub in selected]}
     meta = _job_file(state_dir, job_id, "json")
     meta.parent.mkdir(parents=True, exist_ok=True)
@@ -396,13 +617,19 @@ def _installer(script: Path, host: str, key: Path, log, *extra: str) -> tuple[in
 
 def _update_hub(hub: dict, job: dict, script: Path, key: Path, state_dir: Path, log) -> tuple[str, str]:
     target = job["version"]
+    force = bool(job.get("force"))
+    allow_in_use = bool(job.get("allow_in_use") or force)
     before = hub_status(hub)
     if not before["online"]:
         raise MelodiousError("The hub did not answer.")
-    if version_tuple(before["version"]) >= version_tuple(target):
+    if version_tuple(before["version"]) >= version_tuple(target) and not force:
         return "skipped", f"Already on {before['version']}"
-    if before["in_use"] and not job["allow_in_use"]:
+    if before["in_use"] and not allow_in_use:
         raise MelodiousError("The hub is in use, so it was left alone.")
+    if before["in_use"]:
+        log("Hub reports in use; proceeding because force/allow-in-use was requested.")
+    if version_tuple(before["version"]) >= version_tuple(target) and force:
+        log(f"Force update requested; reinstalling {target} (hub currently reports {before['version']}).")
     _backup(hub, before["version"], state_dir, log)
     log("Checking the hub. Nothing is changed yet.")
     code, output = _installer(script, hub["host"], key, log, "--preflight-only")
@@ -416,7 +643,8 @@ def _update_hub(hub: dict, job: dict, script: Path, key: Path, state_dir: Path, 
     while time.monotonic() < deadline:
         after = hub_status(hub)
         if after["version"] == target:
-            return "completed", f"{before['version']} to {target}"
+            label = f"Reinstalled {target} (forced)" if before["version"] == target else f"{before['version']} to {target}"
+            return "completed", label
         time.sleep(5)
     raise MelodiousError(f"The hub did not report {target} after the install.")
 
