@@ -149,6 +149,66 @@ with tempfile.TemporaryDirectory() as folder:
     import subprocess as _sp
     syntax_check = _sp.run(["bash", "-n"], input=script, text=True, capture_output=True)
     assert syntax_check.returncode == 0, f"bash -n failed: {syntax_check.stderr}"
+    assert '! -name ".*"' in script
+    assert "ssh-keygen -y -P '' -f '$PORKMOX_KEY_PATH'" in script
+
+    # End-to-end execution test of the generated script with stubbed ssh & ssh-keygen
+    # (ensures remote shell actually receives empty '' for -P and never fails with Too many arguments).
+    fake_bin = base / "fakebin"
+    fake_bin.mkdir()
+    fake_home = base / "fakehome"
+    (fake_home / ".ssh").mkdir(parents=True)
+    (fake_home / ".ssh" / ".DS_Store").write_text("junk")
+    local_key = fake_home / ".ssh" / "harmony_owner_ed25519"
+    local_key.write_text("PRIVATE-KEY-DATA\n")
+    local_key.chmod(0o600)
+    ssh_calls_log = base / "ssh_calls.log"
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> {str(ssh_calls_log)!r}\n"
+        "if [[ \"$1\" == root@192.168.1.156 ]]; then\n"
+        "  shift\n"
+        "  if [[ \"$1\" == umask* ]]; then\n"
+        "    bash -c \"$1\"\n"
+        "  fi\n"
+        "fi\n"
+    )
+    fake_ssh.chmod(0o755)
+    fake_keygen = fake_bin / "ssh-keygen"
+    fake_keygen.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "if [[ \"$#\" -ne 5 || \"$1\" != \"-y\" || \"$2\" != \"-P\" || \"$3\" != \"\" || \"$4\" != \"-f\" ]]; then\n"
+        "  echo \"Too many arguments or bad args: ($#) [$*]\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "[[ -f \"$5\" ]] || { echo \"Missing key file: $5\" >&2; exit 1; }\n"
+        "echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForVerification test@host'\n"
+    )
+    fake_keygen.chmod(0o755)
+    script_file = base / "porkmox-melodious-ssh-setup.sh"
+    script_file.write_text(script)
+    script_file.chmod(0o755)
+    import os as _os
+    env = dict(_os.environ, PATH=f"{fake_bin}:{_os.environ.get('PATH', '')}", HOME=str(fake_home))
+    run_res = _sp.run(
+        ["bash", str(script_file)],
+        input="1\n\n192.168.1.156\n",
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert run_res.returncode == 0, f"setup script failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+    assert ".DS_Store" not in run_res.stdout
+    assert "[OK] 192.168.1.156 -> root@127.0.0.1" in run_res.stdout
+    assert "[OK] 192.168.1.156 -> root@10.0.0.2" in run_res.stdout
+    installed_key = mel.key_path(config)
+    installed_pub = installed_key.with_suffix(".pub")
+    assert installed_key.read_text() == "PRIVATE-KEY-DATA\n"
+    assert stat.S_IMODE(installed_key.stat().st_mode) == 0o600
+    assert installed_pub.read_text().strip().startswith("ssh-ed25519 ")
 
     # Malicious Host header falls back cleanly without injecting into the script.
     bad_script = mel.build_ssh_setup_script(config, server_host="evil.com; id")
