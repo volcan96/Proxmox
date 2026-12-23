@@ -2024,6 +2024,11 @@ if not baseline_error and effective_status in ("skipped", "unsupported"):
         "code": skip_reason_code,
         "message": skip_reason_message or None,
     }
+elif not baseline_error and (skip_reason_code or skip_reason_message):
+    if skip_reason_code:
+        last_update["reason_code"] = skip_reason_code
+    if skip_reason_message:
+        last_update["message"] = skip_reason_message
 if baseline_error:
     last_update["message"] = f"{error_code}: {error_message}"
 elif result_code not in ("", "null"):

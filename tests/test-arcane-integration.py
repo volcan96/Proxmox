@@ -1023,9 +1023,10 @@ def test_phase4_agent_enrollment_and_redaction():
             install_docker=False,
             replace_existing=True,
         )
-        assert "ghcr.io/getarcaneapp/agent:latest" in artifacts["docker_compose_yaml"]
+        assert not arcane.ARCANE_AGENT_IMAGE.endswith(":latest")
+        assert arcane.ARCANE_AGENT_IMAGE in artifacts["docker_compose_yaml"]
         assert "ARCANE_AGENT: \"true\"" in artifacts["docker_compose_yaml"] or "ARCANE_AGENT: 'true'" in artifacts["docker_compose_yaml"] or "ARCANE_AGENT=true" in artifacts["docker_compose_yaml"]
-        assert "ghcr.io/getarcaneapp/agent:latest" in artifacts["docker_run_cmd"]
+        assert arcane.ARCANE_AGENT_IMAGE in artifacts["docker_run_cmd"]
         assert "umask 077" in artifacts["install_script"]
         assert "chmod 600" in artifacts["install_script"]
 
@@ -1139,7 +1140,7 @@ def test_phase4_agent_enrollment_and_redaction():
 
             assert final and final["state"] == "completed", f"Enroll job failed: {final}"
             assert final["agent_ids"] == ["agent-109"]
-            assert captured_scripts and "ghcr.io/getarcaneapp/agent:latest" in captured_scripts[0]
+            assert captured_scripts and arcane.ARCANE_AGENT_IMAGE in captured_scripts[0]
 
             # Strict secret redaction check in BOTH .log and .json files + 0600 file permissions
             log_path = jobs_dir / f"{jid}.log"

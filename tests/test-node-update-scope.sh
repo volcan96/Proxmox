@@ -31,7 +31,8 @@ exit 0
 EOF
   chmod +x "$WORK_DIR/bin/systemd-run"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK_DIR/update.sh"
-  chmod +x "$WORK_DIR/update.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK_DIR/check.sh"
+  chmod +x "$WORK_DIR/update.sh" "$WORK_DIR/check.sh"
   UU_SCOPE_CAPTURE="$WORK_DIR/systemd-run.args" UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
     PATH="$WORK_DIR/bin:$PATH" UU_UPDATE_SCOPE=host \
     "$ROOT_DIR/job-runner.sh" start "$WORK_DIR/update.sh" host >/dev/null

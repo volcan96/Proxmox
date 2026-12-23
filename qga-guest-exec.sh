@@ -48,6 +48,12 @@ QEMU_GUEST_EXEC () {
   start_timeout="${UU_QGA_GUEST_EXEC_START_TIMEOUT:-15}"
   [[ "$start_timeout" =~ ^[0-9]+$ && "$start_timeout" -gt 0 ]] || start_timeout=15
 
+  local _qga_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _qga_had_xtrace=true
+    set +x
+  fi
+
   while :; do
     # The guest-exec request itself can block before QGA returns a PID.  Keep
     # this phase bounded independently from status polling: a timeout here
@@ -64,6 +70,7 @@ QEMU_GUEST_EXEC () {
       QEMU_EXEC_OUTPUT="QEMU guest-exec start timed out after ${start_timeout}s; guest process state is unknown"
       [[ -n "$raw" ]] && QEMU_EXEC_OUTPUT+=" ($raw)"
       QEMU_EXEC_TRANSPORT_RC=124
+      [[ "$_qga_had_xtrace" == true ]] && set -x
       return 0
     fi
     if [[ $start_rc -eq 0 ]]; then
@@ -78,6 +85,7 @@ QEMU_GUEST_EXEC () {
     QEMU_EXEC_STDERR="$raw"
     QEMU_EXEC_OUTPUT="$raw"
     QEMU_EXEC_TRANSPORT_RC=$start_rc
+    [[ "$_qga_had_xtrace" == true ]] && set -x
     return 0
   done
 
@@ -108,12 +116,14 @@ raise SystemExit(1)
     QEMU_EXEC_OUTPUT="QGA guest-exec did not return a valid PID"
     [[ -n "$raw" ]] && QEMU_EXEC_OUTPUT+=" ($raw)"
     QEMU_EXEC_TRANSPORT_RC=1
+    [[ "$_qga_had_xtrace" == true ]] && set -x
     return 0
   fi
   if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
     QEMU_EXEC_ERROR_CLASS=QGA_INVALID_PID
     QEMU_EXEC_OUTPUT="QGA guest-exec did not return a valid PID"
     QEMU_EXEC_TRANSPORT_RC=1
+    [[ "$_qga_had_xtrace" == true ]] && set -x
     return 0
   fi
   QEMU_EXEC_PID="$pid"
@@ -122,11 +132,6 @@ raise SystemExit(1)
     deadline=$((SECONDS + timeout))
   else
     deadline=0
-  fi
-  local _qga_had_xtrace=false
-  if [[ $- == *x* ]]; then
-    _qga_had_xtrace=true
-    set +x
   fi
   while :; do
     if raw=$(timeout 10 qm guest exec-status "$vmid" "$pid" 2>&1); then
@@ -331,6 +336,11 @@ QEMU_GUEST_EXEC_DURABLE () {
     return 0
   fi
 
+  local _qga_durable_had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _qga_durable_had_xtrace=true
+    set +x
+  fi
   deadline=$((SECONDS + timeout))
   while :; do
     QEMU_GUEST_EXEC "$vmid" --timeout 15 -- bash -c \
@@ -368,6 +378,7 @@ QEMU_GUEST_EXEC_DURABLE () {
         QEMU_EXEC_STDERR=""
         QEMU_EXEC_OUTPUT="$final_output"
         QEMU_EXEC_EXITCODE="$final_exitcode"
+        [[ "$_qga_durable_had_xtrace" == true ]] && set -x
         return 0
       fi
     fi
@@ -379,5 +390,6 @@ QEMU_GUEST_EXEC_DURABLE () {
   QEMU_EXEC_ERROR_CLASS=QGA_TIMEOUT
   QEMU_EXEC_OUTPUT="Durable guest update job did not finish within ${timeout}s; it was not terminated"
   QEMU_EXEC_TRANSPORT_RC=1
+  [[ "$_qga_durable_had_xtrace" == true ]] && set -x
   return 0
 }

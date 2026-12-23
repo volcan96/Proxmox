@@ -34,6 +34,7 @@ declare -A PACKAGE_MUTATION_KEYS=()
 declare -A PACKAGE_MUTATION_OPERATIONS=()
 declare -A UPDATE_PENDING_BEFORE=()
 declare -A DPKG_REPAIR_CHECKED=()
+declare -A UU_TARGET_CLOCK_SKEW_WARNING=()
 
 # Variable / Function
 LOCAL_FILES="${UU_LOCAL_FILES:-/etc/ultimate-updater}"
@@ -63,10 +64,28 @@ else
   # below when an older installation has no shared runtime helper yet.
   # shellcheck disable=SC2317,SC2329
   RUN_LOCAL_COMMAND() { "$@"; }
-  RUN_PCT_COMMAND() { local target_id="$1"; shift; pct exec "$target_id" -- "$@"; }
+  RUN_PCT_COMMAND() { local target_id="$1"; shift; pct exec "$target_id" -- env LC_ALL=C LANG=C "$@"; }
   RUN_SSH_COMMAND() { local host="$1" port="$2" user="$3"; shift 3; ssh -q -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$user@$host" "$@"; }
   RUN_PROXMOX_COMMAND() { if [[ "${DEBUG:-false}" == true ]]; then "$@"; else "$@" >/dev/null 2>&1; fi; }
   RUN_PROXMOX_CAPTURE() { local rc; PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?; [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"; return "$rc"; }
+fi
+
+GUEST_CONNECTIVITY_FILE="${GUEST_CONNECTIVITY_FILE:-$LOCAL_FILES/guest-connectivity.sh}"
+if [[ ! -f "$GUEST_CONNECTIVITY_FILE" && -f "$(dirname -- "${BASH_SOURCE[0]}")/guest-connectivity.sh" ]]; then
+  GUEST_CONNECTIVITY_FILE="$(dirname -- "${BASH_SOURCE[0]}")/guest-connectivity.sh"
+fi
+if [[ -f "$GUEST_CONNECTIVITY_FILE" ]]; then
+  # shellcheck disable=SC1090,SC1091
+  . "$GUEST_CONNECTIVITY_FILE"
+fi
+
+RUN_SUMMARY_FILE_SCRIPT="${RUN_SUMMARY_FILE_SCRIPT:-$LOCAL_FILES/run-summary.sh}"
+if [[ ! -f "$RUN_SUMMARY_FILE_SCRIPT" && -f "$(dirname -- "${BASH_SOURCE[0]}")/run-summary.sh" ]]; then
+  RUN_SUMMARY_FILE_SCRIPT="$(dirname -- "${BASH_SOURCE[0]}")/run-summary.sh"
+fi
+if [[ -f "$RUN_SUMMARY_FILE_SCRIPT" ]]; then
+  # shellcheck disable=SC1090,SC1091
+  . "$RUN_SUMMARY_FILE_SCRIPT"
 fi
 
 # Older installations may not have target-runtime.sh yet.  Keep the shared
@@ -89,18 +108,105 @@ fi
 # again merely to obtain diagnostics.  Interactive runs keep native terminal
 # fds; headless runs capture and replay combined output for the job log.
 RUN_UPDATE_COMMAND() {
-  local rc
+  local rc _had_xtrace=false
+  if [[ $- == *x* ]]; then
+    _had_xtrace=true
+    set +x
+  fi
   UPDATE_STEP_OUTPUT=""
   if EFFECTIVE_HEADLESS; then
     UPDATE_STEP_OUTPUT=$("$@" 2>&1)
     rc=$?
-    [[ -n "$UPDATE_STEP_OUTPUT" ]] && printf '%s\n' "$UPDATE_STEP_OUTPUT"
+    if [[ "${UU_SUPPRESS_STEP_OUTPUT:-false}" != true && -n "$UPDATE_STEP_OUTPUT" ]]; then
+      printf '%s\n' "$UPDATE_STEP_OUTPUT"
+    fi
   else
-    "$@"
-    rc=$?
-    UPDATE_STEP_OUTPUT="The command output was streamed directly above."
+    if [[ "${UU_SUPPRESS_STEP_OUTPUT:-false}" == true ]]; then
+      UPDATE_STEP_OUTPUT=$("$@" 2>&1)
+      rc=$?
+    else
+      "$@"
+      rc=$?
+      UPDATE_STEP_OUTPUT="The command output was streamed directly above."
+    fi
   fi
+  [[ "$_had_xtrace" == true ]] && set -x
   return "$rc"
+}
+
+UPDATE_NOTE_CLOCK_SKEW_WARNING() {
+  local target_id="$1" target_label="$2"
+  local warn_msg="Guest clock appears behind repository metadata; retried apt-get update with relaxed date checks — verify NTP / systemd-timesyncd on guest"
+  echo -e "${OR:-}⚠️  ${target_label}: ${warn_msg}${CL:-}"
+  UPDATE_WARNING=true
+  UPDATE_WARNING_REAL=true
+  UU_TARGET_CLOCK_SKEW_WARNING["$target_id"]="$warn_msg"
+}
+
+# Run apt-get update once quietly; on clock-skew ("is not valid yet") suppress
+# duplicate raw E: spam, emit one actionable NTP warning, and retry with
+# relaxed date checks.  Any non-clock-skew error replays its captured output.
+RUN_APT_UPDATE_CMD_WITH_CLOCK_RECOVERY() {
+  local target_id="$1" target_label="$2"
+  shift 2
+  local -a base_cmd=() retry_cmd=()
+  local in_retry=false arg rc=0
+  for arg in "$@"; do
+    if [[ "$arg" == "--uu-clock-retry--" && "$in_retry" == false ]]; then
+      in_retry=true
+      continue
+    fi
+    if [[ "$in_retry" == true ]]; then
+      retry_cmd+=("$arg")
+    else
+      base_cmd+=("$arg")
+    fi
+  done
+  UU_SUPPRESS_STEP_OUTPUT=true RUN_UPDATE_COMMAND "${base_cmd[@]}" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    [[ -n "$UPDATE_STEP_OUTPUT" ]] && printf '%s\n' "$UPDATE_STEP_OUTPUT"
+    return 0
+  fi
+  if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* && ${#retry_cmd[@]} -gt 0 ]]; then
+    UPDATE_NOTE_CLOCK_SKEW_WARNING "$target_id" "$target_label"
+    RUN_UPDATE_COMMAND "${retry_cmd[@]}"
+    return $?
+  fi
+  [[ -n "$UPDATE_STEP_OUTPUT" ]] && printf '%s\n' "$UPDATE_STEP_OUTPUT"
+  return "$rc"
+}
+
+RUN_APT_UPDATE_QGA_WITH_CLOCK_RECOVERY() {
+  local vm_id="$1" target_label="$2" qga_base_cmd="$3" qga_retry_cmd="$4" lock_retry_cmd="${5:-}"
+  QEMU_GUEST_EXEC "$vm_id" --timeout 120 -- bash -c "$qga_base_cmd"
+  if [[ "$QEMU_EXEC_TRANSPORT_RC" -ne 0 ]]; then
+    [[ -n "$QEMU_EXEC_OUTPUT" ]] && printf '%s\n' "$QEMU_EXEC_OUTPUT"
+    return "$QEMU_EXEC_TRANSPORT_RC"
+  fi
+  if [[ "$QEMU_EXEC_EXITCODE" -eq 0 ]]; then
+    printf '%s' "$QEMU_EXEC_STDOUT"
+    if [[ -n "$QEMU_EXEC_STDERR" ]]; then
+      [[ -n "$QEMU_EXEC_STDOUT" && "${QEMU_EXEC_STDOUT: -1}" != $'\n' ]] && printf '\n'
+      printf '%s' "$QEMU_EXEC_STDERR"
+    fi
+    return 0
+  fi
+  if [[ "$QEMU_EXEC_OUTPUT" == *"is not valid yet"* ]]; then
+    UPDATE_NOTE_CLOCK_SKEW_WARNING "$vm_id" "$target_label"
+    RUN_QEMU_COMMAND "$vm_id" --timeout 120 -- bash -c "$qga_retry_cmd"
+    return $?
+  fi
+  if [[ -n "$lock_retry_cmd" && ( "$QEMU_EXEC_OUTPUT" == *"Could not get lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to acquire"* || "$QEMU_EXEC_OUTPUT" == *"is held by process"* ) ]]; then
+    sleep 10
+    RUN_QEMU_COMMAND "$vm_id" --timeout 120 -- bash -c "$lock_retry_cmd"
+    return $?
+  fi
+  printf '%s' "$QEMU_EXEC_STDOUT"
+  if [[ -n "$QEMU_EXEC_STDERR" ]]; then
+    [[ -n "$QEMU_EXEC_STDOUT" && "${QEMU_EXEC_STDOUT: -1}" != $'\n' ]] && printf '\n'
+    printf '%s' "$QEMU_EXEC_STDERR"
+  fi
+  return "$QEMU_EXEC_EXITCODE"
 }
 
 # Capture the package count before a mutating path or its post-check can
@@ -421,6 +527,34 @@ RECORD_UPDATE_RESULT() {
   fi
   UPDATE_RESULT_RECORDED=true
   UPDATE_RESULT_TARGET="$target"
+  if declare -F UU_RUN_SUMMARY_RECORD >/dev/null 2>&1; then
+    local summary_node="${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}"
+    local summary_name="${NAME:-$target}" summary_status="" summary_code="$skip_reason" summary_hint="$skip_message"
+    case "$status" in
+      success)
+        if [[ "$pending" == 0 ]]; then
+          summary_status="skipped_noop"
+          [[ -n "$summary_code" ]] || summary_code="NO_UPDATES_AVAILABLE"
+        else
+          summary_status="updated"
+        fi
+        ;;
+      completed_with_warnings)
+        summary_status="warning"
+        ;;
+      skipped|unsupported)
+        if [[ "$skip_reason" == NO_UPDATES_AVAILABLE ]]; then
+          summary_status="skipped_noop"
+        else
+          summary_status="skipped_filter"
+        fi
+        ;;
+      *)
+        summary_status="failed"
+        ;;
+    esac
+    UU_RUN_SUMMARY_RECORD "$summary_node" "$target" "$summary_name" "$summary_status" "$summary_code" "$summary_hint"
+  fi
   if [[ "$status" == success ]] && declare -F ARCANE_RUN_AFTER_GUEST_UPDATE >/dev/null 2>&1; then
     ARCANE_RUN_AFTER_GUEST_UPDATE "$target"
   fi
@@ -655,12 +789,16 @@ MARK_PACKAGE_DATA_MUTATION_COMPLETE() {
   fi
   local key="$target_id|$target_type|$target_node"
   declare -p PACKAGE_MUTATION_OPERATIONS >/dev/null 2>&1 || declare -gA PACKAGE_MUTATION_OPERATIONS=()
+  declare -p PACKAGE_MUTATION_COMPLETED >/dev/null 2>&1 || declare -gA PACKAGE_MUTATION_COMPLETED=()
   if [[ -z "$operation_id" && -n "${PACKAGE_MUTATION_OPERATIONS[$key]+set}" ]]; then
     operation_id="${PACKAGE_MUTATION_OPERATIONS[$key]}"
+  elif [[ -z "$operation_id" && -n "${PACKAGE_MUTATION_COMPLETED[$key]+set}" ]]; then
+    return 0
   fi
   declare -f STATUS_MODEL_COMPLETE_PACKAGE_MUTATION >/dev/null 2>&1 || return 1
   if STATUS_MODEL_COMPLETE_PACKAGE_MUTATION "$target_id" "$target_type" "$target_node" "$operation_id"; then
     unset 'PACKAGE_MUTATION_OPERATIONS[$key]'
+    PACKAGE_MUTATION_COMPLETED[$key]=1
     return 0
   fi
   return $?
@@ -1088,32 +1226,91 @@ UPDATE_GUEST_INTERNET_COMMAND() {
   local executable="${CHECK_URL_EXE:-ping}" url="${CHECK_URL:-}"
   local executable_q url_q
   [[ -n "$url" ]] || return 1
+  if declare -F UU_GUEST_CONNECTIVITY_BUILD_PROBE >/dev/null 2>&1; then
+    UU_GUEST_CONNECTIVITY_BUILD_PROBE "$executable" "$url"
+    return $?
+  fi
   printf -v executable_q '%q' "$executable"
   printf -v url_q '%q' "$url"
   printf '%s -q -c1 %s >/dev/null 2>&1' "$executable_q" "$url_q"
 }
 
 UPDATE_GUEST_INTERNET_PCT() {
-  local command
+  local command probe_output="" probe_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_PCT_COMMAND "$1" bash -c "$command"
+  probe_output=$(RUN_PCT_COMMAND "$1" sh -c "$command" 2>&1) || probe_rc=$?
+  if declare -F UU_GUEST_CONNECTIVITY_PARSE_RESULT >/dev/null 2>&1; then
+    UU_GUEST_CONNECTIVITY_PARSE_RESULT "$probe_output" "$probe_rc" "${CHECK_URL:-}"
+    return $?
+  fi
+  return "$probe_rc"
 }
 
 UPDATE_GUEST_INTERNET_SSH() {
-  local command
+  local command probe_output="" probe_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_SSH_COMMAND "$1" "$2" "$3" "$command"
+  probe_output=$(RUN_SSH_COMMAND "$1" "$2" "$3" "$command" 2>&1) || probe_rc=$?
+  if declare -F UU_GUEST_CONNECTIVITY_PARSE_RESULT >/dev/null 2>&1; then
+    UU_GUEST_CONNECTIVITY_PARSE_RESULT "$probe_output" "$probe_rc" "${CHECK_URL:-}"
+    return $?
+  fi
+  return "$probe_rc"
 }
 
 UPDATE_GUEST_INTERNET_QGA() {
-  local command
+  local command probe_output="" probe_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_QEMU_COMMAND "$1" -- bash -c "$command"
+  probe_output=$(RUN_QEMU_COMMAND "$1" -- sh -c "$command" 2>&1) || probe_rc=$?
+  if [[ -z "$probe_output" && -n "${QEMU_EXEC_OUTPUT:-}" ]]; then
+    probe_output="$QEMU_EXEC_OUTPUT"
+  fi
+  if declare -F UU_GUEST_CONNECTIVITY_PARSE_RESULT >/dev/null 2>&1; then
+    UU_GUEST_CONNECTIVITY_PARSE_RESULT "$probe_output" "$probe_rc" "${CHECK_URL:-}"
+    return $?
+  fi
+  return "$probe_rc"
 }
 
 UPDATE_GUEST_INTERNET_RETRY() {
   UPDATE_GUEST_INTERNET_COMMAND >/dev/null || return 1
+  if declare -F UU_GUEST_CONNECTIVITY_RESET_RESULT >/dev/null 2>&1; then
+    UU_GUEST_CONNECTIVITY_RESET_RESULT
+  fi
   UU_RETRY_READONLY_PROBE "$@"
+}
+
+UPDATE_LOG_GUEST_CONNECTIVITY_FALLBACK() {
+  local kind="$1" target_id="$2" target_name="${3:-}"
+  if [[ -n "${UU_GUEST_CONNECTIVITY_METHOD:-}" && "${UU_GUEST_CONNECTIVITY_METHOD}" != "ping" ]]; then
+    local label="$kind $target_id"
+    [[ -n "$target_name" && "$target_name" != "$target_id" ]] && label="$kind $target_id ($target_name)"
+    echo -e "${BL:-}ℹ  ${label}: ping unavailable (${UU_GUEST_CONNECTIVITY_NOTE:-ICMP blocked}); verified internet via ${UU_GUEST_CONNECTIVITY_METHOD}${CL:-}"
+  fi
+}
+
+UPDATE_HANDLE_GUEST_CONNECTIVITY_SKIP() {
+  local kind="$1" target_id="$2" target_name="${3:-}" transport="${4:-pct}"
+  local reason_code="CONNECTIVITY_FAILED" message=""
+  if declare -F UU_GUEST_CONNECTIVITY_REASON_CODE >/dev/null 2>&1; then
+    reason_code=$(UU_GUEST_CONNECTIVITY_REASON_CODE)
+  fi
+  if declare -F UU_GUEST_CONNECTIVITY_FORMAT_MESSAGE >/dev/null 2>&1; then
+    message=$(UU_GUEST_CONNECTIVITY_FORMAT_MESSAGE "$kind" "$target_id" "$target_name" "${CHECK_URL:-}")
+  else
+    message="$kind $target_id${target_name:+ ($target_name)}: skipped — internet connectivity check failed for ${CHECK_URL:-configured URL}"
+  fi
+  echo -e "${OR:-} ❌ ${message}${CL:-}\n"
+  # Record connectivity status directly once so we do not run a redundant
+  # post-update status check (and duplicate pings) for an unattempted update.
+  if declare -F STATUS_MODEL_RECORD >/dev/null 2>&1; then
+    STATUS_MODEL_RECORD "$target_id" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
+      error "$reason_code" "$message" "${HOSTNAME:-}" "${target_name:-$target_id}" || true
+  fi
+  if declare -F RECORD_UPDATE_RESULT >/dev/null 2>&1; then
+    RECORD_UPDATE_RESULT "$target_id" failed 1 "" "" "" "$reason_code" "$message" || true
+  fi
+  UU_GUEST_CONNECTIVITY_SKIPPED=true
+  UPDATE_FAILURE=true
 }
 
 ARGUMENTS () {
@@ -1301,7 +1498,7 @@ RUN_BRANCH_UPDATE () {
   CHECK_EXTERNAL_RELEASE_PIN || return $?
   cache_buster=$(date +%s)
 
-  if ! installer=$(DOWNLOAD_SHELL_FILE "https://raw.githubusercontent.com/$UU_REPO_SLUG/refs/heads/$target_branch/install.sh?uu_cache=$cache_buster"); then
+  if ! installer=$(DOWNLOAD_SHELL_FILE "https://raw.githubusercontent.com/${UU_REPO_SLUG:-volcan96/Proxmox}/refs/heads/$target_branch/install.sh?uu_cache=$cache_buster"); then
     echo -e "${RD:-}Unable to download the $target_branch installer.${CL:-}"
     return 1
   fi
@@ -1435,11 +1632,11 @@ UPDATE () {
     fi
   fi
   if [[ "${UU_NONINTERACTIVE:-false}" == true || ! -t 0 ]]; then
-    RUN_DOWNLOADED_INSTALLER "https://raw.githubusercontent.com/$UU_REPO_SLUG/refs/heads/$BRANCH/install.sh?uu_cache=$cache_buster" \
+    RUN_DOWNLOADED_INSTALLER "https://raw.githubusercontent.com/${UU_REPO_SLUG:-volcan96/Proxmox}/refs/heads/$BRANCH/install.sh?uu_cache=$cache_buster" \
       UU_TARGET_BRANCH="$BRANCH" UU_NONINTERACTIVE=true update
     return $?
   fi
-  RUN_DOWNLOADED_INSTALLER "https://raw.githubusercontent.com/$UU_REPO_SLUG/refs/heads/$BRANCH/install.sh?uu_cache=$cache_buster" \
+  RUN_DOWNLOADED_INSTALLER "https://raw.githubusercontent.com/${UU_REPO_SLUG:-volcan96/Proxmox}/refs/heads/$BRANCH/install.sh?uu_cache=$cache_buster" \
     UU_TARGET_BRANCH="$BRANCH" UU_UPGRADE_INTERACTIVE=true UU_INTERACTIVE_INSTALLER=true UU_NONINTERACTIVE=true update
   return $?
 }
@@ -1640,8 +1837,12 @@ GET_BACKUP_STORAGE () {
 
 # Snapshot/Backup
 CAPTURE_POST_UPDATE_STATUS() {
-  local target="$1" kind="$2" refresh_rc=0 artifact_dir
+  local target="$1" kind="$2" refresh_rc=0 artifact_dir retry_delay="${UU_POST_CHECK_RETRY_DELAY:-3}"
   [[ "${UU_POST_UPDATE_STATUS_CAPTURE:-true}" == false ]] && return 0
+  if [[ -n "${UU_POST_UPDATE_CHECK_DONE_TARGET:-}" && "${UU_POST_UPDATE_CHECK_DONE_TARGET}" == "$target" ]]; then
+    UU_POST_UPDATE_CHECK_DONE_TARGET=""
+    return 0
+  fi
   artifact_dir="${UU_REMOTE_WORK_DIR:-$TEMP_STATE_DIR}"
   if ! mkdir -p -- "$artifact_dir" "$TEMP_STATE_DIR"; then
     # A failed artifact directory setup is an incomplete capture.  Preserve a
@@ -1661,7 +1862,22 @@ CAPTURE_POST_UPDATE_STATUS() {
     STATUS_MODEL_DIAGNOSTICS_FILE="$artifact_dir/post-update-status.diagnostics" \
     STATUS_MODEL_PARTIAL=true UU_REMOTE_DEFER_STATUS_FINISH=false TAG_OUTPUT=false \
     UU_DEFER_NOTIFICATION=true UU_EXPLICIT_TARGET_CHECK=true \
+    UU_GUEST_PREFLIGHT_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-15}" \
+    UU_PROBE_RETRY_DELAY="$retry_delay" \
     "$CHECK_SCRIPT" "$kind" "$target" </dev/null || refresh_rc=$?
+    if [[ "$refresh_rc" -ne 0 ]]; then
+      sleep "$retry_delay"
+      refresh_rc=0
+      STATUS_MODEL_SCRIPT="$LOCAL_FILES/status-model.sh" \
+      STATUS_MODEL_FILE="$LOCAL_FILES/status.json" \
+      STATUS_MODEL_RECORD_FILE="$TEMP_STATE_DIR/post-update-status.records" \
+      STATUS_MODEL_DIAGNOSTICS_FILE="$artifact_dir/post-update-status.diagnostics" \
+      STATUS_MODEL_PARTIAL=true UU_REMOTE_DEFER_STATUS_FINISH=false TAG_OUTPUT=false \
+      UU_DEFER_NOTIFICATION=true UU_EXPLICIT_TARGET_CHECK=true \
+      UU_GUEST_PREFLIGHT_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-15}" \
+      UU_PROBE_RETRY_DELAY="$retry_delay" \
+      "$CHECK_SCRIPT" "$kind" "$target" </dev/null || refresh_rc=$?
+    fi
     if [[ "$refresh_rc" -eq 0 ]]; then
       if declare -F STATUS_MODEL_VALIDATE_TARGET_FILE >/dev/null 2>&1; then
         STATUS_MODEL_VALIDATE_TARGET_FILE "$LOCAL_FILES/status.json" "$target" || refresh_rc=$?
@@ -2314,37 +2530,89 @@ DIST_UPGRADE () {
   fi
 }
 
-# Check Updates for Welcome-Screen
+# Check Updates for Welcome-Screen (consolidated single post-update verification)
 UPDATE_CHECK () {
-  local status_target="" check_rc=0
+  local status_target="" target_kind="" check_rc=0 capture_rc=0
+  local artifact_dir="${UU_REMOTE_WORK_DIR:-${TEMP_STATE_DIR:-$LOCAL_FILES/temp}}"
+  local retry_delay="${UU_POST_CHECK_RETRY_DELAY:-3}"
+  local check_bin="${CHECK_SCRIPT:-$LOCAL_FILES/check-updates.sh}"
+  UU_POST_UPDATE_CHECK_DONE_TARGET=""
   if [[ "$CHOST" == true ]]; then
     status_target="$(HOST_UPDATE_TARGET_ID)"
+    target_kind="host"
   elif [[ "$CCONTAINER" == true ]]; then
     status_target="$CONTAINER"
+    target_kind="lxc"
   elif [[ "$CVM" == true ]]; then
     status_target="$VM"
+    target_kind="vm"
   fi
   [[ -n "$status_target" ]] || return 0
   if declare -f CAPTURE_UPDATE_PENDING_BEFORE >/dev/null 2>&1; then
     CAPTURE_UPDATE_PENDING_BEFORE "$status_target"
   fi
   if [[ "$WELCOME_SCREEN" == true ]]; then
-    echo -e "${OR:-}--- Check Status for Welcome-Screen ---${CL:-}"
-    if [[ "$CHOST" == true ]]; then
-#      ssh -q -p "$SSH_PORT" "$HOSTNAME" "\"$LOCAL_FILES/check-updates.sh\" -u chost" | tee -a "$LOCAL_FILES/check-output"
-      STATUS_MODEL_PARTIAL=true "$LOCAL_FILES/check-updates.sh" -u chost | tee -a "$LOCAL_FILES/check-output"
-      check_rc=${PIPESTATUS[0]}
-    elif [[ "$CCONTAINER" == true ]]; then
-#      ssh -q -p "$SSH_PORT" "$HOSTNAME" "\"$LOCAL_FILES/check-updates.sh\" -u ccontainer" | tee -a $LOCAL_FILES/check-output
-      STATUS_MODEL_PARTIAL=true "$LOCAL_FILES/check-updates.sh" -u ccontainer "$CONTAINER" | tee -a "$LOCAL_FILES/check-output"
-      check_rc=${PIPESTATUS[0]}
-    elif [[ "$CVM" == true ]]; then
-      STATUS_MODEL_PARTIAL=true "$LOCAL_FILES/check-updates.sh" -u cvm "$VM" | tee -a "$LOCAL_FILES/check-output"
-      check_rc=${PIPESTATUS[0]}
+    # Close any open package mutation reservation before running the single
+    # consolidated post-update check so status.json clears package_data_invalidated
+    # without needing a second check-updates.sh invocation.
+    if [[ "$target_kind" == lxc || "$target_kind" == vm ]] &&
+      declare -F MARK_PACKAGE_DATA_MUTATION_COMPLETE >/dev/null 2>&1; then
+      MARK_PACKAGE_DATA_MUTATION_COMPLETE "$status_target" "$target_kind" || true
     fi
+    echo -e "${OR:-}--- Check Status for Welcome-Screen ---${CL:-}"
+    mkdir -p -- "$artifact_dir" "${TEMP_STATE_DIR:-$LOCAL_FILES/temp}" 2>/dev/null || true
+    local -a check_env=(
+      STATUS_MODEL_SCRIPT="$LOCAL_FILES/status-model.sh"
+      STATUS_MODEL_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
+      STATUS_MODEL_RECORD_FILE="${TEMP_STATE_DIR:-$LOCAL_FILES/temp}/post-update-status.records"
+      STATUS_MODEL_DIAGNOSTICS_FILE="$artifact_dir/post-update-status.diagnostics"
+      STATUS_MODEL_PARTIAL=true
+      UU_REMOTE_DEFER_STATUS_FINISH=false
+      TAG_OUTPUT=false
+      UU_DEFER_NOTIFICATION=true
+      UU_EXPLICIT_TARGET_CHECK=true
+      UU_GUEST_PREFLIGHT_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-15}"
+      UU_PROBE_RETRY_DELAY="$retry_delay"
+    )
+    local -a check_args=()
+    if [[ "$CHOST" == true ]]; then
+      check_args=(-u chost)
+    elif [[ "$CCONTAINER" == true ]]; then
+      check_args=(-u ccontainer "$CONTAINER")
+    elif [[ "$CVM" == true ]]; then
+      check_args=(-u cvm "$VM")
+    fi
+    check_rc=0
+    env "${check_env[@]}" "$check_bin" "${check_args[@]}" </dev/null | tee -a "$LOCAL_FILES/check-output" || check_rc=${PIPESTATUS[0]}
+    if [[ "$check_rc" -ne 0 ]]; then
+      echo -e "${BL:-}ℹ  Post-update check for ${status_target} exited ${check_rc}; waiting ${retry_delay}s for restarted services to settle and retrying once…${CL:-}"
+      sleep "$retry_delay"
+      check_rc=0
+      env "${check_env[@]}" "$check_bin" "${check_args[@]}" </dev/null | tee -a "$LOCAL_FILES/check-output" || check_rc=${PIPESTATUS[0]}
+    fi
+    capture_rc="$check_rc"
+    if [[ "${UU_POST_UPDATE_STATUS_CAPTURE:-true}" != false ]]; then
+      if [[ "$capture_rc" -eq 0 ]] && declare -F STATUS_MODEL_VALIDATE_TARGET_FILE >/dev/null 2>&1; then
+        STATUS_MODEL_VALIDATE_TARGET_FILE "${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" "$status_target" || capture_rc=$?
+      fi
+      printf '%s\n' "$capture_rc" > "$artifact_dir/post-update-status.rc" 2>/dev/null || true
+    fi
+    UU_POST_UPDATE_CHECK_DONE_TARGET="$status_target"
   fi
   if [[ "$check_rc" -eq 0 ]]; then
-    if declare -f RECORD_UPDATE_RESULT >/dev/null 2>&1; then
+    local clock_skew_note="${UU_TARGET_CLOCK_SKEW_WARNING[$status_target]:-}"
+    unset 'UU_TARGET_CLOCK_SKEW_WARNING[$status_target]' 2>/dev/null || true
+    if [[ -n "$clock_skew_note" ]]; then
+      if declare -f RECORD_UPDATE_RESULT >/dev/null 2>&1; then
+        RECORD_UPDATE_RESULT "$status_target" completed_with_warnings "${UPDATE_WARNING_RC:-10}" "" "" "" \
+          CLOCK_SKEW_RECOVERED "$clock_skew_note" || return 1
+      elif declare -f STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
+        STATUS_MODEL_UPDATE_RESULT "$status_target" completed_with_warnings "${UPDATE_WARNING_RC:-10}" "" "" "" "" \
+          CLOCK_SKEW_RECOVERED "$clock_skew_note" || return 1
+      else
+        return 1
+      fi
+    elif declare -f RECORD_UPDATE_RESULT >/dev/null 2>&1; then
       RECORD_UPDATE_RESULT "$status_target" success 0 || return 1
     elif declare -f STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
       STATUS_MODEL_UPDATE_RESULT "$status_target" success 0 || return 1
@@ -2352,13 +2620,20 @@ UPDATE_CHECK () {
       return 1
     fi
   else
+    # Package and extra updates already succeeded; never downgrade a completed
+    # mutation to failed due to a read-only post-check timeout or transient error.
+    unset 'UU_TARGET_CLOCK_SKEW_WARNING[$status_target]' 2>/dev/null || true
+    local warn_msg="Update completed, but post-update status verification timed out/failed — package counts will refresh on next check"
+    echo -e "${OR:-}⚠️  ${status_target}: ${warn_msg} (post-check exit ${check_rc})${CL:-}"
+    UPDATE_WARNING=true
+    UPDATE_WARNING_REAL=true
     if declare -f RECORD_UPDATE_RESULT >/dev/null 2>&1; then
-      RECORD_UPDATE_RESULT "$status_target" failed "$check_rc" || true
+      RECORD_UPDATE_RESULT "$status_target" completed_with_warnings "${UPDATE_WARNING_RC:-10}" "" "" "" \
+        POST_CHECK_UNVERIFIED "$warn_msg" || true
     elif declare -f STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
-      STATUS_MODEL_UPDATE_RESULT "$status_target" failed "$check_rc" || true
+      STATUS_MODEL_UPDATE_RESULT "$status_target" completed_with_warnings "${UPDATE_WARNING_RC:-10}" "" "" "" "" \
+        POST_CHECK_UNVERIFIED "$warn_msg" || true
     fi
-    UPDATE_FAILURE=true
-    return "$check_rc"
   fi
   if [[ "$WELCOME_SCREEN" == true ]]; then
     echo -e "${GN:-}---          Finished check         ---${CL:-}\n"
@@ -2389,6 +2664,7 @@ try:
     skip_code = skip_reason.get("code") if isinstance(skip_reason, dict) else ""
     allowed_status = (
         status == "success"
+        or status == "completed_with_warnings"
         or (status == "skipped" and skip_code == "NO_UPDATES_AVAILABLE")
     )
     if not allowed_status:
@@ -2767,15 +3043,6 @@ UPDATE_HOST () {
       "$remote_workspace" "$remote_state_dir" "$remote_job_unit"
     printf -v operation_env 'UU_PACKAGE_MUTATION_OPERATION_ID=%q ' "$remote_operation_id"
     remote_update_env+="$operation_env"
-    ssh -q -p "$SSH_PORT" "$HOST" mkdir -p $LOCAL_FILES/temp
-    ssh -q -p "$SSH_PORT" "$HOST" "mkdir -p $(printf '%q' "$remote_workspace") $(printf '%q' "$remote_state_dir")"
-    ssh -q -p "$SSH_PORT" "$HOST" "if [[ -f $LOCAL_FILES/update.conf ]]; then cp -p $LOCAL_FILES/update.conf $LOCAL_FILES/update.conf.uu-backup; else rm -f $LOCAL_FILES/update.conf.uu-backup; fi"
-    scp "$0" "$HOST":$LOCAL_FILES/update
-    scp $LOCAL_FILES/update-extras.sh "$HOST":$LOCAL_FILES/update-extras.sh
-    scp $LOCAL_FILES/update.conf "$HOST":$LOCAL_FILES/update.conf
-    if [[ -f $LOCAL_FILES/update.conf.dist ]]; then
-      scp $LOCAL_FILES/update.conf.dist "$HOST":$LOCAL_FILES/update.conf.dist
-    fi
     apt_count_file="$LOCAL_FILES/apt-count.py"
     apt_count_shell_file="$LOCAL_FILES/apt-count.sh"
     rpm_count_file="$LOCAL_FILES/rpm-count.py"
@@ -2787,44 +3054,90 @@ UPDATE_HOST () {
     [[ -f "$package_count_file" ]] || package_count_file="$SCRIPT_DIR/package-count.sh"
     [[ -f "$product_metadata_file" ]] || product_metadata_file="$SCRIPT_DIR/product-metadata.sh"
     if [[ ! -f "$product_metadata_file" ]]; then
-      ssh -q -p "$SSH_PORT" "$HOST" "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
       echo "Could not stage product metadata for remote host $HOST" >&2
+      MARK_PACKAGE_DATA_MUTATION_COMPLETE "host:$host_node" host "$host_node" "$remote_operation_id" || true
+      UPDATE_FAILURE=true
       return 6
     fi
-    for source in "$LOCAL_FILES/check-updates.sh" "$LOCAL_FILES/status-model.sh" \
-      "$apt_count_file" "$apt_count_shell_file" "$rpm_count_file" "$package_count_file" \
-      "$product_metadata_file"; do
+    local stage_dir="" stage_tar="" remote_stage_cmd="" sync_err="" sync_rc=0
+    stage_dir=$(mktemp -d "${TMPDIR:-/tmp}/uu-remote-stage.XXXXXX") || {
+      echo "Failed to sync updater scripts to ${host_node} (${HOST}): could not create local staging directory" >&2
+      MARK_PACKAGE_DATA_MUTATION_COMPLETE "host:$host_node" host "$host_node" "$remote_operation_id" || true
+      UPDATE_FAILURE=true
+      return 6
+    }
+    stage_tar=$(mktemp "${TMPDIR:-/tmp}/uu-remote-stage.XXXXXX.tar.gz") || {
+      rm -rf -- "$stage_dir"
+      echo "Failed to sync updater scripts to ${host_node} (${HOST}): could not create local staging archive" >&2
+      MARK_PACKAGE_DATA_MUTATION_COMPLETE "host:$host_node" host "$host_node" "$remote_operation_id" || true
+      UPDATE_FAILURE=true
+      return 6
+    }
+    mkdir -p -- "$stage_dir/temp"
+    [[ -f "$0" ]] && cp -- "$0" "$stage_dir/update"
+    for source in \
+      "$LOCAL_FILES/update-extras.sh" \
+      "$LOCAL_FILES/update.conf" \
+      "$LOCAL_FILES/update.conf.dist" \
+      "$LOCAL_FILES/check-updates.sh" \
+      "$LOCAL_FILES/status-model.sh" \
+      "$apt_count_file" \
+      "$apt_count_shell_file" \
+      "$rpm_count_file" \
+      "$package_count_file" \
+      "$product_metadata_file" \
+      "$LOCAL_FILES/notification-apprise.py" \
+      "$LOCAL_FILES/check-output" \
+      "$LOCAL_FILES/tag-filter.sh" \
+      "$LOCAL_FILES/target-selection.sh" \
+      "$LOCAL_FILES/target-runtime.sh" \
+      "$LOCAL_FILES/internal-ssh.sh" \
+      "$LOCAL_FILES/cluster-target.sh" \
+      "$LOCAL_FILES/qga-guest-exec.sh" \
+      "$LOCAL_FILES/guest-connectivity.sh" \
+      "$LOCAL_FILES/run-summary.sh"; do
       [[ -f "$source" ]] || continue
-      scp "$source" "$HOST:$LOCAL_FILES/$(basename -- "$source")"
+      cp -- "$source" "$stage_dir/$(basename -- "$source")"
     done
-    if [[ -f "$LOCAL_FILES/notification-apprise.py" ]]; then
-      scp "$LOCAL_FILES/notification-apprise.py" "$HOST:$LOCAL_FILES/notification-apprise.py"
-    fi
-    if [[ -f "$LOCAL_FILES/check-output" ]]; then
-      scp "$LOCAL_FILES/check-output" "$HOST:$LOCAL_FILES/check-output"
-    fi
-    scp /etc/ultimate-updater/temp/exec_host "$HOST":/etc/ultimate-updater/temp
-    scp -r $LOCAL_FILES/VMs/ "$HOST":$LOCAL_FILES/
-    if [[ -f $LOCAL_FILES/tag-filter.sh ]]; then
-      scp $LOCAL_FILES/tag-filter.sh "$HOST":$LOCAL_FILES/tag-filter.sh
-    fi
-    if [[ -f "$LOCAL_FILES/target-selection.sh" ]]; then
-      scp "$LOCAL_FILES/target-selection.sh" "$HOST":$LOCAL_FILES/target-selection.sh
-    fi
     if [[ "$USE_INTERNAL_TARGET_SELECTION" == true && -f "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" ]]; then
-      scp "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" "$HOST":$LOCAL_FILES/target-selection.json
+      cp -- "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" "$stage_dir/target-selection.json"
     fi
-    if [[ -f "$LOCAL_FILES/target-runtime.sh" ]]; then
-      scp "$LOCAL_FILES/target-runtime.sh" "$HOST":$LOCAL_FILES/target-runtime.sh
+    if [[ -f "${TEMP_STATE_DIR:-/etc/ultimate-updater/temp}/exec_host" ]]; then
+      cp -- "${TEMP_STATE_DIR:-/etc/ultimate-updater/temp}/exec_host" "$stage_dir/temp/exec_host"
+    elif [[ -f /etc/ultimate-updater/temp/exec_host ]]; then
+      cp -- /etc/ultimate-updater/temp/exec_host "$stage_dir/temp/exec_host"
     fi
-    if [[ -f "$LOCAL_FILES/internal-ssh.sh" ]]; then
-      scp "$LOCAL_FILES/internal-ssh.sh" "$HOST":$LOCAL_FILES/internal-ssh.sh
+    if [[ -d "$LOCAL_FILES/VMs" ]]; then
+      cp -r -- "$LOCAL_FILES/VMs" "$stage_dir/VMs"
     fi
-    if [[ -f "$LOCAL_FILES/cluster-target.sh" ]]; then
-      scp "$LOCAL_FILES/cluster-target.sh" "$HOST":$LOCAL_FILES/cluster-target.sh
+    if ! tar -C "$stage_dir" -czf "$stage_tar" . 2>"$stage_dir/.tar.err"; then
+      sync_err=$(cat "$stage_dir/.tar.err" 2>/dev/null || printf 'local tar packaging failed')
+      rm -rf -- "$stage_dir" "$stage_tar"
+      echo -e "${RD:-}❌ Failed to sync updater scripts to ${host_node} (${HOST}): ${sync_err}. Check local disk space in ${TMPDIR:-/tmp}.${CL:-}" >&2
+      UPDATE_FAILURE=true
+      if declare -F UU_RUN_SUMMARY_RECORD >/dev/null 2>&1; then
+        UU_RUN_SUMMARY_RECORD "$host_node" "host:$host_node" "$host_node" failed REMOTE_SYNC_FAILED \
+          "Failed to package updater bundle for $host_node ($HOST): $sync_err"
+      fi
+      MARK_PACKAGE_DATA_MUTATION_COMPLETE "host:$host_node" host "$host_node" "$remote_operation_id" || true
+      return 6
     fi
-    if [[ -f "$LOCAL_FILES/qga-guest-exec.sh" ]]; then
-      scp "$LOCAL_FILES/qga-guest-exec.sh" "$HOST":$LOCAL_FILES/qga-guest-exec.sh
+    printf -v remote_stage_cmd \
+      'set -e; mkdir -p -- %q %q %q %q; if [[ -f %q/update.conf ]]; then cp -p -- %q/update.conf %q/update.conf.uu-backup; else rm -f -- %q/update.conf.uu-backup; fi; tar -xzf - -C %q' \
+      "$LOCAL_FILES" "$LOCAL_FILES/temp" "$remote_workspace" "$remote_state_dir" \
+      "$LOCAL_FILES" "$LOCAL_FILES" "$LOCAL_FILES" "$LOCAL_FILES" "$LOCAL_FILES"
+    sync_err=$(ssh -q -p "$SSH_PORT" "$HOST" "$remote_stage_cmd" < "$stage_tar" 2>&1) || sync_rc=$?
+    rm -rf -- "$stage_dir" "$stage_tar"
+    if [[ "$sync_rc" -ne 0 ]]; then
+      ssh -q -p "$SSH_PORT" "$HOST" "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
+      echo -e "${RD:-}❌ Failed to sync updater scripts to ${host_node} (${HOST}): ${sync_err:-ssh/tar exited $sync_rc}. Verify SSH connectivity, disk space under ${LOCAL_FILES}, and tar availability on ${host_node}.${CL:-}" >&2
+      UPDATE_FAILURE=true
+      if declare -F UU_RUN_SUMMARY_RECORD >/dev/null 2>&1; then
+        UU_RUN_SUMMARY_RECORD "$host_node" "host:$host_node" "$host_node" failed REMOTE_SYNC_FAILED \
+          "Failed to sync updater scripts to $host_node ($HOST): ${sync_err:-exit $sync_rc}"
+      fi
+      MARK_PACKAGE_DATA_MUTATION_COMPLETE "host:$host_node" host "$host_node" "$remote_operation_id" || true
+      return "$sync_rc"
     fi
   fi
   local remote_local_log="" remote_log_dir="${UU_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}"
@@ -3092,6 +3405,8 @@ CONTAINER_UPDATE_START () {
 #        sleep "$LXC_START_DELAY"
         if WAIT_FOR_BOOTUP_LXC; then
           SINGLE_TARGET_EXECUTED=true
+          UU_GUEST_CONNECTIVITY_SKIPPED=false
+          UU_POST_UPDATE_CHECK_DONE_TARGET=""
           if declare -F CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE >/dev/null 2>&1 &&
             ! CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE "$CONTAINER" lxc; then
             ERROR_CODE=96
@@ -3104,7 +3419,9 @@ CONTAINER_UPDATE_START () {
             UPDATE_CONTAINER "$CONTAINER"
           fi
           MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc || UPDATE_FAILURE=true
-          CAPTURE_POST_UPDATE_STATUS "$CONTAINER" ccontainer
+          if [[ "${UU_GUEST_CONNECTIVITY_SKIPPED:-false}" != true ]]; then
+            CAPTURE_POST_UPDATE_STATUS "$CONTAINER" ccontainer
+          fi
           CCONTAINER=""
         else
           ERROR_CODE=$?
@@ -3143,10 +3460,14 @@ CONTAINER_UPDATE_START () {
           fi
         fi
         SINGLE_TARGET_EXECUTED=true
+        UU_GUEST_CONNECTIVITY_SKIPPED=false
+        UU_POST_UPDATE_CHECK_DONE_TARGET=""
         UPDATE_CONTAINER "$CONTAINER"
         MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc || UPDATE_FAILURE=true
-        CAPTURE_POST_UPDATE_STATUS "$CONTAINER" ccontainer
-        AUTO_REBOOT_GUEST lxc "$CONTAINER" false || UPDATE_FAILURE=true
+        if [[ "${UU_GUEST_CONNECTIVITY_SKIPPED:-false}" != true ]]; then
+          CAPTURE_POST_UPDATE_STATUS "$CONTAINER" ccontainer
+          AUTO_REBOOT_GUEST lxc "$CONTAINER" false || UPDATE_FAILURE=true
+        fi
         CCONTAINER=""
       elif [[ "$STATUS" == "status: running" && "$RUNNING_CONTAINER" != true ]]; then
         echo -e "⏩${BL:-} Skipped LXC $CONTAINER because running containers are disabled${CL:-}\n\n"
@@ -3192,9 +3513,16 @@ UPDATE_CONTAINER () {
   # Check Internet connection
   if [[ "$OS" != alpine ]]; then
     if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_PCT "$CONTAINER"; then
-      echo -e "${OR:-} ❌ Internet check fail - skip this container${CL:-}\n"
-      UPDATE_FAILURE=true
-      return
+      if declare -F UPDATE_HANDLE_GUEST_CONNECTIVITY_SKIP >/dev/null 2>&1; then
+        UPDATE_HANDLE_GUEST_CONNECTIVITY_SKIP LXC "$CONTAINER" "${NAME:-}" pct
+      else
+        echo -e "${OR:-} ❌ Internet check fail - skip this container${CL:-}\n"
+        UPDATE_FAILURE=true
+      fi
+      return 0
+    fi
+    if declare -F UPDATE_LOG_GUEST_CONNECTIVITY_FALLBACK >/dev/null 2>&1; then
+      UPDATE_LOG_GUEST_CONNECTIVITY_FALLBACK LXC "$CONTAINER" "${NAME:-}"
     fi
 #  elif [[ "$OS" == alpine ]]; then
 #    if ! pct exec "$CONTAINER" -- ash -c "$CHECK_URL_EXE -q -c1 $CHECK_URL &>/dev/null"; then
@@ -3253,21 +3581,37 @@ UPDATE_CONTAINER () {
     if pct exec "$CONTAINER" -- bash -c "grep -rnw /etc/apt -e unifi >/dev/null 2>&1"; then
       UNIFI="true"
       # --allow-releaseinfo-change needed because Unifi regularly changes repository metadata between versions
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 --allow-releaseinfo-change" || {
-        if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
-          RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800 --allow-releaseinfo-change"
-        else
-          false
-        fi
-      } || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      if declare -F RUN_APT_UPDATE_CMD_WITH_CLOCK_RECOVERY >/dev/null 2>&1; then
+        RUN_APT_UPDATE_CMD_WITH_CLOCK_RECOVERY "$CONTAINER" "LXC $CONTAINER${NAME:+ ($NAME)}" \
+          pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 --allow-releaseinfo-change" \
+          --uu-clock-retry-- \
+          pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800 --allow-releaseinfo-change" ||
+          { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      else
+        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 --allow-releaseinfo-change" || {
+          if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
+            RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800 --allow-releaseinfo-change"
+          else
+            false
+          fi
+        } || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      fi
     else
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60" || {
-        if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
-          RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
-        else
-          false
-        fi
-      } || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      if declare -F RUN_APT_UPDATE_CMD_WITH_CLOCK_RECOVERY >/dev/null 2>&1; then
+        RUN_APT_UPDATE_CMD_WITH_CLOCK_RECOVERY "$CONTAINER" "LXC $CONTAINER${NAME:+ ($NAME)}" \
+          pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60" \
+          --uu-clock-retry-- \
+          pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800" ||
+          { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      else
+        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60" || {
+          if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
+            RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
+          else
+            false
+          fi
+        } || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      fi
     fi
     if [[ $ERROR_CODE != "" ]]; then return; fi
 
@@ -3533,6 +3877,8 @@ VM_UPDATE_START () {
               vm_boot_ready=false
             fi
           fi
+          UU_GUEST_CONNECTIVITY_SKIPPED=false
+          UU_POST_UPDATE_CHECK_DONE_TARGET=""
           if [[ "$vm_boot_ready" != true ]]; then
             ERROR_CODE=96
             ID=$VM
@@ -3552,7 +3898,9 @@ VM_UPDATE_START () {
             UPDATE_VM "$VM"
           fi
           MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm || UPDATE_FAILURE=true
-          CAPTURE_POST_UPDATE_STATUS "$VM" cvm
+          if [[ "${UU_GUEST_CONNECTIVITY_SKIPPED:-false}" != true ]]; then
+            CAPTURE_POST_UPDATE_STATUS "$VM" cvm
+          fi
           CVM=""
           # Stop the VM
           echo -e "⏹ ${GN:-} Shutting down VM${BL:-} $VM ${CL:-}\n\n"
@@ -3588,10 +3936,14 @@ VM_UPDATE_START () {
           fi
         fi
         SINGLE_TARGET_EXECUTED=true
+        UU_GUEST_CONNECTIVITY_SKIPPED=false
+        UU_POST_UPDATE_CHECK_DONE_TARGET=""
         UPDATE_VM "$VM"
         MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm || UPDATE_FAILURE=true
-        CAPTURE_POST_UPDATE_STATUS "$VM" cvm
-        AUTO_REBOOT_GUEST vm "$VM" false || UPDATE_FAILURE=true
+        if [[ "${UU_GUEST_CONNECTIVITY_SKIPPED:-false}" != true ]]; then
+          CAPTURE_POST_UPDATE_STATUS "$VM" cvm
+          AUTO_REBOOT_GUEST vm "$VM" false || UPDATE_FAILURE=true
+        fi
         CVM=""
       elif [[ "$STATUS" == "status: running" && "$RUNNING_VM" != true ]]; then
         echo -e "⏩${BL:-} Skipped VM $VM because running VMs are disabled${CL:-}\n\n"
@@ -3794,9 +4146,16 @@ UPDATE_VM () {
       elif [[ "${OS,,}" =~ debian|ubuntu|mint|kali|neon|devuan ]]; then
         # Check Internet connection
         if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_SSH "$IP" "$SSH_VM_PORT" "$USER"; then
-          echo -e "${OR:-} ❌ Internet check fail - skip this VM${CL:-}\n"
-          UPDATE_FAILURE=true
-          return
+          if declare -F UPDATE_HANDLE_GUEST_CONNECTIVITY_SKIP >/dev/null 2>&1; then
+            UPDATE_HANDLE_GUEST_CONNECTIVITY_SKIP VM "$VM" "${NAME:-}" ssh
+          else
+            echo -e "${OR:-} ❌ Internet check fail - skip this VM${CL:-}\n"
+            UPDATE_FAILURE=true
+          fi
+          return 0
+        fi
+        if declare -F UPDATE_LOG_GUEST_CONNECTIVITY_FALLBACK >/dev/null 2>&1; then
+          UPDATE_LOG_GUEST_CONNECTIVITY_FALLBACK VM "$VM" "${NAME:-}"
         fi
         if [[ "$USER" != root ]]; then
           UPDATE_USER="sudo "
@@ -3817,13 +4176,21 @@ UPDATE_VM () {
           fi
         fi
         echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
-        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60" || {
-          if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
-            RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
-          else
-            false
-          fi
-        } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        if declare -F RUN_APT_UPDATE_CMD_WITH_CLOCK_RECOVERY >/dev/null 2>&1; then
+          RUN_APT_UPDATE_CMD_WITH_CLOCK_RECOVERY "$VM" "VM $VM${NAME:+ ($NAME)}" \
+            ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60" \
+            --uu-clock-retry-- \
+            ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800" ||
+            { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        else
+          RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60" || {
+            if [[ "$UPDATE_STEP_OUTPUT" == *"is not valid yet"* ]]; then
+              RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
+            else
+              false
+            fi
+          } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        fi
         if [[ $ERROR_CODE != "" ]]; then return; fi
         echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
         local vm_apt_upgrade vm_ssh_cmd
@@ -3952,8 +4319,16 @@ UPDATE_VM_QEMU () {
     elif [[ ${OS,,} =~ ubuntu|mint|kali|debian|devuan ]]; then
       # Check Internet connection
       if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_QGA "$VM"; then
-        echo -e "${OR:-} ❌ Internet is not reachable - skip the update${CL:-}\n"
-        return
+        if declare -F UPDATE_HANDLE_GUEST_CONNECTIVITY_SKIP >/dev/null 2>&1; then
+          UPDATE_HANDLE_GUEST_CONNECTIVITY_SKIP VM "$VM" "${NAME:-}" qga
+        else
+          echo -e "${OR:-} ❌ Internet check fail - skip this VM${CL:-}\n"
+          UPDATE_FAILURE=true
+        fi
+        return 0
+      fi
+      if declare -F UPDATE_LOG_GUEST_CONNECTIVITY_FALLBACK >/dev/null 2>&1; then
+        UPDATE_LOG_GUEST_CONNECTIVITY_FALLBACK VM "$VM" "${NAME:-}"
       fi
       if ! DPKG_REPAIR_PREPARE "vm:$VM" "VM $VM via QEMU Guest Agent" DPKG_REPAIR_RUN_QGA "$VM"; then
         ERROR_CODE=1
@@ -3963,16 +4338,24 @@ UPDATE_VM_QEMU () {
         return
       fi
       echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
-      RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y" || {
-        if [[ "$QEMU_EXEC_OUTPUT" == *"is not valid yet"* ]]; then
-          RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
-        elif [[ "$QEMU_EXEC_OUTPUT" == *"Could not get lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to acquire"* || "$QEMU_EXEC_OUTPUT" == *"is held by process"* ]]; then
-          sleep 10
-          RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60"
-        else
-          false
-        fi
-      } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
+      if declare -F RUN_APT_UPDATE_QGA_WITH_CLOCK_RECOVERY >/dev/null 2>&1; then
+        RUN_APT_UPDATE_QGA_WITH_CLOCK_RECOVERY "$VM" "VM $VM${NAME:+ ($NAME)}" \
+          "DEBIAN_FRONTEND=noninteractive apt-get update -y" \
+          "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800" \
+          "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60" ||
+          { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
+      else
+        RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y" || {
+          if [[ "$QEMU_EXEC_OUTPUT" == *"is not valid yet"* ]]; then
+            RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60 -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800"
+          elif [[ "$QEMU_EXEC_OUTPUT" == *"Could not get lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to lock"* || "$QEMU_EXEC_OUTPUT" == *"Unable to acquire"* || "$QEMU_EXEC_OUTPUT" == *"is held by process"* ]]; then
+            sleep 10
+            RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y -o DPkg::Lock::Timeout=60"
+          else
+            false
+          fi
+        } || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
+      fi
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
       local vm_apt_upgrade vm_qga_cmd
@@ -4242,8 +4625,15 @@ if ! READ_CONFIG; then
 fi
 
 # Debug
-DEBUG=$(awk -F'"' '/^DEBUG=/ {print $2}' $CONFIG_FILE)
-if [[ "$DEBUG" == true ]]; then
+DEBUG=$(awk -F'"' '/^DEBUG=/ {print $2}' "$CONFIG_FILE")
+if [[ "$DEBUG" == true || "${UU_DEBUG_TRACE:-false}" == true ]]; then
+  if [[ -n "${UU_JOB_TRACE_FILE:-}" ]]; then
+    mkdir -p "$(dirname -- "$UU_JOB_TRACE_FILE")" 2>/dev/null || true
+    if exec {UU_XTRACE_FD}>>"$UU_JOB_TRACE_FILE" 2>/dev/null; then
+      chmod 0640 "$UU_JOB_TRACE_FILE" 2>/dev/null || true
+      export BASH_XTRACEFD="$UU_XTRACE_FD"
+    fi
+  fi
   set -x
 fi
 
@@ -4286,9 +4676,19 @@ CLEAN_LOGFILE () {
       rm -f -- "$raw_file"
       return 0
     }
-    if ! tail -n +2 -- "$LOG_FILE" > "$raw_file"; then
-      rm -f -- "$raw_file" "$clean_file"
-      return 0
+    local first_line="" stripped_first=""
+    IFS= read -r first_line < "$LOG_FILE" || true
+    stripped_first=$(printf '%s' "$first_line" | sed -r "s/\x1B\[([0-9]{1,3}(;[0-9]{1,3})*)?[mGKJH]//g; s/\x1Bc//g")
+    if [[ -z "${stripped_first//[[:space:]]/}" ]]; then
+      if ! tail -n +2 -- "$LOG_FILE" > "$raw_file"; then
+        rm -f -- "$raw_file" "$clean_file"
+        return 0
+      fi
+    else
+      if ! cp -- "$LOG_FILE" "$raw_file"; then
+        rm -f -- "$raw_file" "$clean_file"
+        return 0
+      fi
     fi
     if ! sed -r "s/\x1B\[([0-9]{1,3}(;[0-9]{1,3})*)?[mGK]//g" \
       "$raw_file" > "$clean_file"; then
@@ -4320,6 +4720,13 @@ ERROR () {
     "${CCONTAINER:-}" == true && "${ID:-}" =~ ^[0-9]+$ ]] &&
     declare -f STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
     STATUS_MODEL_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" || true
+  fi
+  if declare -F UU_RUN_SUMMARY_RECORD >/dev/null 2>&1; then
+    local err_node="${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}"
+    local err_first_line=""
+    err_first_line=$(printf '%s\n' "${ERROR_MSG:-}" | awk 'NF { print; exit }')
+    UU_RUN_SUMMARY_RECORD "$err_node" "${ID:-unknown}" "${NAME:-${ID:-unknown}}" failed \
+      "EXIT_${ERROR_CODE:-1}" "${err_first_line:-Command exited ${ERROR_CODE:-1}}"
   fi
   echo -e "$ID : $NAME" | tee -a "$ERROR_LOG_FILE" >/dev/null 2>&1
   echo -e "Error code:   $ERROR_CODE" | tee -a "$ERROR_LOG_FILE" >/dev/null 2>&1
@@ -4450,6 +4857,10 @@ EXIT () {
     exit
   # Update Finish
   elif [[ "$EXIT_CODE" == "$warning_rc" ]]; then
+    if [[ "$RICM" != true && "${UU_DEFER_RUN_SUMMARY:-false}" != true ]] &&
+      declare -F UU_RUN_SUMMARY_RENDER >/dev/null 2>&1; then
+      UU_RUN_SUMMARY_RENDER
+    fi
     if [[ "$RICM" != true && "${SELF_UPDATE_RUN:-false}" != true &&
       "${UU_DEFER_UPDATE_MAIL:-false}" != true ]] &&
       declare -f STATUS_MODEL_SEND_APPRISE_UPDATE_NOTIFICATION >/dev/null 2>&1; then
@@ -4457,12 +4868,16 @@ EXIT () {
         "${UPDATE_RUN_STARTED_AT:-}" || true
     fi
     if [[ "${UPDATE_WARNING_REAL:-false}" == true && "$RICM" != true ]]; then
-      echo -e "${OR:-}⚠ Finished with warnings; no confirmed package mutation was recorded.${CL:-}\n"
+      echo -e "${OR:-}⚠ Finished with warnings; review the summary above for target details.${CL:-}\n"
       CLEAN_LOGFILE
     elif [[ "$RICM" != true ]]; then
       echo -e "${OR:-}⏭ Update skipped; no package mutation was required.${CL:-}\n"
     fi
   elif [[ "$EXIT_CODE" == 0 ]]; then
+    if [[ "$RICM" != true && "${UU_DEFER_RUN_SUMMARY:-false}" != true ]] &&
+      declare -F UU_RUN_SUMMARY_RENDER >/dev/null 2>&1; then
+      UU_RUN_SUMMARY_RENDER
+    fi
     if [[ "$RICM" != true && "${SELF_UPDATE_RUN:-false}" != true &&
       "${UU_DEFER_UPDATE_MAIL:-false}" != true ]] &&
       declare -f STATUS_MODEL_SEND_APPRISE_UPDATE_NOTIFICATION >/dev/null 2>&1; then
@@ -4520,6 +4935,10 @@ EXIT () {
         "${UPDATE_RUN_STARTED_AT:-}" || true
     fi
     if [[ "$RICM" != true ]]; then
+      if [[ "${UU_DEFER_RUN_SUMMARY:-false}" != true ]] &&
+        declare -F UU_RUN_SUMMARY_RENDER >/dev/null 2>&1; then
+        UU_RUN_SUMMARY_RENDER
+      fi
       echo -e "${RD:-}⚠  Error during update --- Exit Code: $EXIT_CODE${CL:-}\n"
       "$LOCAL_FILES/exit/error.sh"
       CLEAN_LOGFILE

@@ -9,18 +9,40 @@ cd "$ROOT_DIR"
 export PYTHONDONTWRITEBYTECODE=1
 export UU_SOURCE_VERIFY=1
 
-python3 - web-ui/server.py <<'PY'
+python_sources=(
+  web-ui/*.py
+  apt-count.py
+  rpm-count.py
+  job-pty-bridge.py
+  notification-apprise.py
+)
+python3 - "${python_sources[@]}" <<'PY'
 from pathlib import Path
 import sys
 
-path = Path(sys.argv[1])
-compile(path.read_bytes(), str(path), "exec")
+for raw in sys.argv[1:]:
+    path = Path(raw)
+    if not path.is_file():
+        raise SystemExit(f"Required Python module missing: {path}")
+    compile(path.read_bytes(), str(path), "exec")
 PY
 
-for source in install.sh update.sh status-model.sh job-runner.sh check-updates.sh; do
-  [[ -f "$source" ]] || { printf 'Required shell entrypoint missing: %s\n' "$source" >&2; exit 1; }
+shell_sources=()
+while IFS= read -r -d '' script; do
+  shell_sources+=("${script#./}")
+done < <(find . -type f \( -name '*.sh' -o -name 'ultimate-updater' \) \
+  ! -path './.git/*' ! -path './node_modules/*' ! -path './public/*' -print0 | sort -z)
+
+[[ ${#shell_sources[@]} -gt 0 ]] || { printf 'No shell scripts discovered.\n' >&2; exit 1; }
+for source in "${shell_sources[@]}"; do
   bash -n "$source"
 done
+
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck --severity=warning "${shell_sources[@]}"
+else
+  printf 'Note: shellcheck not installed locally; skipping ShellCheck lint gate.\n' >&2
+fi
 
 python_count=0
 for test in tests/test-*.py; do
@@ -93,6 +115,10 @@ shell_tests=(
   tests/test-update-summary-pending-before.sh
   tests/test-status-writer-concurrency.sh
   tests/test-beta-session-bugfixes.sh
+  tests/test-guest-connectivity-probe.sh
+  tests/test-post-update-decouple-dedup.sh
+  tests/test-trace-locale-clockskew.sh
+  tests/test-summary-and-remote-sync.sh
 )
 
 shell_count=0

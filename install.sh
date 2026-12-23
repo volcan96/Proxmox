@@ -719,6 +719,14 @@ INSTALL () {
     cp "$TEMP_FILES"/windows-update.sh $LOCAL_FILES/windows-update.sh
     chmod 750 $LOCAL_FILES/windows-update.sh
     cp "$TEMP_FILES"/target-runtime.sh $LOCAL_FILES/target-runtime.sh
+    if [[ -f "$TEMP_FILES"/guest-connectivity.sh ]]; then
+      cp "$TEMP_FILES"/guest-connectivity.sh $LOCAL_FILES/guest-connectivity.sh
+      chmod 750 $LOCAL_FILES/guest-connectivity.sh
+    fi
+    if [[ -f "$TEMP_FILES"/run-summary.sh ]]; then
+      cp "$TEMP_FILES"/run-summary.sh $LOCAL_FILES/run-summary.sh
+      chmod 750 $LOCAL_FILES/run-summary.sh
+    fi
     cp "$TEMP_FILES"/apt-count.py $LOCAL_FILES/apt-count.py
     chmod 750 "$LOCAL_FILES"/apt-count.py
     cp "$TEMP_FILES"/apt-count.sh $LOCAL_FILES/apt-count.sh
@@ -806,6 +814,9 @@ INSTALL () {
     fi
     if [[ -f "$TEMP_FILES/web-ui/melodious_hubs.py" ]]; then
       install -m 0750 "$TEMP_FILES/web-ui/melodious_hubs.py" "$LOCAL_FILES/web-ui/melodious_hubs.py"
+    fi
+    if [[ -f "$TEMP_FILES/web-ui/integration_routes.py" ]]; then
+      install -m 0750 "$TEMP_FILES/web-ui/integration_routes.py" "$LOCAL_FILES/web-ui/integration_routes.py"
     fi
     if [[ -f "$TEMP_FILES/web-ui/pam_auth.py" ]]; then
       install -m 0640 "$TEMP_FILES/web-ui/pam_auth.py" "$LOCAL_FILES/web-ui/pam_auth.py"
@@ -973,6 +984,14 @@ UPDATE () {
       mv "$TEMP_FILES"/target-runtime.sh $LOCAL_FILES/target-runtime.sh
       chmod 750 $LOCAL_FILES/target-runtime.sh
     fi
+    if [[ -f "$TEMP_FILES"/guest-connectivity.sh ]]; then
+      mv "$TEMP_FILES"/guest-connectivity.sh $LOCAL_FILES/guest-connectivity.sh
+      chmod 750 $LOCAL_FILES/guest-connectivity.sh
+    fi
+    if [[ -f "$TEMP_FILES"/run-summary.sh ]]; then
+      mv "$TEMP_FILES"/run-summary.sh $LOCAL_FILES/run-summary.sh
+      chmod 750 $LOCAL_FILES/run-summary.sh
+    fi
     if [[ -f "$TEMP_FILES"/apt-count.py ]]; then
       mv "$TEMP_FILES"/apt-count.py $LOCAL_FILES/apt-count.py
       chmod 750 $LOCAL_FILES/apt-count.py
@@ -1082,6 +1101,9 @@ UPDATE () {
     fi
     if [[ -f "$TEMP_FILES/web-ui/melodious_hubs.py" ]]; then
       install -m 0750 "$TEMP_FILES/web-ui/melodious_hubs.py" "$LOCAL_FILES/web-ui/melodious_hubs.py"
+    fi
+    if [[ -f "$TEMP_FILES/web-ui/integration_routes.py" ]]; then
+      install -m 0750 "$TEMP_FILES/web-ui/integration_routes.py" "$LOCAL_FILES/web-ui/integration_routes.py"
     fi
     if [[ -f "$TEMP_FILES/web-ui/assets/ultimate-updater-header.png" || -f "$TEMP_FILES/web-ui/assets/ultimate-updater-icon.png" || -f "$TEMP_FILES/web-ui/assets/favicon.png" ]]; then
       mkdir -p "$LOCAL_FILES/web-ui/assets"

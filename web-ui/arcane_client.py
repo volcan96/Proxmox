@@ -55,7 +55,9 @@ SEVERITY_ORDER = ("none", "unknown", "low", "medium", "high", "critical")
 BLOCK_ON_VALUES = frozenset({"none", "critical", "high"})
 BLOCK_MODE_VALUES = frozenset({"warn", "enforce"})
 AGENT_TRANSPORT_VALUES = frozenset({"auto", "grpc", "websocket"})
-ARCANE_AGENT_IMAGE = "ghcr.io/getarcaneapp/agent:latest"
+AGENT_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{2,255}$")
+DEFAULT_ARCANE_AGENT_IMAGE = "ghcr.io/getarcaneapp/agent:v1.17.1"
+ARCANE_AGENT_IMAGE = DEFAULT_ARCANE_AGENT_IMAGE
 ARCANE_AGENT_INSTALL_DIR = "/opt/arcane-agent"
 
 PHASE_PERMISSIONS = {
@@ -254,6 +256,38 @@ def validate_arcane_url(url: str) -> str:
     return cleaned
 
 
+def validate_agent_image(image: Any) -> str:
+    """Validate an optional pinned Arcane agent container image reference.
+
+    Returns ``""`` when empty (callers fall back to ``ARCANE_AGENT_IMAGE``).
+    Requires an explicit tag (``:tag``) or digest (``@sha256:...``) and rejects
+    whitespace, control characters, or shell metacharacters.
+    """
+    if image is None:
+        return ""
+    if not isinstance(image, str):
+        raise ArcaneConfigError("ARCANE_AGENT_IMAGE must be a string.")
+    cleaned = image.strip()
+    if not cleaned:
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned):
+        raise ArcaneConfigError("ARCANE_AGENT_IMAGE contains invalid whitespace or control characters.")
+    if not AGENT_IMAGE_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ArcaneConfigError("ARCANE_AGENT_IMAGE contains disallowed characters.")
+    if "@sha256:" in cleaned:
+        repo_part, digest_part = cleaned.split("@sha256:", 1)
+        if not repo_part or not re.fullmatch(r"[0-9a-fA-F]{64}", digest_part):
+            raise ArcaneConfigError("ARCANE_AGENT_IMAGE digest must be a valid sha256 hex digest.")
+        return cleaned
+    last_seg = cleaned.rsplit("/", 1)[-1]
+    if ":" not in last_seg:
+        raise ArcaneConfigError("ARCANE_AGENT_IMAGE must include an explicit tag (e.g. :v1.17.1) or @sha256 digest.")
+    name_part, tag_part = last_seg.split(":", 1)
+    if not name_part or not tag_part or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", tag_part):
+        raise ArcaneConfigError("ARCANE_AGENT_IMAGE has an invalid image tag.")
+    return cleaned
+
+
 def resolve_arcane_base_url(url: str, port: Any = None) -> str:
     """Apply an optional explicit port override to a validated Arcane URL."""
     clean_url = validate_arcane_url(url)
@@ -344,6 +378,7 @@ def default_config() -> dict[str, Any]:
         "project_backup": False,
         "update_with_guest": False,
         "cache_ttl": int(DEFAULT_CACHE_TTL_SECONDS),
+        "agent_image": "",
         "mappings": {},
         "target_options": {},
     }
@@ -399,6 +434,8 @@ def load_config(path: Path | str = DEFAULT_ARCANE_CONFIG_FILE) -> dict[str, Any]
             except ValueError as error:
                 raise ArcaneConfigError("ARCANE_CACHE_TTL must be an integer.") from error
             cfg["cache_ttl"] = max(int(MIN_CACHE_TTL_SECONDS), min(int(MAX_CACHE_TTL_SECONDS), ttl))
+        elif key == "ARCANE_AGENT_IMAGE":
+            cfg["agent_image"] = validate_agent_image(val)
         elif key.startswith("MAP_UPDATE_WITH_GUEST."):
             tid = validate_target_id(key.split(".", 1)[1])
             cfg["target_options"].setdefault(tid, {})["update_with_guest"] = _parse_bool(val, False)
@@ -450,6 +487,8 @@ def public_config_view(cfg: dict[str, Any]) -> dict[str, Any]:
         "project_backup": bool(cfg.get("project_backup", False)),
         "update_with_guest": bool(cfg.get("update_with_guest", False)),
         "cache_ttl": int(cfg.get("cache_ttl") or DEFAULT_CACHE_TTL_SECONDS),
+        "agent_image": str(cfg.get("agent_image") or ""),
+        "effective_agent_image": str(cfg.get("agent_image") or ARCANE_AGENT_IMAGE),
         "mappings": mappings_list,
         "permissions": PHASE_PERMISSIONS,
     }
@@ -501,6 +540,8 @@ def save_config(path: Path | str, updates: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError) as error:
             raise ArcaneConfigError("Cache TTL must be a number between 30 and 60.") from error
         merged["cache_ttl"] = max(int(MIN_CACHE_TTL_SECONDS), min(int(MAX_CACHE_TTL_SECONDS), ttl))
+    if "agent_image" in updates:
+        merged["agent_image"] = validate_agent_image(str(updates["agent_image"] or ""))
 
     if "mappings" in updates:
         raw_mappings = updates["mappings"]
@@ -554,9 +595,13 @@ def save_config(path: Path | str, updates: dict[str, Any]) -> dict[str, Any]:
         f'ARCANE_PROJECT_BACKUP={"true" if merged["project_backup"] else "false"}',
         f'ARCANE_UPDATE_WITH_GUEST={"true" if merged["update_with_guest"] else "false"}',
         f'ARCANE_CACHE_TTL={int(merged["cache_ttl"])}',
+    ]
+    if merged.get("agent_image"):
+        lines.append(f'ARCANE_AGENT_IMAGE={_quote(merged["agent_image"])}')
+    lines.extend([
         "",
         "# Target-to-Arcane-agent mappings (vmid=agent-uuid)",
-    ]
+    ])
     for tid, aid in sorted(merged["mappings"].items()):
         lines.append(f"{tid}={aid}")
         opts = (merged.get("target_options") or {}).get(tid) or {}
@@ -6442,6 +6487,7 @@ def build_agent_install_artifacts(
     transport: str = "auto",
     install_docker: bool = False,
     replace_existing: bool = True,
+    agent_image: str | None = None,
 ) -> dict[str, str]:
     """Build copyable Docker Compose / docker run snippets and a safe target install script."""
     clean_url = validate_arcane_url(manager_url)
@@ -6450,11 +6496,12 @@ def build_agent_install_artifacts(
     clean_token = validate_enrollment_token(token)
     clean_transport = validate_agent_transport(transport)
     clean_name = validate_agent_name(agent_name) if str(agent_name or "").strip() else ""
+    effective_image = validate_agent_image(agent_image) or ARCANE_AGENT_IMAGE
 
     compose_lines = [
         "services:",
         "  arcane-agent:",
-        f"    image: {ARCANE_AGENT_IMAGE}",
+        f"    image: {effective_image}",
         "    container_name: arcane-agent",
         "    restart: unless-stopped",
         "    environment:",
@@ -6490,7 +6537,7 @@ def build_agent_install_artifacts(
     run_parts.extend([
         "-v", "/var/run/docker.sock:/var/run/docker.sock",
         "-v", "arcane-agent-data:/app/data",
-        ARCANE_AGENT_IMAGE,
+        effective_image,
     ])
     docker_run_cmd = " ".join(shlex.quote(part) for part in run_parts)
 
@@ -6498,7 +6545,7 @@ def build_agent_install_artifacts(
     target_compose_yaml = "\n".join([
         "services:",
         "  arcane-agent:",
-        f"    image: {ARCANE_AGENT_IMAGE}",
+        f"    image: {effective_image}",
         "    container_name: arcane-agent",
         "    restart: unless-stopped",
         "    env_file:",
@@ -6528,7 +6575,7 @@ def build_agent_install_artifacts(
     install_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 INSTALL_DIR={shlex.quote(ARCANE_AGENT_INSTALL_DIR)}
-AGENT_IMAGE={shlex.quote(ARCANE_AGENT_IMAGE)}
+AGENT_IMAGE={shlex.quote(effective_image)}
 INSTALL_DOCKER={install_flag}
 REPLACE_EXISTING={replace_flag}
 
@@ -6625,7 +6672,7 @@ echo "[Arcane Agent] Container arcane-agent is running and connecting to Arcane 
         "docker_run_cmd": docker_run_cmd,
         "install_script": install_script,
         "install_dir": ARCANE_AGENT_INSTALL_DIR,
-        "image": ARCANE_AGENT_IMAGE,
+        "image": effective_image,
     }
 
 
@@ -7728,6 +7775,7 @@ class ArcaneJobManager:
                 transport=transport,
                 install_docker=install_docker,
                 replace_existing=replace_existing,
+                agent_image=cfg.get("agent_image"),
             )
             run_fn = executor if callable(executor) else execute_target_install_script
             rc = run_fn(

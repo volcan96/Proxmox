@@ -22,3 +22,9 @@ scripts.d/000/*
 # Local backup files
 *.bak
 *.bak.*
+
+# Debug logs and AI Studio artifact dumps
+public/assets/aistudio/
+*.log
+!change.log
+

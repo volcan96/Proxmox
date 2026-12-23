@@ -122,4 +122,19 @@ provided CLI setter to change it, then restart
 `ultimate-updater-web.service`. `WEB_UI_ENABLED=false` in the same file keeps
 the installer from enabling or starting the service. See [Web UI](web-ui.md).
 
+## Arcane Docker integration
+
+Optional Arcane Manager settings are stored in the root-owned (mode `0600`)
+`/etc/ultimate-updater/arcane.conf`. Automated agent enrollment defaults to a
+pinned `ghcr.io/getarcaneapp/agent:<version>` release image rather than
+`:latest` for reproducible deployments. To override the enrolled agent image
+(for example to a newer pinned release or a private registry mirror), set
+`ARCANE_AGENT_IMAGE` in `/etc/ultimate-updater/arcane.conf` with an explicit
+tag or `@sha256:` digest:
+
+```text
+ARCANE_AGENT_IMAGE="ghcr.io/getarcaneapp/agent:v1.17.1"
+```
+
 Related: [Checks and updates](checks-and-updates.md), [Advanced operation](advanced.md).
+

@@ -147,10 +147,10 @@ other = next(item for item in payload["targets"] if item["id"] == "host:ctl")
 assert "package_mutation_operation_id" not in other, other
 PY
 
-# Worker exit code to job state: 10 (nothing to update) is a warning, not a failure.
+# Worker exit code to job state: 10 (nothing to update) is skipped, not a failure.
 run_case remote-noop remote 10
 grep -Fq 'rc=10 failure=false' "$WORK_DIR/case-remote-noop/result"
-grep -Fq 'state=completed_with_warnings' "$WORK_DIR/case-remote-noop/ssh.log"
+grep -Fq 'state=skipped' "$WORK_DIR/case-remote-noop/ssh.log"
 run_case remote-ok remote 0
 grep -Fq 'state=completed;' "$WORK_DIR/case-remote-ok/ssh.log"
 run_case remote-failed remote 1

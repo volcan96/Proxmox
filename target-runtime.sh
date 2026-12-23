@@ -17,7 +17,7 @@ UU_RETRY_READONLY_PROBE() {
   if "$probe" "$@"; then
     return 0
   fi
-  sleep 1
+  sleep "${UU_PROBE_RETRY_DELAY:-1}"
   "$probe" "$@"
 }
 
@@ -50,7 +50,7 @@ RUN_LOCAL_COMMAND() {
 RUN_PCT_COMMAND() {
   local target_id="$1"
   shift
-  timeout "${UU_CHECK_PCT_COMMAND_TIMEOUT:-120}" pct exec "$target_id" -- "$@"
+  timeout "${UU_CHECK_PCT_COMMAND_TIMEOUT:-120}" pct exec "$target_id" -- env LC_ALL=C LANG=C "$@"
 }
 
 RUN_SSH_COMMAND() {
@@ -88,6 +88,7 @@ REFRESH_APT_PACKAGE_LISTS() {
       *"is not valid yet"*)
         if [[ "$clock_retried" -eq 0 ]]; then
           clock_retried=1
+          printf '⚠️  Host/guest clock appears behind repository metadata; retrying apt-get update with relaxed date checks — verify NTP / systemd-timesyncd\n' >&2
           extra_opts=(-o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800)
           continue
         fi

@@ -214,6 +214,10 @@ remote_log_file() {
   printf '%s/%s.log' "$JOB_STATE_DIR" "$1"
 }
 
+trace_log_file() {
+  printf '%s/%s.trace.log' "$JOB_STATE_DIR" "$1"
+}
+
 write_job_progress() {
   local unit="$1" completed="${2:-0}" total="${3:-0}" label="${4:-}" file tmp percent=0
   [[ -n "$unit" ]] || return 0
@@ -1222,6 +1226,10 @@ start_job() {
 
   timestamp=$(date -u '+%Y%m%d-%H%M%S-%N')
   unit="${JOB_PREFIX}$(safe_unit_target "$target")-$timestamp-$BASHPID"
+  if configured_debug_enabled || [[ "${UU_DEBUG_TRACE:-false}" == true ]]; then
+    systemd_env+=("--setenv=UU_JOB_TRACE_FILE=$(trace_log_file "$unit")")
+    [[ "${UU_DEBUG_TRACE:-false}" == true ]] && systemd_env+=("--setenv=UU_DEBUG_TRACE=true")
+  fi
   if [[ "${UU_NONINTERACTIVE:-false}" != true && "${UU_JOB_INTERACTIVE:-false}" == true ]] && ! configured_headless_enabled; then
     [[ -x "$PTY_BRIDGE" ]] || { printf 'Interactive job bridge is not available: %s\n' "$PTY_BRIDGE" >&2; return 1; }
     interactive=true
@@ -1427,6 +1435,10 @@ start_global_job() {
   fi
   timestamp=$(date -u '+%Y%m%d-%H%M%S-%N')
   unit="${JOB_PREFIX}all-systems-$timestamp-$BASHPID"
+  if configured_debug_enabled || [[ "${UU_DEBUG_TRACE:-false}" == true ]]; then
+    systemd_env+=("--setenv=UU_JOB_TRACE_FILE=$(trace_log_file "$unit")")
+    [[ "${UU_DEBUG_TRACE:-false}" == true ]] && systemd_env+=("--setenv=UU_DEBUG_TRACE=true")
+  fi
   if [[ "${UU_EXTERNAL_LIFECYCLE_TRACE:-false}" == true ]]; then
     systemd_env+=("--setenv=UU_EXTERNAL_LIFECYCLE_TRACE=true" \
       "--setenv=UU_EXTERNAL_LIFECYCLE_TRACE_FILE=$JOB_STATE_DIR/$unit.external-lifecycle-trace.jsonl")
@@ -1560,7 +1572,12 @@ run_job() {
     write_state "$unit" "$target" failed "$started" "$(now)" 75 "target update already locked"
     return 75
   fi
-  export UU_JOB_PROGRESS_FILE="$(progress_file "$unit")"
+  UU_JOB_PROGRESS_FILE=$(progress_file "$unit")
+  export UU_JOB_PROGRESS_FILE
+  if [[ -z "${UU_JOB_TRACE_FILE:-}" ]] && { configured_debug_enabled || [[ "${UU_DEBUG_TRACE:-false}" == true ]]; }; then
+    UU_JOB_TRACE_FILE=$(trace_log_file "$unit")
+    export UU_JOB_TRACE_FILE
+  fi
   write_job_progress "$unit" 5 100 "Updating $target…"
   if [[ "${UU_JOB_INTERACTIVE:-false}" == true ]]; then
     UU_DEFER_UPDATE_MAIL=true "$update_script" "$target"
@@ -1761,7 +1778,12 @@ run_global_job() {
     fi
   fi
   export UU_JOB_UNIT="$unit"
-  export UU_JOB_PROGRESS_FILE="$(progress_file "$unit")"
+  UU_JOB_PROGRESS_FILE=$(progress_file "$unit")
+  export UU_JOB_PROGRESS_FILE
+  if [[ -z "${UU_JOB_TRACE_FILE:-}" ]] && { configured_debug_enabled || [[ "${UU_DEBUG_TRACE:-false}" == true ]]; }; then
+    UU_JOB_TRACE_FILE=$(trace_log_file "$unit")
+    export UU_JOB_TRACE_FILE
+  fi
   write_job_progress "$unit" 2 100 "Starting cluster update…"
   UU_DEFER_UPDATE_MAIL=true "$update_script"
   exit_code=$?
@@ -1926,6 +1948,10 @@ start_check_job() {
   [[ "${UU_WINDOWS_HISTORY_ONLY:-false}" == true ]] && systemd_env+=("--setenv=UU_WINDOWS_HISTORY_ONLY=true")
   [[ -n "${UU_TARGET_SELECTION_FILE:-}" ]] && systemd_env+=("--setenv=UU_TARGET_SELECTION_FILE=$UU_TARGET_SELECTION_FILE")
   [[ "${UU_REMOTE_TRACE:-false}" == true ]] && systemd_env+=("--setenv=UU_REMOTE_TRACE=true")
+  if configured_debug_enabled || [[ "${UU_DEBUG_TRACE:-false}" == true ]]; then
+    systemd_env+=("--setenv=UU_JOB_TRACE_FILE=$(trace_log_file "$unit")")
+    [[ "${UU_DEBUG_TRACE:-false}" == true ]] && systemd_env+=("--setenv=UU_DEBUG_TRACE=true")
+  fi
   if [[ "$mode" == target || "$mode" == node ]]; then
     systemd_env+=("--setenv=UU_SINGLE_TARGET=true" \
       "--setenv=UU_SINGLE_TARGET_ID=$target" \
@@ -2049,7 +2075,8 @@ start_reboot_job() {
 }
 
 clear_reboot_required_status() {
-  local target="$1" kind="$2" local_target="${3:-false}" status_target="$target"
+  local target="$1" kind="$2" local_target="${3:-false}"
+  local status_target="$target"
   if [[ "$kind" == host ]]; then
     if [[ "$local_target" == true || "$target" == local-host ]]; then
       status_target="host:$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf '%s' "$target")"
@@ -2611,7 +2638,12 @@ run_check_job() {
     UU_JOB_TYPE=check write_state "$unit" "$target" failed "$started" "$(now)" 75 "target already locked"
     return 75
   fi
-  export UU_JOB_PROGRESS_FILE="$(progress_file "$unit")"
+  UU_JOB_PROGRESS_FILE=$(progress_file "$unit")
+  export UU_JOB_PROGRESS_FILE
+  if [[ -z "${UU_JOB_TRACE_FILE:-}" ]] && { configured_debug_enabled || [[ "${UU_DEBUG_TRACE:-false}" == true ]]; }; then
+    UU_JOB_TRACE_FILE=$(trace_log_file "$unit")
+    export UU_JOB_TRACE_FILE
+  fi
   case "$mode" in
     target)
       write_job_progress "$unit" 15 100 "Checking $target…"

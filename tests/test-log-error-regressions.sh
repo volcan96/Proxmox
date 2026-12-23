@@ -171,7 +171,9 @@ awk '
 
 (
   source "$WORK_DIR/reservations.sh"
+  # shellcheck disable=SC2034 # read by sourced CLEAR_PACKAGE_MUTATION_RESERVATIONS
   declare -a PACKAGE_MUTATION_TARGETS=('100|lxc|node1' '104|lxc|node1')
+  # shellcheck disable=SC2034 # read by sourced CLEAR_PACKAGE_MUTATION_RESERVATIONS
   declare -A PACKAGE_MUTATION_OPERATIONS=(['104|lxc|node1']='op-104')
   COMPLETED_LOG="$WORK_DIR/completed.log"
   : > "$COMPLETED_LOG"
@@ -220,14 +222,8 @@ awk '
   # Mocked LXC 100 dist-upgrade: 1st dist-upgrade fails 404, cache-busting update + 2nd dist-upgrade succeeds
   TEMP_STATE_DIR="$WORK_DIR/state"
   mkdir -p "$TEMP_STATE_DIR"
-  CHECK_DIST=false
-  HEADLESS=true
-  IN_HEADLESS_MODE=true
-  INCLUDE_PHASED_UPDATES=false
-  DPKG_OPTIONS_STRING="-o Dpkg::Options::=--force-confdef"
-  ERROR_CODE=""
-  OS="ubuntu"
-  UNIFI=""
+  export CHECK_DIST=false HEADLESS=true IN_HEADLESS_MODE=true INCLUDE_PHASED_UPDATES=false
+  export DPKG_OPTIONS_STRING="-o Dpkg::Options::=--force-confdef" ERROR_CODE="" OS="ubuntu" UNIFI=""
   DIST_COUNT_FILE="$WORK_DIR/dist-attempts"
   printf '0\n' > "$DIST_COUNT_FILE"
   PCT_LOG="$WORK_DIR/pct-stale.log"
@@ -251,6 +247,7 @@ awk '
   ERROR() { printf 'UNEXPECTED_ERROR:%s:%s\n' "$ERROR_CODE" "$ERROR_MSG" >> "$PCT_LOG"; }
   RUN_UPDATE_COMMAND() {
     local rc=0
+    # shellcheck disable=SC2034 # inspected by sourced UPDATE_CONTAINER stale-fetch check
     UPDATE_STEP_OUTPUT=$("$@" 2>&1) || rc=$?
     return "$rc"
   }

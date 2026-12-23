@@ -28,7 +28,7 @@ else
   # below when an older installation has no shared runtime helper yet.
   # shellcheck disable=SC2317,SC2329
   RUN_LOCAL_COMMAND() { "$@"; }
-  RUN_PCT_COMMAND() { local target_id="$1"; shift; timeout "${UU_CHECK_PCT_COMMAND_TIMEOUT:-120}" pct exec "$target_id" -- "$@"; }
+  RUN_PCT_COMMAND() { local target_id="$1"; shift; timeout "${UU_CHECK_PCT_COMMAND_TIMEOUT:-120}" pct exec "$target_id" -- env LC_ALL=C LANG=C "$@"; }
   # Checks must fail fast for offline fixtures.  The update/dispatch runtime
   # keeps its separate, longer SSH and pct-exec timeouts in target-runtime.sh.
   # shellcheck disable=SC2317,SC2329
@@ -56,6 +56,7 @@ else
         *"is not valid yet"*)
           if [[ "$clock_retried" -eq 0 ]]; then
             clock_retried=1
+            printf '⚠️  Host/guest clock appears behind repository metadata; retrying apt-get update with relaxed date checks — verify NTP / systemd-timesyncd\n' >&2
             extra_opts=(-o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false -o Acquire::Max-FutureTime=604800)
             continue
           fi
@@ -639,6 +640,15 @@ READ_WRITE_CONFIG () {
   fi
 }
 
+GUEST_CONNECTIVITY_FILE="${GUEST_CONNECTIVITY_FILE:-$LOCAL_FILES/guest-connectivity.sh}"
+if [[ ! -f "$GUEST_CONNECTIVITY_FILE" && -f "$(dirname -- "${BASH_SOURCE[0]}")/guest-connectivity.sh" ]]; then
+  GUEST_CONNECTIVITY_FILE="$(dirname -- "${BASH_SOURCE[0]}")/guest-connectivity.sh"
+fi
+if [[ -f "$GUEST_CONNECTIVITY_FILE" ]]; then
+  # shellcheck disable=SC1090,SC1091
+  . "$GUEST_CONNECTIVITY_FILE"
+fi
+
 # Initial inventory must avoid invoking a package manager in a guest that has
 # no network access.  Keep this preflight inside the guest transport and only
 # use it for the read-only onboarding mode; normal checks retain their
@@ -647,6 +657,10 @@ GUEST_INTERNET_PREFLIGHT_COMMAND() {
   local executable="${EXE_FOR_INTERNET_CHECK:-ping}" url="${CHECK_URL:-}"
   local executable_q url_q
   [[ -n "$url" ]] || return 1
+  if declare -F UU_GUEST_CONNECTIVITY_BUILD_PROBE >/dev/null 2>&1; then
+    UU_GUEST_CONNECTIVITY_BUILD_PROBE "$executable" "$url"
+    return $?
+  fi
   printf -v executable_q '%q' "$executable"
   printf -v url_q '%q' "$url"
   # Keep the guest probe alive while pct tears down its PTY.  BusyBox ash may
@@ -657,25 +671,69 @@ GUEST_INTERNET_PREFLIGHT_COMMAND() {
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
 GUEST_INTERNET_PREFLIGHT_PCT() {
-  local command
+  local command probe_output="" probe_rc=0 probe_tmp=""
+  local preflight_timeout="${UU_GUEST_PREFLIGHT_TIMEOUT:-15}"
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
-  UU_CHECK_PCT_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
-    RUN_PCT_COMMAND "$1" sh -c "$command"
+  probe_tmp=$(mktemp) || probe_tmp=""
+  if [[ -n "$probe_tmp" ]]; then
+    UU_CHECK_PCT_COMMAND_TIMEOUT="$preflight_timeout" \
+      RUN_PCT_COMMAND "$1" sh -c "$command" >"$probe_tmp" 2>&1 || probe_rc=$?
+    probe_output=$(cat "$probe_tmp" 2>/dev/null || true)
+    rm -f -- "$probe_tmp"
+  else
+    UU_CHECK_PCT_COMMAND_TIMEOUT="$preflight_timeout" \
+      RUN_PCT_COMMAND "$1" sh -c "$command" || probe_rc=$?
+  fi
+  if declare -F UU_GUEST_CONNECTIVITY_PARSE_RESULT >/dev/null 2>&1; then
+    if UU_GUEST_CONNECTIVITY_PARSE_RESULT "$probe_output" "$probe_rc" "${CHECK_URL:-}"; then
+      return 0
+    fi
+    [[ "$probe_rc" -ne 0 ]] && return "$probe_rc"
+    return 1
+  fi
+  return "$probe_rc"
 }
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
 GUEST_INTERNET_PREFLIGHT_SSH() {
-  local command
+  local command probe_output="" probe_rc=0 probe_tmp=""
+  local preflight_timeout="${UU_GUEST_PREFLIGHT_TIMEOUT:-15}"
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
-  UU_CHECK_SSH_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
-    RUN_SSH_COMMAND "$1" "$2" "$3" "$command"
+  probe_tmp=$(mktemp) || probe_tmp=""
+  if [[ -n "$probe_tmp" ]]; then
+    UU_CHECK_SSH_COMMAND_TIMEOUT="$preflight_timeout" \
+      RUN_SSH_COMMAND "$1" "$2" "$3" "$command" >"$probe_tmp" 2>&1 || probe_rc=$?
+    probe_output=$(cat "$probe_tmp" 2>/dev/null || true)
+    rm -f -- "$probe_tmp"
+  else
+    UU_CHECK_SSH_COMMAND_TIMEOUT="$preflight_timeout" \
+      RUN_SSH_COMMAND "$1" "$2" "$3" "$command" || probe_rc=$?
+  fi
+  if declare -F UU_GUEST_CONNECTIVITY_PARSE_RESULT >/dev/null 2>&1; then
+    if UU_GUEST_CONNECTIVITY_PARSE_RESULT "$probe_output" "$probe_rc" "${CHECK_URL:-}"; then
+      return 0
+    fi
+    [[ "$probe_rc" -ne 0 ]] && return "$probe_rc"
+    return 1
+  fi
+  return "$probe_rc"
 }
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
 GUEST_INTERNET_PREFLIGHT_QGA() {
-  local command
+  local command probe_rc=0
+  local preflight_timeout="${UU_GUEST_PREFLIGHT_TIMEOUT:-15}"
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
-  QEMU_GUEST_EXEC_READONLY "$1" --timeout "${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" -- bash -c "$command"
+  QEMU_GUEST_EXEC_READONLY "$1" --timeout "$preflight_timeout" -- sh -c "$command"
+  if [[ "$QEMU_EXEC_TRANSPORT_RC" -ne 0 ]]; then
+    probe_rc="$QEMU_EXEC_TRANSPORT_RC"
+  else
+    probe_rc="${QEMU_EXEC_EXITCODE:-1}"
+  fi
+  if declare -F UU_GUEST_CONNECTIVITY_PARSE_RESULT >/dev/null 2>&1; then
+    UU_GUEST_CONNECTIVITY_PARSE_RESULT "${QEMU_EXEC_OUTPUT:-}" "$probe_rc" "${CHECK_URL:-}"
+    return $?
+  fi
   [[ "$QEMU_EXEC_TRANSPORT_RC" -eq 0 && "$QEMU_EXEC_EXITCODE" -eq 0 ]]
 }
 
@@ -692,6 +750,9 @@ GUEST_INTERNET_PREFLIGHT_RETRY() {
   # Missing/invalid local connectivity configuration is not transient and
   # must not cause a second guest contact attempt.
   GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null || return 1
+  if declare -F UU_GUEST_CONNECTIVITY_RESET_RESULT >/dev/null 2>&1; then
+    UU_GUEST_CONNECTIVITY_RESET_RESULT
+  fi
   UU_RETRY_READONLY_PROBE "$probe" "$@"
 }
 
@@ -1085,9 +1146,9 @@ HOST_CHECK_START () {
       REMOTE_TRACE "host=$host_id step=host_local_or_remote mode=local"
       [[ "$host_selected" == true ]] || export UU_INTERNAL_SKIP_HOST_TARGET=true
       if [[ "$host_selected" == true ]]; then
-        UU_JOB_PROGRESS_LABEL "Checking host $host_node…"
+        if declare -F UU_JOB_PROGRESS_LABEL >/dev/null 2>&1; then UU_JOB_PROGRESS_LABEL "Checking host $host_node…"; fi
         CHECK_HOST_ITSELF
-        UU_JOB_PROGRESS_STEP 1 "Checked host $host_node"
+        if declare -F UU_JOB_PROGRESS_STEP >/dev/null 2>&1; then UU_JOB_PROGRESS_STEP 1 "Checked host $host_node"; fi
       fi
       if [[ "$host_only_scope" != true && "$WITH_LXC" == true ]]; then CONTAINER_CHECK_START; fi
       if [[ "$host_only_scope" != true && "$WITH_VM" == true ]]; then VM_CHECK_START; fi
@@ -1103,7 +1164,7 @@ HOST_CHECK_START () {
       [[ "$host_selected" == true ]] || export UU_INTERNAL_SKIP_HOST_TARGET=true
       [[ "$host_only_scope" == true ]] && export UU_INTERNAL_SKIP_GUEST_TARGETS=true
       REMOTE_TRACE "host=$host_id step=check_host_call"
-      UU_JOB_PROGRESS_LABEL "Checking node $host_node…"
+      if declare -F UU_JOB_PROGRESS_LABEL >/dev/null 2>&1; then UU_JOB_PROGRESS_LABEL "Checking node $host_node…"; fi
       if ! CHECK_HOST "$HOST"; then
         CHECK_FAILURE=1
       fi
@@ -1202,6 +1263,11 @@ CHECK_HOST () {
       return 1
     fi
     remote_runtime_env=" TARGET_RUNTIME_FILE='$remote_check_dir/target-runtime.sh' APT_COUNT_SCRIPT='$remote_apt_count' APT_COUNT_SHELL_SCRIPT='$remote_apt_count_shell' RPM_COUNT_SCRIPT='$remote_rpm_count'"
+    if [[ -f "$GUEST_CONNECTIVITY_FILE" ]]; then
+      if CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$GUEST_CONNECTIVITY_FILE" "$HOST:$remote_check_dir/guest-connectivity.sh" >/dev/null 2>&1; then
+        remote_runtime_env+=" GUEST_CONNECTIVITY_FILE='$remote_check_dir/guest-connectivity.sh'"
+      fi
+    fi
   fi
   remote_status_env=" LOCAL_FILES='$remote_check_dir' CONFIG_FILE='$remote_check_dir/update.conf' CLUSTER_TARGET_FILE='$remote_cluster_target' TAG_OUTPUT=false"
   if [[ -f "$STATUS_MODEL_SCRIPT" ]]; then
@@ -1607,12 +1673,12 @@ CONTAINER_CHECK_START () {
         resolved_guest_name=$(cluster_target_guest_name "$CONTAINER" 2>/dev/null || true)
         [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
       fi
-      UU_JOB_PROGRESS_LABEL "Checking LXC $CONTAINER ($STATUS_MODEL_GUEST_NAME)…"
+      if declare -F UU_JOB_PROGRESS_LABEL >/dev/null 2>&1; then UU_JOB_PROGRESS_LABEL "Checking LXC $CONTAINER ($STATUS_MODEL_GUEST_NAME)…"; fi
       if ! STATUS=$(timeout 10 pct status "$CONTAINER" 2>/dev/null); then
         echo -e "${RD}Could not read state for LXC $CONTAINER; recording an unavailable check${CL}"
         STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" error PROXMOX_STATUS_UNAVAILABLE \
           "Could not read state for LXC $CONTAINER" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
-        UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"
+        if declare -F UU_JOB_PROGRESS_STEP >/dev/null 2>&1; then UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"; fi
         continue
       fi
       if [[ "$STATUS" == "status: stopped" && "${INITIAL_INVENTORY:-false}" == true ]]; then
@@ -1621,7 +1687,7 @@ CONTAINER_CHECK_START () {
         if [[ "$STOPPED" != true ]]; then
           STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked STOPPED_READ_ONLY \
             "LXC $CONTAINER is stopped; configured check does not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
-          UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"
+          if declare -F UU_JOB_PROGRESS_STEP >/dev/null 2>&1; then UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"; fi
           continue
         fi
         # Start the container
@@ -1666,7 +1732,7 @@ CONTAINER_CHECK_START () {
         STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" error CHECK_STATE \
           "Unsupported LXC state for $CONTAINER: $STATUS" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       fi
-      UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"
+      if declare -F UU_JOB_PROGRESS_STEP >/dev/null 2>&1; then UU_JOB_PROGRESS_STEP 1 "Checked LXC $CONTAINER"; fi
     fi
   done
   rm -rf $LOCAL_FILES/temp/temp
@@ -1684,6 +1750,14 @@ GUEST_CONNECTIVITY_FAILURE() {
   local kind="$1" target="$2"
   local message="${3:-Internet connectivity check failed for $kind $target}"
   local transport="${4:-pct}"
+  local reason_code="CONNECTIVITY_FAILED"
+  if declare -F UU_GUEST_CONNECTIVITY_REASON_CODE >/dev/null 2>&1 && [[ -n "${UU_GUEST_CONNECTIVITY_CODE:-}" ]]; then
+    reason_code=$(UU_GUEST_CONNECTIVITY_REASON_CODE)
+  fi
+  if declare -F UU_GUEST_CONNECTIVITY_FORMAT_MESSAGE >/dev/null 2>&1 && [[ -n "${UU_GUEST_CONNECTIVITY_REASON:-}" ]]; then
+    message=$(UU_GUEST_CONNECTIVITY_FORMAT_MESSAGE "$kind" "$target" "${STATUS_MODEL_GUEST_NAME:-${NAME:-}}" "${CHECK_URL:-}")
+  fi
+  echo -e "${OR:-} ❌ ${message}${CL:-}"
   if [[ "${INITIAL_INVENTORY:-false}" == true ]]; then
     STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
       not_checked NETWORK_UNAVAILABLE "$message; package check skipped" \
@@ -1691,7 +1765,7 @@ GUEST_CONNECTIVITY_FAILURE() {
     return 0
   fi
   STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
-    error CONNECTIVITY_FAILED "$message; package check skipped" \
+    error "$reason_code" "$message; package check skipped" \
     "${STATUS_MODEL_NODE:-$HOSTNAME}" "${STATUS_MODEL_GUEST_NAME:-}"
   CHECK_FAILURE=1
   return 1
@@ -1997,7 +2071,7 @@ VM_CHECK_START () {
       continue
     fi
     # Check if a read-only guest transport is available.
-    UU_JOB_PROGRESS_LABEL "Checking VM $VM ($STATUS_MODEL_GUEST_NAME)…"
+    if declare -F UU_JOB_PROGRESS_LABEL >/dev/null 2>&1; then UU_JOB_PROGRESS_LABEL "Checking VM $VM ($STATUS_MODEL_GUEST_NAME)…"; fi
     if QGA_CONFIG_ENABLED "$VM" ||
       [[ -f $LOCAL_FILES/VMs/"$VM" ]] || [[ "$vm_has_internal_ssh" == true ]]; then
       PRE_OS=$(qm config "$VM" | grep 'ostype:' | sed 's/ostype:\s*//')
@@ -2009,7 +2083,7 @@ VM_CHECK_START () {
       if ! STATUS=$(timeout 10 qm status "$VM" 2>/dev/null); then
         STATUS_MODEL_RECORD "$VM" vm none false "" "" "null" "null" error PROXMOX_STATUS_UNAVAILABLE \
           "Could not read state for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
-        UU_JOB_PROGRESS_STEP 1 "Checked VM $VM"
+        if declare -F UU_JOB_PROGRESS_STEP >/dev/null 2>&1; then UU_JOB_PROGRESS_STEP 1 "Checked VM $VM"; fi
         continue
       fi
       if [[ "$STATUS" == "status: stopped" ]]; then
@@ -2037,7 +2111,7 @@ VM_CHECK_START () {
         fi
       fi
     fi
-    UU_JOB_PROGRESS_STEP 1 "Checked VM $VM"
+    if declare -F UU_JOB_PROGRESS_STEP >/dev/null 2>&1; then UU_JOB_PROGRESS_STEP 1 "Checked VM $VM"; fi
   done
 }
 
@@ -3101,8 +3175,15 @@ trap EXIT EXIT
 # Run
 
 # Debug
-DEBUG=$(awk -F'"' '/^DEBUG=/ {print $2}' $CONFIG_FILE)
-if [[ "$DEBUG" == true ]]; then
+DEBUG=$(awk -F'"' '/^DEBUG=/ {print $2}' "$CONFIG_FILE")
+if [[ "$DEBUG" == true || "${UU_DEBUG_TRACE:-false}" == true ]]; then
+  if [[ -n "${UU_JOB_TRACE_FILE:-}" ]]; then
+    mkdir -p "$(dirname -- "$UU_JOB_TRACE_FILE")" 2>/dev/null || true
+    if exec {UU_XTRACE_FD}>>"$UU_JOB_TRACE_FILE" 2>/dev/null; then
+      chmod 0640 "$UU_JOB_TRACE_FILE" 2>/dev/null || true
+      export BASH_XTRACEFD="$UU_XTRACE_FD"
+    fi
+  fi
   set -x
 fi
 

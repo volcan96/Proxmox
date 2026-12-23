@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Small standard-library web UI for status and session-independent actions."""
+"""Standard-library HTTP/HTTPS Web UI and REST API server for Ultimate Updater (PorkMox).
+
+Coordinates Proxmox cluster inventory, update/check job orchestration, API
+tokens, PAM/local authentication, and optional integrations via sibling modules
+(``pam_auth.py``, ``api_tokens.py``, ``arcane_client.py``, ``melodious_hubs.py``,
+and ``integration_routes.py``).
+"""
 
 import argparse
 import base64
@@ -34,6 +40,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, unquote, urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
 
 
+WEB_SERVER_LOGGER = logging.getLogger("ultimate-updater-web.server")
 PROXMOX_AUTH_LOGGER = logging.getLogger("ultimate-updater-web.proxmox-auth")
 
 
@@ -45,6 +52,53 @@ def log_proxmox_auth_diagnostic(operation, classification, **metadata):
         if value is not None:
             fields.append(f"{key}={value}")
     PROXMOX_AUTH_LOGGER.warning("Proxmox authentication diagnostic: %s", " ".join(fields))
+
+
+def _load_sibling_module(module_name, filename, *, required=True, base_dir=None):
+    """Safely load a sibling Python module via importlib with clear diagnostics.
+
+    Guards against ``spec_from_file_location`` returning ``None`` or lacking a
+    loader, missing files, permission errors, and syntax/import errors.
+    """
+    module_dir = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent
+    module_path = module_dir / filename
+    if not module_path.is_file():
+        message = (
+            f"Failed to load Web UI sibling module '{filename}': file not found at {module_path}. "
+            f"Next step: restore {module_path} or re-run install.sh, then restart ultimate-updater-web.service."
+        )
+        if required:
+            WEB_SERVER_LOGGER.error("%s", message)
+            raise RuntimeError(message)
+        WEB_SERVER_LOGGER.warning("%s (optional integration will be unavailable)", message)
+        return None
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        message = (
+            f"Failed to load Web UI sibling module '{filename}': Python could not create a module loader "
+            f"for {module_path}. Next step: verify file readability and re-run install.sh."
+        )
+        if required:
+            WEB_SERVER_LOGGER.error("%s", message)
+            raise RuntimeError(message)
+        WEB_SERVER_LOGGER.warning("%s (optional integration will be unavailable)", message)
+        return None
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as error:
+        message = (
+            f"Failed to execute Web UI sibling module '{filename}' ({module_path}): "
+            f"{type(error).__name__}: {error}. "
+            f"Next step: check permissions/syntax or re-run install.sh, then restart ultimate-updater-web.service."
+        )
+        if required:
+            WEB_SERVER_LOGGER.error("%s", message)
+            raise RuntimeError(message) from error
+        WEB_SERVER_LOGGER.warning("%s (optional integration will be unavailable)", message)
+        return None
+    return module
+
 
 try:
     from pam_auth import authenticate as pam_authenticate
@@ -60,11 +114,9 @@ try:
         revoke_token as revoke_api_token,
     )
 except ImportError:  # pragma: no cover - direct module-loading fallback for tests
-    _api_tokens_spec = importlib.util.spec_from_file_location(
-        "ultimate_updater_api_tokens", Path(__file__).with_name("api_tokens.py")
+    _api_tokens_module = _load_sibling_module(
+        "ultimate_updater_api_tokens", "api_tokens.py", required=True
     )
-    _api_tokens_module = importlib.util.module_from_spec(_api_tokens_spec)
-    _api_tokens_spec.loader.exec_module(_api_tokens_module)
     TokenConfigError = _api_tokens_module.TokenConfigError
     authenticate_api_token = _api_tokens_module.authenticate
     create_api_token = _api_tokens_module.create_token
@@ -74,19 +126,22 @@ except ImportError:  # pragma: no cover - direct module-loading fallback for tes
 try:
     import arcane_client as arcane_mod
 except ImportError:  # pragma: no cover - direct module-loading fallback for tests
-    _arcane_spec = importlib.util.spec_from_file_location(
-        "ultimate_updater_arcane_client", Path(__file__).with_name("arcane_client.py")
+    arcane_mod = _load_sibling_module(
+        "ultimate_updater_arcane_client", "arcane_client.py", required=False
     )
-    arcane_mod = importlib.util.module_from_spec(_arcane_spec)
-    _arcane_spec.loader.exec_module(arcane_mod)
 try:
     import melodious_hubs as melodious_mod
 except ImportError:  # pragma: no cover - direct module-loading fallback for tests
-    _melodious_spec = importlib.util.spec_from_file_location(
-        "ultimate_updater_melodious_hubs", Path(__file__).with_name("melodious_hubs.py")
+    melodious_mod = _load_sibling_module(
+        "ultimate_updater_melodious_hubs", "melodious_hubs.py", required=False
     )
-    melodious_mod = importlib.util.module_from_spec(_melodious_spec)
-    _melodious_spec.loader.exec_module(melodious_mod)
+try:
+    from integration_routes import IntegrationRoutesMixin
+except ImportError:  # pragma: no cover - direct module-loading fallback for tests
+    _integration_routes_module = _load_sibling_module(
+        "ultimate_updater_integration_routes", "integration_routes.py", required=True
+    )
+    IntegrationRoutesMixin = _integration_routes_module.IntegrationRoutesMixin
 
 
 DEFAULT_STATUS_FILE = Path("/etc/ultimate-updater/status.json")
@@ -1403,7 +1458,7 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function syncGlobalActionButtons(){const checkBtn=document.getElementById('check-all'),updateBtn=document.getElementById('update-all');const activeFullCheck=jobs.find(j=>isActiveJob(j)&&j.type==='check'&&j.target==='all-systems');const activeFullUpdate=jobs.find(j=>isActiveJob(j)&&j.type==='update'&&j.target==='all-systems');if(checkBtn&&checkBtn.dataset.submitting!=='true'){const p=activeFullCheck?jobProgressSummary(activeFullCheck):null;const pct=p&&!p.indeterminate&&p.percent!==null?` · ${p.percent}%`:'';checkBtn.disabled=Boolean(activeFullCheck);checkBtn.textContent=activeFullCheck?`Full check running${pct}`:'Check all systems'}if(updateBtn&&updateBtn.dataset.submitting!=='true'){const p=activeFullUpdate?jobProgressSummary(activeFullUpdate):null;const pct=p&&!p.indeterminate&&p.percent!==null?` · ${p.percent}%`:'';updateBtn.disabled=Boolean(activeFullUpdate);updateBtn.textContent=activeFullUpdate?`Full update running${pct}`:'Update all systems'}}
     function renderDashboardJobStatus(){const host=document.getElementById('dashboard-job-status');if(!host)return;const runningJobs=jobs.filter(isActiveJob);if(runningJobs.length){host.hidden=false;host.replaceChildren(...runningJobs.map(job=>{const card=document.createElement('article');card.className='dashboard-job-card tone-running';card.dataset.unit=job.unit;const kindLabel=job.source==='initial-inventory'?'INITIAL INVENTORY':job.type==='arcane'?'DOCKER (ARCANE)':String(job.type||'update').toUpperCase();const targetLabel=job.target==='all-systems'?'All systems':(job.owner_node?`${friendlyJobTarget(job.target)} · ${job.owner_node}`:friendlyJobTarget(job.target));const defaultStep=job.type==='check'?'Running check…':job.type==='repair'?'Running repair…':job.type==='reboot'?'Rebooting target…':job.type==='arcane'?'Running Arcane Docker update…':'Running update…';const progress=jobProgressSummary(job)||{percent:0,total:0,completed:0,label:defaultStep,indeterminate:true};const duration=formatJobDuration(job.started_at,null);const pctText=progress.indeterminate?'In progress…':`${progress.percent}%${progress.total>1&&progress.total!==100?` (${progress.completed}/${progress.total})`:''}`;const liveAvailable=job.state==='running';const liveLabel=job.interactive?'Live terminal':'Live output';card.innerHTML=`<div class="dashboard-job-head"><div class="dashboard-job-title"><span class="dashboard-job-dot" aria-hidden="true"></span><span class="dashboard-job-kind">${esc(kindLabel)}</span><strong>${esc(targetLabel)}</strong><span class="pill warn">${esc(jobStateLabel(job.state))}</span></div><div class="dashboard-job-actions">${liveAvailable?`<button type="button" data-dash-live>${esc(liveLabel)}</button>`:''}<button type="button" data-dash-log>View log</button><button type="button" class="danger" data-dash-stop>Stop</button></div></div><div class="dashboard-job-progress"><div class="dashboard-job-progress-meta"><span class="dashboard-job-step">${esc(progress.label||defaultStep)}</span><strong class="dashboard-job-pct">${esc(pctText)}${duration?` · ${esc(duration)}`:''}</strong></div><div class="job-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"${progress.indeterminate?'':` aria-valuenow="${progress.percent}"`}><div class="job-progress-fill${progress.indeterminate?' indeterminate':''}" style="width:${progress.indeterminate?'35':Math.max(4,progress.percent)}%"></div></div></div>`;const liveBtn=card.querySelector('[data-dash-live]');if(liveBtn)liveBtn.onclick=()=>job.interactive?openInteractiveTerminal(job.unit):openLiveOutput(job.unit);card.querySelector('[data-dash-log]').onclick=()=>openJobLogInPanel(job.unit);card.querySelector('[data-dash-stop]').onclick=event=>stopJobByUnit(job.unit,event.currentTarget);return card}));return}const recentTerminalCandidates=jobs.filter(j=>!isActiveJob(j)&&!dismissedFinishedJobs.has(j.unit)&&(j.unit===lastFinishedJobUnit||(j.finished_at&&Number.isFinite(Date.parse(j.finished_at))&&(Date.now()-Date.parse(j.finished_at))<=600000)));const explicitFinished=lastFinishedJobUnit?recentTerminalCandidates.find(j=>j.unit===lastFinishedJobUnit):null;const latestTerminal=explicitFinished||selectPrimaryTerminalJob(recentTerminalCandidates);if(!latestTerminal){host.hidden=true;host.replaceChildren();return}host.hidden=false;const tone=jobStateTone(latestTerminal.state);const [summaryText]=jobOutcomeMessage(latestTerminal);const kindLabel=latestTerminal.source==='initial-inventory'?'INITIAL INVENTORY':latestTerminal.type==='arcane'?'DOCKER (ARCANE)':String(latestTerminal.type||'update').toUpperCase();const targetLabel=latestTerminal.target==='all-systems'?'All systems':(latestTerminal.owner_node?`${friendlyJobTarget(latestTerminal.target)} · ${latestTerminal.owner_node}`:friendlyJobTarget(latestTerminal.target));const duration=formatJobDuration(latestTerminal.started_at,latestTerminal.finished_at);const finishedLabel=latestTerminal.finished_at?date(latestTerminal.finished_at):'';const diagFix=latestTerminal.diagnostic?.fix_hint?`<div class="dashboard-job-fix"><strong>What to do:</strong> ${esc(latestTerminal.diagnostic.fix_hint)}</div>`:'';const card=document.createElement('article');card.className=`dashboard-job-card tone-${tone} is-clickable`;card.dataset.unit=latestTerminal.unit;card.innerHTML=`<div class="dashboard-job-head"><div class="dashboard-job-title"><span class="dashboard-job-kind">${esc(kindLabel)}</span><strong>${esc(targetLabel)}</strong><span class="pill ${tone}">${esc(jobStateLabel(latestTerminal.state))}</span></div><div class="dashboard-job-actions"><button type="button" data-dash-log>View log</button><button type="button" data-dash-dismiss aria-label="Dismiss latest job status">Dismiss</button></div></div><div class="dashboard-job-meta"><span>${esc(summaryText)}</span><small>${finishedLabel?`Finished ${esc(finishedLabel)}`:''}${duration?` · ${esc(duration)}`:''}${latestTerminal.exit_code!==null&&latestTerminal.exit_code!==undefined?` · Exit ${esc(latestTerminal.exit_code)}`:''}</small></div>${diagFix}`;card.addEventListener('click',event=>{if(!event.target.closest('button'))openJobLogInPanel(latestTerminal.unit)});card.querySelector('[data-dash-log]').onclick=()=>openJobLogInPanel(latestTerminal.unit);card.querySelector('[data-dash-dismiss]').onclick=()=>{dismissedFinishedJobs.add(latestTerminal.unit);if(lastFinishedJobUnit===latestTerminal.unit)lastFinishedJobUnit=null;renderDashboardJobStatus()};host.replaceChildren(card)}
     function renderRunningIndicator(){const indicator=document.getElementById('job-running-indicator'),label=document.getElementById('job-running-label'),runningJobs=jobs.filter(isActiveJob);if(!indicator||!label)return;indicator.hidden=runningJobs.length===0;if(!runningJobs.length)return;const pcts=runningJobs.map(j=>jobProgressSummary(j)).filter(p=>p&&!p.indeterminate&&p.percent!==null).map(p=>p.percent);const pctSuffix=pcts.length?` · ${Math.round(pcts.reduce((a,b)=>a+b,0)/pcts.length)}%`:'';if(runningJobs.length===1){const j=runningJobs[0],verb=j.type==='check'?'Checking':j.type==='repair'?'Repairing':j.type==='reboot'?'Rebooting':j.type==='arcane'?'Updating Docker on':'Updating',target=j.target==='all-systems'?'all systems':friendlyJobTarget(j.target);label.textContent=`${verb} ${target}${pctSuffix}`}else{label.textContent=`${runningJobs.length} jobs running${pctSuffix}`}}
-    document.getElementById('job-running-indicator').addEventListener('click',()=>{applyPageRoute(false,'overview');const section=document.getElementById('jobs');if(!section)return;jobsUserCollapsed=false;jobsExpanded=true;renderJobs();section.classList.remove('collapsed');section.scrollIntoView({behavior:'smooth',block:'start'});const first=section.querySelector('.job[data-running="true"]');first?.scrollIntoView({behavior:'smooth',block:'nearest'})});
+    document.getElementById('job-running-indicator').addEventListener('click',ev=>{if(ev.defaultPrevented)return;applyPageRoute(false,'overview');const section=document.getElementById('jobs');if(!section)return;jobsUserCollapsed=false;jobsExpanded=true;renderJobs();section.classList.remove('collapsed');section.scrollIntoView({behavior:'smooth',block:'start'});const first=section.querySelector('.job[data-running="true"]');first?.scrollIntoView({behavior:'smooth',block:'nearest'})});
     const refreshOnTabVisible=()=>{if(document.hidden||!window.__uu_authenticated)return;const nowMs=Date.now();if(nowMs-lastVisibilityRefreshAt<1500)return;lastVisibilityRefreshAt=nowMs;loadJobs(authGeneration)};
     document.addEventListener('visibilitychange',refreshOnTabVisible);
     window.addEventListener('focus',refreshOnTabVisible);
@@ -4166,7 +4221,7 @@ ARCANE_JS = """
     document.getElementById('arcane-manual-refresh')?.addEventListener('click',async()=>{closeArcaneAddModal();await loadArcaneSummary(true);await loadArcaneSettings()});
     const _baseRenderRunningIndicatorBeforeArcane=typeof renderRunningIndicator==='function'?renderRunningIndicator:null;
     renderRunningIndicator=function(){if(_baseRenderRunningIndicatorBeforeArcane)_baseRenderRunningIndicatorBeforeArcane();const indicator=document.getElementById('job-running-indicator'),label=document.getElementById('job-running-label');if(!indicator||!label)return;const activeSys=Array.isArray(jobs)?jobs.filter(isActiveJob):[];const activeArc=arcaneJobs.filter(j=>isArcaneJobActive(j)&&j.source!=='systemd');const totalActive=activeSys.length+activeArc.length;if(!totalActive)return;indicator.hidden=false;if(activeSys.length===0&&activeArc.length===1){const aj=activeArc[0],pct=Number(aj.progress?.percent||0),actionMap={remediate:'Fixing CVEs',patch:'Patching CVEs',rebuild:'Rebuilding local images',scan:'Scanning CVEs',prune:'Pruning unused images',update:'Updating Docker',check:'Checking Docker',enroll:'Installing Arcane agent'};const verb=actionMap[String(aj.action||'').toLowerCase()]||`Arcane ${aj.action||'job'}`;label.textContent=`${verb} · ${pct}%`}else if(activeArc.length>0){label.textContent=`${totalActive} jobs running`}};
-    document.getElementById('job-running-indicator')?.addEventListener('click',ev=>{const activeSys=Array.isArray(jobs)?jobs.filter(isActiveJob):[];const activeArc=arcaneJobs.filter(j=>isArcaneJobActive(j)&&j.source!=='systemd');if(activeSys.length===0&&activeArc.length>0){ev.stopImmediatePropagation();applyPageRoute(true,'arcane');const sec=document.getElementById('arcane-jobs');if(sec){arcaneJobsUserCollapsed=false;arcaneJobsExpanded=true;renderArcaneJobs();sec.classList.remove('collapsed');sec.scrollIntoView({behavior:'smooth',block:'start'});const first=sec.querySelector('.job[data-running="true"]');first?.scrollIntoView({behavior:'smooth',block:'nearest'})}}},true);
+    document.getElementById('job-running-indicator')?.addEventListener('click',ev=>{const activeSys=Array.isArray(jobs)?jobs.filter(isActiveJob):[];const activeArc=arcaneJobs.filter(j=>isArcaneJobActive(j)&&j.source!=='systemd');if(activeSys.length===0&&activeArc.length>0){ev.preventDefault();applyPageRoute(true,'arcane');const sec=document.getElementById('arcane-jobs');if(sec){arcaneJobsUserCollapsed=false;arcaneJobsExpanded=true;renderArcaneJobs();sec.classList.remove('collapsed');sec.scrollIntoView({behavior:'smooth',block:'start'});const first=sec.querySelector('.job[data-running="true"]');first?.scrollIntoView({behavior:'smooth',block:'nearest'})}}},true);
     const _baseApplyPageRouteBeforeArcane=applyPageRoute;
     applyPageRoute=function(push=false,requestedPage=null){_baseApplyPageRouteBeforeArcane(push,requestedPage);if(!window.__uu_authenticated)return;const activePage=requestedPage||(location.pathname==='/settings'?'settings':location.pathname==='/api'?'api':location.pathname==='/scheduler'?'scheduler':location.pathname==='/arcane'?'arcane':'overview');if(activePage==='settings'||activePage==='arcane')loadArcaneSettings();if(activePage==='arcane'){loadArcaneSummary(false);loadArcaneJobs()}};
     const _baseStartDashboardLoadBeforeArcane=startDashboardLoad;
@@ -6965,7 +7020,8 @@ def build_status_summary(payload, max_age_seconds=86400, now=None, package_max_a
     }
 
 
-class StatusHandler(BaseHTTPRequestHandler):
+class StatusHandler(IntegrationRoutesMixin, BaseHTTPRequestHandler):
+    _server_module_globals = globals()
     server_version = "UltimateUpdaterUI/1"
     protocol_version = "HTTP/1.1"
 
@@ -8134,16 +8190,17 @@ class StatusHandler(BaseHTTPRequestHandler):
 
         paused_check = self._api_v1_config_bool(values, "CHECK_PAUSED_VM")
         arcane_cap = {"enabled": False, "configured": False, "block_on": "none", "block_mode": "warn"}
-        try:
-            acfg = arcane_mod.load_config(self._arcane_config_path())
-            arcane_cap = {
-                "enabled": bool(acfg.get("enabled")),
-                "configured": bool(acfg.get("url") and acfg.get("api_key")),
-                "block_on": str(acfg.get("block_on") or "none"),
-                "block_mode": str(acfg.get("block_mode") or "warn"),
-            }
-        except (OSError, ValueError, arcane_mod.ArcaneConfigError):
-            pass
+        if arcane_mod is not None:
+            try:
+                acfg = arcane_mod.load_config(self._arcane_config_path())
+                arcane_cap = {
+                    "enabled": bool(acfg.get("enabled")),
+                    "configured": bool(acfg.get("url") and acfg.get("api_key")),
+                    "block_on": str(acfg.get("block_on") or "none"),
+                    "block_mode": str(acfg.get("block_mode") or "warn"),
+                }
+            except (OSError, ValueError, arcane_mod.ArcaneConfigError):
+                pass
         return {
             "api_version": 1,
             "schema_version": API_SCHEMA_VERSION,
@@ -11110,268 +11167,12 @@ class StatusHandler(BaseHTTPRequestHandler):
             "message": f"{REPAIR_ACTIONS[action]} started.",
         }, HTTPStatus.ACCEPTED)
 
-    def _melodious_paths(self):
-        config = Path(getattr(self.server, "config_file", DEFAULT_ARCANE_CONFIG_FILE)).parent / "melodious.json"
-        state = Path(getattr(self.server, "jobs_dir", DEFAULT_JOBS_DIR)).parent / "melodious"
-        return config, state
-
-    def handle_melodious_get(self, parts, query):
-        config, state = self._melodious_paths()
-        try:
-            if parts == ["api", "melodious"]:
-                force = parse_qs(query).get("force", ["0"])[0] == "1"
-                self.send_json({**melodious_mod.summary(config, force=force), "jobs": melodious_mod.list_jobs(state)})
-            elif parts == ["api", "melodious", "ssh-setup.sh"]:
-                script = melodious_mod.build_ssh_setup_script(
-                    config,
-                    server_host=self.headers.get("Host") or socket.gethostname(),
-                )
-                self.send_attachment(
-                    script.encode("utf-8"),
-                    "porkmox-melodious-ssh-setup.sh",
-                    content_type="text/x-shellscript; charset=utf-8",
-                )
-            elif parts == ["api", "melodious", "jobs"]:
-                self.send_json({"jobs": melodious_mod.list_jobs(state)})
-            elif len(parts) == 5 and parts[2] == "jobs" and parts[4] == "log":
-                self.send_json({"log": melodious_mod.job_log(state, parts[3])})
-            else:
-                self.send_json(error_payload("NOT_FOUND", "Not found."), HTTPStatus.NOT_FOUND)
-        except melodious_mod.MelodiousError as error:
-            self.send_json(error_payload("MELODIOUS_UNAVAILABLE", str(error)), HTTPStatus.UNPROCESSABLE_ENTITY)
-        except OSError:
-            self.send_json(error_payload("MELODIOUS_UNAVAILABLE", "Melodious data is unavailable."), HTTPStatus.SERVICE_UNAVAILABLE)
-
-    def handle_melodious_post(self, action, payload):
-        config, state = self._melodious_paths()
-        payload = payload if isinstance(payload, dict) else {}
-        try:
-            if action == "hubs":
-                self.send_json({"hubs": melodious_mod.save_hubs(config, payload.get("hubs"))})
-            elif action == "key":
-                self.send_json({"public_key": melodious_mod.create_key(config)})
-            elif action == "update":
-                force = payload.get("force") is True
-                allow_in_use = (payload.get("allow_in_use") is True) or force
-                job = melodious_mod.start_job(
-                    config,
-                    state,
-                    payload.get("hubs"),
-                    allow_in_use=allow_in_use,
-                    force=force,
-                )
-                self.send_json({"job": job}, HTTPStatus.ACCEPTED)
-            else:
-                self.send_json(error_payload("NOT_FOUND", "Not found."), HTTPStatus.NOT_FOUND)
-        except melodious_mod.MelodiousError as error:
-            self.send_json(error_payload("MELODIOUS_REJECTED", str(error)), HTTPStatus.UNPROCESSABLE_ENTITY)
-        except (OSError, subprocess.TimeoutExpired):
-            self.send_json(error_payload("MELODIOUS_FAILED", "The Melodious request could not be completed."), HTTPStatus.BAD_GATEWAY)
-
-    def _arcane_config_path(self):
-        path = getattr(self.server, "arcane_config_file", None)
-        if path is None:
-            env_path = os.environ.get("UU_ARCANE_CONFIG_FILE", "").strip()
-            path = Path(env_path) if env_path else (getattr(self.server, "config_file", DEFAULT_CONFIG_FILE).parent / "arcane.conf")
-        return Path(path)
-
-    def _arcane_status_targets(self):
-        try:
-            with self.server.status_file.open(encoding="utf-8") as source:
-                data = json.load(source)
-            return data.get("targets") if isinstance(data, dict) and isinstance(data.get("targets"), list) else []
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return []
-
-    def handle_arcane_config_get(self):
-        cfg = arcane_mod.load_config(self._arcane_config_path())
-        view = arcane_mod.public_config_view(cfg)
-        resources = proxmox_inventory_snapshot() or []
-        status_targets = self._arcane_status_targets()
-        available_targets = []
-        seen = set()
-        for res in resources:
-            if not isinstance(res, dict):
-                continue
-            rtype = str(res.get("type") or "")
-            if rtype in {"lxc", "qemu"} and not res.get("template") and res.get("vmid") is not None:
-                tid = str(res["vmid"])
-                if tid not in seen:
-                    seen.add(tid)
-                    available_targets.append({
-                        "id": tid,
-                        "name": str(res.get("name") or tid),
-                        "type": "lxc" if rtype == "lxc" else "vm",
-                        "node": str(res.get("node") or ""),
-                    })
-            elif rtype == "node" and res.get("node"):
-                tid = f"host:{res['node']}"
-                if tid not in seen:
-                    seen.add(tid)
-                    available_targets.append({
-                        "id": tid,
-                        "name": str(res["node"]),
-                        "type": "host",
-                        "node": str(res["node"]),
-                    })
-        for rec in status_targets:
-            if not isinstance(rec, dict):
-                continue
-            tid = str(rec.get("id") or "")
-            if tid and tid not in seen:
-                seen.add(tid)
-                available_targets.append({
-                    "id": tid,
-                    "name": str(rec.get("name") or tid),
-                    "type": str(rec.get("type") or "unknown"),
-                    "node": str(rec.get("node") or ""),
-                })
-        view["available_targets"] = available_targets
-        self.send_json(view)
-
-    def handle_arcane_config_save(self, payload):
-        if not isinstance(payload, dict):
-            raise arcane_mod.ArcaneConfigError("Invalid Arcane configuration payload.")
-        saved = arcane_mod.save_config(self._arcane_config_path(), payload)
-        view = arcane_mod.public_config_view(saved)
-        view["message"] = "Arcane configuration saved (mode 0600)."
-        self.send_json(view)
-
-    def handle_arcane_test(self, payload):
-        cfg = arcane_mod.load_config(self._arcane_config_path())
-        test_url = str((payload or {}).get("url") or cfg.get("url") or "").strip()
-        test_port = (
-            payload.get("port")
-            if isinstance(payload, dict) and "port" in payload
-            else cfg.get("port")
-        )
-        test_key = str((payload or {}).get("api_key") or "").strip() or str(cfg.get("api_key") or "")
-        verify_tls = (
-            arcane_mod._parse_bool(payload.get("verify_tls"), True)
-            if isinstance(payload, dict) and "verify_tls" in payload
-            else bool(cfg.get("verify_tls", True))
-        )
-        client = arcane_mod.ArcaneClient(test_url, test_key, verify_tls=verify_tls, port=test_port)
-        agents = client.list_agents(force=True)
-        try:
-            permissions = client.get_permissions(force=True)
-        except arcane_mod.ArcaneAPIError:
-            permissions = []
-        resources = proxmox_inventory_snapshot() or []
-        suggestions = arcane_mod.suggest_agent_mappings(agents, resources, self._arcane_status_targets())
-        self.send_json({
-            "ok": True,
-            "url": client.base_url,
-            "api_mode": client._resource_prefix,
-            "agents_count": len(agents),
-            "agents": suggestions,
-            "permissions": permissions,
-            "message": f"Connected to Arcane Manager at {client.base_url} ({len(agents)} agent{'s' if len(agents) != 1 else ''} discovered).",
-        })
-
-    def _arcane_job_manager(self):
-        manager = getattr(self.server, "arcane_jobs", None)
-        if manager is None:
-            jobs_dir = Path(getattr(self.server, "jobs_dir", DEFAULT_JOBS_DIR))
-            manager = arcane_mod.ArcaneJobManager(jobs_dir / "arcane")
-            self.server.arcane_jobs = manager
-        return manager
-
-    def _arcane_ignores_path(self):
-        return arcane_mod.cve_ignores_path(self._arcane_config_path())
-
-    def handle_arcane_ignores_get(self):
-        rules = arcane_mod.load_cve_ignores(self._arcane_ignores_path())
-        self.send_json({"ok": True, "rules": rules})
-
-    def handle_arcane_ignores_add(self, payload):
-        if not isinstance(payload, dict):
-            raise arcane_mod.ArcaneConfigError("Invalid CVE acknowledgement payload.")
-        rule, rules = arcane_mod.add_cve_ignore_rule(self._arcane_ignores_path(), payload)
-        self.send_json({
-            "ok": True,
-            "rule": rule,
-            "rules": rules,
-            "message": "Acknowledged — PorkMox will automatically reopen this alert if a fix version, upstream image update, or new CVE arrives.",
-        })
-
-    def handle_arcane_ignores_remove(self, payload):
-        if not isinstance(payload, dict):
-            raise arcane_mod.ArcaneConfigError("Invalid remove payload.")
-        rid = str(payload.get("id") or payload.get("rule_id") or "").strip()
-        removed, rules = arcane_mod.remove_cve_ignore_rule(self._arcane_ignores_path(), rid)
-        self.send_json({
-            "ok": True,
-            "removed": removed,
-            "rules": rules,
-            "message": "Acknowledgement removed." if removed else "Acknowledgement rule was already removed.",
-        })
-
-    def handle_arcane_summary_get(self, force=False):
-        cfg = arcane_mod.load_config(self._arcane_config_path())
-        ignore_rules = arcane_mod.load_cve_ignores(self._arcane_ignores_path())
-        if not cfg.get("enabled"):
-            self.send_json({"enabled": False, "configured": False, "agents": [], "targets": {}, "totals": {}, "cve_ignores": ignore_rules})
-            return
-        if not cfg.get("url") or not cfg.get("api_key"):
-            self.send_json({
-                "enabled": True,
-                "configured": False,
-                "agents": [],
-                "targets": {},
-                "totals": {},
-                "cve_ignores": ignore_rules,
-                "error": "Arcane Manager URL and API key must be configured above.",
-            })
-            return
-        client = arcane_mod.ArcaneClient.from_config(cfg)
-        try:
-            summary = client.summarize_mapped_targets(cfg, force=force, ignore_rules=ignore_rules)
-        except Exception as error:
-            self.send_json({
-                "enabled": True,
-                "configured": True,
-                "url": client.base_url,
-                "agents": [],
-                "targets": {},
-                "totals": {},
-                "cve_ignores": ignore_rules,
-                "error": str(error) or "Could not reach Arcane Manager.",
-            })
-            return
-        # Keep status.json docker blocks fresh for API v1 / Home Assistant & notifications
-        for tid, info in summary.get("targets", {}).items():
-            try:
-                arcane_mod.record_docker_status(self.server.status_file, tid, info)
-            except OSError:
-                pass
-        self.send_json(summary)
-
-    def handle_arcane_check_target(self, target_id):
-        cfg = arcane_mod.load_config(self._arcane_config_path())
-        if not cfg.get("enabled"):
-            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
-            return
-        canonical = str(target_id).removeprefix("guest:")
-        agent_id = (cfg.get("mappings") or {}).get(canonical)
-        if not agent_id:
-            self.send_json(error_payload("ARCANE_NOT_MAPPED", "That target is not mapped to an Arcane agent."), HTTPStatus.NOT_FOUND)
-            return
-        session = self.current_session()
-        initiator = session.get("user", "webui") if isinstance(session, dict) else "webui"
-        client = arcane_mod.ArcaneClient.from_config(cfg)
-        agents = {str(a.get("id")): a for a in client.list_agents(force=True)}
-        check_res = client.check_agent_updates(agent_id, initiator=initiator)
-        summary = client.summarize_agent(agent_id, agents.get(agent_id), force=True)
-        arcane_mod.record_docker_status(self.server.status_file, canonical, summary)
-        self.send_json({
-            "target": canonical,
-            "docker": summary,
-            "check": check_res,
-            "message": f"Docker image check completed ({summary['updates_available']} update(s) available).",
-        })
-
+    # Melodious and Arcane route handlers are provided by IntegrationRoutesMixin
+    # (web-ui/integration_routes.py); handle_arcane_jobs_list remains here so
+    # systemd job ordering stays directly adjacent to StatusHandler.jobs().
     def handle_arcane_jobs_list(self):
+        if self._require_arcane_mod() is None:
+            return
         manager = self._arcane_job_manager()
         try:
             systemd_jobs = self.jobs()
@@ -11415,427 +11216,6 @@ class StatusHandler(BaseHTTPRequestHandler):
             reverse=True,
         )
         self.send_json({"jobs": jobs[:40]})
-
-    def handle_arcane_job_run(self, payload):
-        cfg = arcane_mod.load_config(self._arcane_config_path())
-        if not cfg.get("enabled"):
-            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
-            return
-        if not cfg.get("url") or not cfg.get("api_key"):
-            self.send_json(error_payload("ARCANE_NOT_CONFIGURED", "Configure Arcane Manager URL and API key first."), HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        if not isinstance(payload, dict):
-            self.send_json(error_payload("BAD_REQUEST", "Request body must be a JSON object."), HTTPStatus.BAD_REQUEST)
-            return
-        action = str(payload.get("action") or "").strip().lower()
-        if action not in arcane_mod.ARCANE_JOB_ACTIONS:
-            self.send_json(error_payload("INVALID_ACTION", "Action must be check, update, scan, patch, rebuild, remediate, or prune."), HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        raw_agents = payload.get("agent_ids")
-        agent_names = payload.get("agent_names") if isinstance(payload.get("agent_names"), dict) else {}
-        if raw_agents == "all" or raw_agents is None or (isinstance(raw_agents, list) and not raw_agents):
-            client = arcane_mod.ArcaneClient.from_config(cfg)
-            discovered = client.list_agents(force=True)
-            agent_ids = [str(a.get("id")) for a in discovered if a.get("id") is not None]
-            for a in discovered:
-                aid = str(a.get("id") or "")
-                if aid and aid not in agent_names:
-                    agent_names[aid] = str(a.get("name") or aid)
-        elif isinstance(raw_agents, list):
-            agent_ids = []
-            seen = set()
-            for item in raw_agents:
-                aid = str(item or "").strip()
-                if aid and aid not in seen:
-                    seen.add(aid)
-                    agent_ids.append(aid)
-        else:
-            self.send_json(error_payload("INVALID_AGENTS", "agent_ids must be a list of Arcane agent IDs or 'all'."), HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        if not agent_ids:
-            self.send_json(error_payload("NO_ARCANE_AGENTS", "No Arcane agents were found to run this action on."), HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        project_backup = payload.get("project_backup", "auto")
-        if not isinstance(project_backup, bool):
-            project_backup = "auto"
-        bypass_security_gate = bool(payload.get("bypass_security_gate") is True)
-        no_cache = payload.get("no_cache", True) is not False
-        pull = payload.get("pull", True) is not False
-        target_specs_by_agent = {}
-        if action in ("rebuild", "remediate"):
-            mappings = cfg.get("mappings") or {}
-            agent_to_target = {str(aid).strip(): str(tid) for tid, aid in mappings.items() if str(aid or "").strip()}
-            for aid in agent_ids:
-                mapped_tid = agent_to_target.get(aid)
-                if not mapped_tid:
-                    continue
-                try:
-                    target_specs_by_agent[aid] = self._resolve_arcane_target_transport(mapped_tid)
-                except Exception:
-                    pass
-        session = self.current_session()
-        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
-        manager = self._arcane_job_manager()
-        job = manager.start_job(
-            cfg,
-            action=action,
-            agent_ids=agent_ids,
-            agent_names=agent_names,
-            initiator=initiator,
-            project_backup=project_backup,
-            bypass_security_gate=bypass_security_gate,
-            no_cache=no_cache,
-            pull=pull,
-            target_specs_by_agent=target_specs_by_agent,
-            status_file=self.server.status_file,
-        )
-        self.send_json({
-            "job": job,
-            "message": f"Started Arcane {job.get('action_label', action)} for {job.get('target_summary', f'{len(agent_ids)} agent(s)')}.",
-        }, HTTPStatus.ACCEPTED)
-
-    def handle_arcane_job_log(self, job_id):
-        manager = self._arcane_job_manager()
-        if arcane_mod.ARCANE_JOB_ID_RE.fullmatch(job_id):
-            text = manager.read_log(job_id, tail_lines=500)
-            if text is None:
-                self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "The requested Arcane job log is not available."), HTTPStatus.NOT_FOUND)
-                return
-            self.send_json({"id": job_id, "unit": job_id, "log": strip_ansi(text)})
-            return
-        if JOB_RE.fullmatch(job_id) and "arcane" in job_id:
-            try:
-                local_log = self.read_local_job_log(job_id, tail_lines=500)
-                if local_log.strip():
-                    self.send_json({"id": job_id, "unit": job_id, "log": strip_ansi(local_log)})
-                    return
-                result = self.run_command(["journalctl", "-u", job_id, "-n", "500", "--no-pager", "-o", "cat"], timeout=15, encoding="utf-8")
-                if result.returncode == 0 and result.stdout:
-                    self.send_json({"id": job_id, "unit": job_id, "log": strip_ansi(result.stdout)})
-                    return
-            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
-                pass
-        self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "The requested Arcane job log is not available."), HTTPStatus.NOT_FOUND)
-
-    def handle_arcane_job_download(self, job_id):
-        manager = self._arcane_job_manager()
-        if arcane_mod.ARCANE_JOB_ID_RE.fullmatch(job_id):
-            text = manager.read_log(job_id, tail_lines=None)
-            if text is None:
-                self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "Full log is no longer available."), HTTPStatus.NOT_FOUND)
-                return
-            self.send_attachment(strip_ansi(text).encode("utf-8"), f"porkmox-{job_id}.log")
-            return
-        if JOB_RE.fullmatch(job_id) and "arcane" in job_id:
-            try:
-                local_log = self.read_local_job_log(job_id, tail_lines=None)
-                if local_log.strip():
-                    self.send_attachment(strip_ansi(local_log).encode("utf-8"), f"ultimate-updater-{job_id}.log")
-                    return
-                result = self.run_command(["journalctl", "-u", job_id, "--no-pager", "-o", "cat"], timeout=60, encoding="utf-8")
-                if result.returncode == 0 and result.stdout:
-                    self.send_attachment(strip_ansi(result.stdout).encode("utf-8"), f"ultimate-updater-{job_id}.log")
-                    return
-            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
-                pass
-        self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "Full log is no longer available."), HTTPStatus.NOT_FOUND)
-
-    def handle_arcane_job_cancel(self, job_id):
-        manager = self._arcane_job_manager()
-        if arcane_mod.ARCANE_JOB_ID_RE.fullmatch(job_id):
-            job = manager.cancel_job(job_id)
-            if not job:
-                self.send_json(error_payload("JOB_NOT_FOUND", "That Arcane job does not exist."), HTTPStatus.NOT_FOUND)
-                return
-            self.send_json({"job": job, "message": f"Cancellation requested for {job_id}."})
-            return
-        if JOB_RE.fullmatch(job_id) and "arcane" in job_id:
-            result = self.run_command([str(self.server.job_runner), "cancel", job_id], timeout=15)
-            if result.returncode == 0:
-                self.send_json({"id": job_id, "message": f"Stopped {job_id}."})
-                return
-        self.send_json(error_payload("JOB_NOT_FOUND", "That Arcane job does not exist."), HTTPStatus.NOT_FOUND)
-
-    def handle_arcane_jobs_clear(self, payload):
-        include_running = bool(isinstance(payload, dict) and payload.get("include_running") is True)
-        manager = self._arcane_job_manager()
-        result = manager.clear_jobs(include_running=include_running)
-        self.send_json(result)
-
-    def _resolve_arcane_target_transport(self, target_id):
-        canonical = str(target_id or "").strip().removeprefix("guest:")
-        if not canonical:
-            raise ValueError("Select a Proxmox container, VM, host, or external target first.")
-        target = self.reboot_target_record(canonical)
-        if not target:
-            for res in (proxmox_inventory_snapshot() or []):
-                if not isinstance(res, dict):
-                    continue
-                rtype = str(res.get("type") or "")
-                if rtype in {"lxc", "qemu"} and not res.get("template") and str(res.get("vmid") or "") == canonical:
-                    target = {
-                        "id": canonical,
-                        "name": str(res.get("name") or canonical),
-                        "type": "lxc" if rtype == "lxc" else "vm",
-                        "node": str(res.get("node") or ""),
-                    }
-                    break
-                if rtype == "node" and f"host:{res.get('node')}" == canonical:
-                    target = {
-                        "id": canonical,
-                        "name": str(res.get("node") or canonical),
-                        "type": "host",
-                        "node": str(res.get("node") or ""),
-                    }
-                    break
-        if not target:
-            raise ValueError(f"Target '{canonical}' was not found in Proxmox or External inventory.")
-        kind = str(target.get("type") or "")
-        if kind not in {"host", "lxc", "vm", "external"}:
-            raise ValueError("Automated Arcane agent installation is only supported on Linux LXCs, VMs, hosts, and external targets.")
-        os_hint = " ".join(str(target.get(key) or "") for key in ("os", "os_display", "os_detail_display", "updater"))
-        if re.search(r"windows", os_hint, re.IGNORECASE):
-            raise ValueError("Automated Arcane agent installation requires a Linux Docker target. Use the Manual / Custom Host tab for Windows.")
-        tname = str(target.get("name") or canonical)
-        display_name = f"{canonical} ({tname})" if tname and tname != canonical else canonical
-        if kind == "external":
-            ext_entry = next((item for item in self.inventory_data() if item.get("id") == canonical), None)
-            if not ext_entry or not ext_entry.get("host"):
-                raise ValueError("The external target's SSH configuration is unavailable.")
-            return {
-                "canonical_id": canonical,
-                "target_id": canonical,
-                "display_name": display_name,
-                "runner_kind": "external",
-                "host": str(ext_entry.get("host") or ""),
-                "user": str(ext_entry.get("user") or "root"),
-                "port": int(ext_entry.get("port") or 22),
-                "identity_file": str(ext_entry.get("identity_file") or ""),
-                "local_target": False,
-            }
-        catalog, _ = self.internal_ssh_catalog()
-        local_node = socket.gethostname().split(".", 1)[0]
-        vm_ssh = None
-        if kind == "vm":
-            vm_ssh = next((
-                item for item in catalog
-                if item.get("kind") == "vm" and str(item.get("id")) == canonical
-                and item.get("enabled", True) and item.get("host")
-            ), None)
-        if vm_ssh:
-            return {
-                "canonical_id": canonical,
-                "target_id": canonical,
-                "display_name": display_name,
-                "runner_kind": "vm-ssh",
-                "host": str(vm_ssh.get("host") or ""),
-                "user": str(vm_ssh.get("user") or "root"),
-                "port": int(vm_ssh.get("port") or 22),
-                "identity_file": str(vm_ssh.get("identity_file") or ""),
-                "local_target": False,
-            }
-        owner_node = str(target.get("node") or "") if kind != "host" else str(target.get("name") or canonical).removeprefix("host:")
-        node_config = next((item for item in catalog if item.get("kind") == "node" and item.get("id") == owner_node), None)
-        if owner_node and owner_node.casefold() == local_node.casefold() and not node_config:
-            node_config = {"host": "", "user": "root", "port": 22, "identity_file": "", "local": True}
-        elif kind == "host" and owner_node and owner_node.casefold() == local_node.casefold():
-            node_config = {"host": "", "user": "root", "port": 22, "identity_file": "", "local": True}
-        if not node_config or not node_config.get("enabled", True):
-            raise ValueError(f"Could not resolve Proxmox node SSH transport for {display_name}.")
-        return {
-            "canonical_id": canonical,
-            "target_id": self.node_action_target(canonical) if kind == "host" else canonical,
-            "display_name": display_name,
-            "runner_kind": kind,
-            "host": str(node_config.get("host") or ""),
-            "user": str(node_config.get("user") or "root"),
-            "port": int(node_config.get("port") or 22),
-            "identity_file": str(node_config.get("identity_file") or ""),
-            "local_target": bool(node_config.get("local")),
-        }
-
-    def handle_arcane_enroll_token(self, payload):
-        cfg = arcane_mod.load_config(self._arcane_config_path())
-        if not cfg.get("enabled"):
-            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
-            return
-        if not cfg.get("url") or not cfg.get("api_key"):
-            self.send_json(error_payload("ARCANE_NOT_CONFIGURED", "Configure Arcane Manager URL and API key first."), HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        if not isinstance(payload, dict):
-            self.send_json(error_payload("BAD_REQUEST", "Request body must be a JSON object."), HTTPStatus.BAD_REQUEST)
-            return
-        agent_name = arcane_mod.validate_agent_name(payload.get("agent_name") or "")
-        transport = arcane_mod.validate_agent_transport(payload.get("transport") or "auto")
-        raw_mgr_url = str(payload.get("manager_url") or "").strip()
-        manager_url = (
-            arcane_mod.validate_arcane_url(raw_mgr_url)
-            if raw_mgr_url
-            else arcane_mod.resolve_arcane_base_url(str(cfg.get("url") or ""), cfg.get("port"))
-        )
-        manual_token = str(payload.get("enrollment_token") or "").strip()
-        session = self.current_session()
-        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
-        agent_id = ""
-        if manual_token:
-            token = arcane_mod.validate_enrollment_token(manual_token)
-        else:
-            client = arcane_mod.ArcaneClient.from_config(cfg)
-            token_info = client.create_enrollment_token(agent_name, manager_url=manager_url, initiator=initiator)
-            token = token_info["token"]
-            agent_id = str(token_info.get("agent_id") or "")
-        artifacts = arcane_mod.build_agent_install_artifacts(
-            manager_url,
-            token,
-            agent_name=agent_name,
-            transport=transport,
-        )
-        self.send_json({
-            "agent_name": agent_name,
-            "agent_id": agent_id,
-            "manager_url": manager_url,
-            "transport": transport,
-            "docker_compose_yaml": artifacts["docker_compose_yaml"],
-            "docker_run_cmd": artifacts["docker_run_cmd"],
-            "message": f"Generated Arcane agent install commands for '{agent_name}'.",
-        })
-
-    def handle_arcane_enroll(self, payload):
-        cfg = arcane_mod.load_config(self._arcane_config_path())
-        if not cfg.get("enabled"):
-            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
-            return
-        if not cfg.get("url") or not cfg.get("api_key"):
-            self.send_json(error_payload("ARCANE_NOT_CONFIGURED", "Configure Arcane Manager URL and API key first."), HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        if not isinstance(payload, dict):
-            self.send_json(error_payload("BAD_REQUEST", "Request body must be a JSON object."), HTTPStatus.BAD_REQUEST)
-            return
-        target_id = str(payload.get("target_id") or "").strip()
-        target_spec = self._resolve_arcane_target_transport(target_id)
-        default_name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(target_spec.get("display_name") or target_id).split("(", 1)[-1].rstrip(")")).strip("-.") or f"agent-{target_id}"
-        agent_name = arcane_mod.validate_agent_name(payload.get("agent_name") or default_name)
-        transport = arcane_mod.validate_agent_transport(payload.get("transport") or "auto")
-        manager_url = str(payload.get("manager_url") or "").strip()
-        enrollment_token = str(payload.get("enrollment_token") or "").strip()
-        install_docker = bool(payload.get("install_docker") is True)
-        replace_existing = bool(payload.get("replace_existing", True))
-        auto_map = bool(payload.get("auto_map", True))
-        session = self.current_session()
-        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
-
-        manager = self._arcane_job_manager()
-        job = manager.start_enroll_job(
-            cfg,
-            target_spec,
-            agent_name=agent_name,
-            manager_url=manager_url,
-            enrollment_token=enrollment_token,
-            transport=transport,
-            install_docker=install_docker,
-            replace_existing=replace_existing,
-            auto_map=auto_map,
-            config_path=self._arcane_config_path(),
-            status_file=self.server.status_file,
-            initiator=initiator,
-        )
-        self.send_json({
-            "job": job,
-            "message": f"Started Arcane agent installation on {target_spec['display_name']} (connecting as '{agent_name}').",
-        }, HTTPStatus.ACCEPTED)
-
-    def handle_arcane_agent_remove(self, payload):
-        cfg = arcane_mod.load_config(self._arcane_config_path())
-        if not cfg.get("enabled"):
-            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
-            return
-        if not cfg.get("url") or not cfg.get("api_key"):
-            self.send_json(error_payload("ARCANE_NOT_CONFIGURED", "Configure Arcane Manager URL and API key first."), HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        if not isinstance(payload, dict):
-            self.send_json(error_payload("BAD_REQUEST", "Request body must be a JSON object."), HTTPStatus.BAD_REQUEST)
-            return
-        raw_id = str(payload.get("agent_id") or "").strip()
-        if not raw_id:
-            self.send_json(error_payload("BAD_REQUEST", "agent_id is required."), HTTPStatus.BAD_REQUEST)
-            return
-        allow_online = bool(payload.get("allow_online") is True)
-        session = self.current_session()
-        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
-        client = arcane_mod.ArcaneClient.from_config(cfg)
-        result = client.delete_offline_agent(
-            raw_id,
-            allow_online=allow_online,
-            config_path=self._arcane_config_path(),
-            initiator=initiator,
-        )
-        self.send_json(result)
-
-    def action_arcane_update(self, target_id, payload):
-        try:
-            cfg = arcane_mod.load_config(self._arcane_config_path())
-        except arcane_mod.ArcaneConfigError as error:
-            self.send_json(error_payload("ARCANE_CONFIG_INVALID", str(error)), HTTPStatus.SERVICE_UNAVAILABLE)
-            return
-        if not cfg.get("enabled"):
-            self.send_json(error_payload("ARCANE_DISABLED", "Arcane integration is disabled."), HTTPStatus.CONFLICT)
-            return
-        canonical = str(target_id).removeprefix("guest:")
-        agent_id = (cfg.get("mappings") or {}).get(canonical)
-        if not agent_id:
-            self.send_json(error_payload("ARCANE_NOT_MAPPED", "That target is not mapped to an Arcane agent."), HTTPStatus.NOT_FOUND)
-            return
-        target = self.reboot_target_record(canonical) or {"id": canonical, "type": "lxc", "node": ""}
-        kind = str(target.get("type") or "lxc")
-        if kind not in {"host", "lxc", "vm", "external"}:
-            kind = "external"
-        session = self.current_session()
-        initiator = re.sub(r"[^A-Za-z0-9_.@-]", "", str((session or {}).get("user") or "webui")) or "webui"
-        with_guest_os = "true" if isinstance(payload, dict) and payload.get("with_guest_os") is True else "false"
-        raw_backup = payload.get("project_backup") if isinstance(payload, dict) else None
-        project_backup = "true" if raw_backup is True else "false" if raw_backup is False else "auto"
-
-        conn = {"host": "", "user": "root", "port": 22, "identity_file": ""}
-        local_target = True
-        try:
-            if kind in {"lxc", "vm"}:
-                catalog, _ = self.internal_ssh_catalog()
-                local_node = socket.gethostname().split(".", 1)[0]
-                owner_node = str(target.get("node") or "")
-                node_config = next((item for item in catalog if item.get("kind") == "node" and item.get("id") == owner_node), None)
-                if owner_node and owner_node.casefold() != local_node.casefold() and node_config and node_config.get("host"):
-                    conn = node_config
-                    local_target = bool(node_config.get("local"))
-            result = self.run_command([
-                str(self.server.job_runner), "start-arcane-update", canonical, kind,
-                str(conn.get("host", "")), str(conn.get("user", "root")),
-                str(conn.get("port", 22)), str(conn.get("identity_file", "")),
-                "true" if local_target else "false", initiator, with_guest_os, project_backup,
-                str(getattr(self.server, "update_script", DEFAULT_UPDATE_SCRIPT)),
-            ], timeout=15, extra_env={
-                "UU_ARCANE_CONFIG_FILE": str(self._arcane_config_path()),
-                "UU_STATUS_MODEL_FILE": str(self.server.status_file),
-                "UU_UPDATE_CONFIG_FILE": str(self.server.config_file),
-            })
-        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-            self.send_json(error_payload("ARCANE_START_FAILED", str(error) or "Could not start Arcane update job."), HTTPStatus.BAD_GATEWAY)
-            return
-        output = f"{result.stdout}\n{result.stderr}"
-        job_match = re.search(r"^Job:\s*(\S+)", output, re.MULTILINE)
-        if result.returncode == 3:
-            self.send_json(error_payload("JOB_ALREADY_RUNNING", "A job is already running for this target."), HTTPStatus.CONFLICT)
-            return
-        if result.returncode or not job_match or not JOB_RE.fullmatch(job_match.group(1)):
-            self.send_json(error_payload("ARCANE_START_FAILED", "The Arcane update job could not be started."), HTTPStatus.UNPROCESSABLE_ENTITY)
-            return
-        self.send_json({
-            "target": canonical,
-            "agent_id": agent_id,
-            "job": job_match.group(1),
-            "type": "arcane",
-            "state": "running",
-            "message": f"Arcane Docker update started for {canonical}.",
-        }, HTTPStatus.ACCEPTED)
 
     def do_PUT(self):  # noqa: N802
         if not self.write_allowed():
@@ -12013,7 +11393,11 @@ def main():
     server.tag_filter_script = args.config_file.parent / "tag-filter.sh"
     server.asset_dir = args.asset_dir
     server.job_runner, server.jobs_dir = args.job_runner, args.jobs_dir
-    server.arcane_jobs = arcane_mod.ArcaneJobManager(args.jobs_dir / "arcane")
+    server.arcane_jobs = (
+        arcane_mod.ArcaneJobManager(args.jobs_dir / "arcane")
+        if arcane_mod is not None
+        else None
+    )
     server.remote_reconcile_lock = threading.Lock()
     server.windows_history_refresh_lock = threading.Lock()
     server.windows_history_refreshes = {}

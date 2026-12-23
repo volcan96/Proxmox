@@ -31,7 +31,7 @@ RUN_PCT_COMMAND() {
     return 98
   }
   [[ "$flag" == -c ]] || return 99
-  [[ "${UU_CHECK_PCT_COMMAND_TIMEOUT:-}" == 5 ]] || return 100
+  [[ "${UU_CHECK_PCT_COMMAND_TIMEOUT:-}" == "${EXPECTED_PREFLIGHT_TIMEOUT:-15}" ]] || return 100
   if [[ -n "${PCT_RC_OVERRIDE:-}" ]]; then
     return "$PCT_RC_OVERRIDE"
   fi
