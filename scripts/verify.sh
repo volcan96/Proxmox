@@ -54,6 +54,8 @@ done
 # Explicit source-only shell allowlist. Live-cluster, deployment, and
 # destructive integration fixtures are deliberately not selected here.
 shell_tests=(
+  tests/test-status-import-stale-invalidation.sh
+  tests/test-external-post-update-refresh.sh
   tests/test-source-verify-entrypoint.sh
   tests/test-native-staged-source.sh
   tests/test-installer-archive-layout.sh

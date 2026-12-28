@@ -985,10 +985,46 @@ with open(record_file, encoding="utf-8") as records:
             imported_package_data_invalidated_present and
             imported_package_data_invalidated is False
         )
+        # A finished reservation whose operation ID no longer matches (or was
+        # never stored) left the record invalidated with an old observation.
+        # Controller and node generations are independent, so no remote result
+        # could ever clear it: the controller kept pre-update counts forever.
+        # Accept a remote result that is provably newer than the update: the
+        # record holds a recorded update result that postdates the
+        # invalidation, no mutation is active, and the observation was taken
+        # at or after that result, outside a mutation, with full provenance.
+        def parsed_time(value):
+            text = valid_timestamp(value)
+            if not text:
+                return None
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+        existing_last_update = existing_record.get("last_update") if isinstance(existing_record, dict) else None
+        existing_update_time = parsed_time(
+            existing_last_update.get("timestamp") if isinstance(existing_last_update, dict) else None
+        )
+        existing_invalidated_time = parsed_time(existing_invalidated_at)
+        observation_time = parsed_time(package_timestamp)
+        finished_reservation_clear = (
+            existing_invalidated and imported_status_metadata and package_result_ok and
+            not guest_node_migrated and
+            not existing_mutation_active and
+            existing_invalidated_time is not None and
+            existing_update_time is not None and
+            observation_time is not None and
+            existing_update_time >= existing_invalidated_time.replace(microsecond=0) and
+            observation_time > existing_invalidated_time and
+            # last_update timestamps carry whole seconds only.
+            observation_time.replace(microsecond=0) >= existing_update_time and
+            imported_package_check_started_during_mutation_present and
+            incoming_started_during_mutation is False and
+            imported_package_data_invalidated_present and
+            imported_package_data_invalidated is False
+        )
         if existing_invalidated:
             invalidation_clear_allowed = (
                 remote_operation_completion if imported_status_metadata else generation_matches
-            ) or error_invalidation_clear
+            ) or error_invalidation_clear or finished_reservation_clear
         else:
             invalidation_clear_allowed = True
         package_result_safe = (
@@ -997,7 +1033,9 @@ with open(record_file, encoding="utf-8") as records:
             (not existing_mutation_active or remote_operation_completion) and
             existing_generation_valid and
             existing_mutation_active_valid and
-            existing_operation_valid and
+            # A finished reservation may carry a stale or null operation ID;
+            # finished_reservation_clear does not rely on it.
+            (existing_operation_valid or finished_reservation_clear) and
             valid_generation(incoming_generation) and
             imported_provenance_valid and
             invalidation_clear_allowed
@@ -1014,7 +1052,7 @@ with open(record_file, encoding="utf-8") as records:
             incoming_available = int(updates) if re.fullmatch(r"[0-9]+", updates or "") else None
             record["package_checked_at"] = package_timestamp
             record["package_mutation_generation"] = (
-                existing_generation if remote_operation_completion or error_invalidation_clear else (
+                existing_generation if remote_operation_completion or error_invalidation_clear or finished_reservation_clear else (
                     incoming_generation if valid_generation(incoming_generation) else existing_generation
                 )
             )
