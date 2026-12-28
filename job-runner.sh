@@ -2757,7 +2757,13 @@ refresh_running_jobs() {
   local file unit target state active_state load_state result_state exec_status started age_seconds type show_rc systemd_details
   command -v systemctl >/dev/null 2>&1 || return 0
   shopt -s nullglob
-  for file in "$JOB_STATE_DIR"/*.state; do
+  # Only running jobs need a systemd lookup.  Pre-select them with one grep
+  # instead of forking three awk readers for every retained state file on
+  # each 2-second dashboard poll.
+  local -a candidate_files=("$JOB_STATE_DIR"/*.state) running_files=()
+  (( ${#candidate_files[@]} > 0 )) || return 0
+  mapfile -t running_files < <(grep -lFx 'state=running' -- "${candidate_files[@]}" 2>/dev/null)
+  for file in "${running_files[@]}"; do
     unit=$(state_value "$file" unit)
     target=$(state_value "$file" target)
     state=$(state_value "$file" state)
