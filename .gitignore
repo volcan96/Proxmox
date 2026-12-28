@@ -28,3 +28,6 @@ public/assets/aistudio/
 *.log
 !change.log
 
+
+# macOS Finder metadata
+.DS_Store
