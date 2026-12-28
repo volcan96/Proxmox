@@ -456,6 +456,26 @@ REMOTE_REBOOT
   return 0
 }
 
+# A successful update leaves the target's package data invalidated until a
+# check observes the new state.  External targets are not re-checked by the
+# update run, so the flag (and pre-update counts) survived until the next
+# scheduled check.  Re-capture the post-mutation generation from the live
+# status file, then run one ordinary check.  A failed refresh only leaves the
+# data invalidated, as before; it never changes the update result.
+refresh_after_update() {
+  if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
+    STATUS_MODEL_GENERATION_FILE=/nonexistent STATUS_MODEL_CAPTURE_TARGET_GENERATION "$EXTERNAL_TARGET" || true
+  fi
+  local refresh_output
+  if ! refresh_output=$(UU_PACKAGE_MUTATION_OPERATION_ID='' check_target 2>&1); then
+    printf '%s: post-update package refresh failed; counts stay marked stale until the next check (%s)\n' \
+      "$EXTERNAL_TARGET" "${refresh_output//$'\n'/ }" >&2
+    return 0
+  fi
+  STATUS_MODEL_TRACE_EVENT external_post_update_refresh "$EXTERNAL_TARGET" "" || true
+  return 0
+}
+
 update_target() {
   local output rc code operation_id="${UU_PACKAGE_MUTATION_OPERATION_ID:-}" pending_before=""
   local -a safety_args=("$EXTERNAL_SAFETY_SCRIPT" check "$EXTERNAL_TARGET")
@@ -527,7 +547,12 @@ PY
     STATUS_MODEL_TRACE_EVENT external_result_write_rc "$EXTERNAL_TARGET" "$result_rc" || true
     STATUS_MODEL_TRACE_EVENT external_after_result_write "$EXTERNAL_TARGET" "" || true
     [[ "$result_rc" -eq 0 ]] || return 43
-    printf '%s: update completed successfully\n' "$EXTERNAL_TARGET"
+    if [[ "$pending_before" == 0 ]]; then
+      printf '%s: no updates were pending\n' "$EXTERNAL_TARGET"
+    else
+      printf '%s: update completed successfully\n' "$EXTERNAL_TARGET"
+    fi
+    refresh_after_update
     remote_reboot_if_needed || true
     if [[ "$pending_before" == 0 ]]; then
       STATUS_MODEL_TRACE_EVENT external_returned "$EXTERNAL_TARGET" "${UU_UPDATE_WARNING_RC:-10}" || true
