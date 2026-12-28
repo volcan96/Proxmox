@@ -5513,30 +5513,25 @@ def active_inventory_projection(payload, inventory):
     return annotate_health_state(projected)
 
 
-def proxmox_inventory_snapshot(runner=subprocess.run):
-    """Read the local Proxmox inventory without contacting any guest target."""
-    try:
-        result = runner(
-            ["pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        nodes = runner(
-            ["pvesh", "get", "/cluster/resources", "--type", "node", "--output-format", "json"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        if result.returncode or nodes.returncode:
-            return None
-        resources = json.loads(result.stdout)
-        node_resources = json.loads(nodes.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-    if not isinstance(resources, list) or not isinstance(node_resources, list):
-        return None
-    return node_resources + resources
+# ``pvesh get /cluster/resources`` is a Perl CLI that costs roughly half a
+# second per call, and pvestatd only refreshes the underlying data about every
+# ten seconds.  A single /api/status request previously issued two queries and
+# the dashboard issues several requests per refresh, so share one full
+# snapshot for a few seconds.  Only the production runner is cached; injected
+# test runners always execute.
+PVESH_RESOURCES_TTL = 3.0
+_PVESH_RESOURCES_LOCK = threading.Lock()
+_PVESH_RESOURCES_CACHE = {"at": 0.0, "data": None}
 
 
-def proxmox_power_state_snapshot(runner=subprocess.run):
-    """Read one current cluster resource snapshot for API power state."""
+def _cluster_resources(runner=subprocess.run):
+    """Return the full /cluster/resources list, or None when unavailable."""
+    cacheable = runner is subprocess.run
+    if cacheable:
+        with _PVESH_RESOURCES_LOCK:
+            cached = _PVESH_RESOURCES_CACHE
+            if cached["data"] is not None and time.monotonic() - cached["at"] < PVESH_RESOURCES_TTL:
+                return list(cached["data"])
     try:
         result = runner(
             ["pvesh", "get", "/cluster/resources", "--output-format", "json"],
@@ -5547,7 +5542,33 @@ def proxmox_power_state_snapshot(runner=subprocess.run):
         resources = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
-    return resources if isinstance(resources, list) else None
+    if not isinstance(resources, list):
+        return None
+    if cacheable:
+        with _PVESH_RESOURCES_LOCK:
+            _PVESH_RESOURCES_CACHE["at"] = time.monotonic()
+            _PVESH_RESOURCES_CACHE["data"] = list(resources)
+    return resources
+
+
+def proxmox_inventory_snapshot(runner=subprocess.run):
+    """Read the local Proxmox inventory without contacting any guest target.
+
+    Returns node entries followed by guest (qemu/lxc) entries, matching the
+    previous ``--type node`` + ``--type vm`` pair from one cluster query.
+    """
+    resources = _cluster_resources(runner)
+    if resources is None:
+        return None
+    nodes = [item for item in resources if isinstance(item, dict) and item.get("type") == "node"]
+    guests = [item for item in resources
+              if isinstance(item, dict) and item.get("type") in {"qemu", "lxc"}]
+    return nodes + guests
+
+
+def proxmox_power_state_snapshot(runner=subprocess.run):
+    """Read one current cluster resource snapshot for API power state."""
+    return _cluster_resources(runner)
 
 
 def canonical_inventory(payload, inventory, proxmox_resources=None, backup_state_file=None):
@@ -5632,7 +5653,6 @@ def canonical_inventory(payload, inventory, proxmox_resources=None, backup_state
     }
     for target_id in active_external_ids:
         status = status_by_id.get(target_id)
-        inventory_item = next(item for item in inventory if item["id"] == target_id)
         base = {"id": target_id, "type": "external", "transport": "ssh",
                 "name": target_id, "reachable": None, "check_status": "unknown",
                 "os": None, "updater": None, "updates": {"available": None},
@@ -6076,9 +6096,32 @@ def reconcile_reboot_status(payload, jobs=None, local_node=None, boot_time=None,
     return {**payload, "targets": reconciled_targets}
 
 
+_INVENTORY_VALIDATION_LOCK = threading.Lock()
+_INVENTORY_VALIDATION_CACHE = {}
+_INVENTORY_VALIDATION_LIMIT = 32
+
+
 def validate_inventory_text(content, script):
     if not script.is_file():
         raise ValueError("Target inventory validator is not installed.")
+    # Validation is a pure function of the text and the validator script, but
+    # it forks bash and writes a temp file.  /api/status validates the
+    # unchanged inventory on every dashboard refresh, so memoize verdicts.
+    try:
+        script_stat = script.stat()
+        key = (
+            hashlib.sha256(content.encode("utf-8", "surrogateescape")).hexdigest(),
+            str(script), script_stat.st_mtime_ns, script_stat.st_size,
+        )
+    except OSError:
+        key = None
+    if key is not None:
+        with _INVENTORY_VALIDATION_LOCK:
+            cached = _INVENTORY_VALIDATION_CACHE.get(key)
+        if cached is not None:
+            if cached:
+                raise ValueError(cached)
+            return
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
         handle.write(content)
         candidate = Path(handle.name)
@@ -6087,9 +6130,16 @@ def validate_inventory_text(content, script):
                                 text=True, timeout=15, check=False)
     finally:
         candidate.unlink(missing_ok=True)
+    message = ""
     if result.returncode:
-        message = (result.stderr or result.stdout).strip()
-        raise ValueError(message or "Target inventory is invalid.")
+        message = (result.stderr or result.stdout).strip() or "Target inventory is invalid."
+    if key is not None:
+        with _INVENTORY_VALIDATION_LOCK:
+            if len(_INVENTORY_VALIDATION_CACHE) >= _INVENTORY_VALIDATION_LIMIT:
+                _INVENTORY_VALIDATION_CACHE.clear()
+            _INVENTORY_VALIDATION_CACHE[key] = message
+    if message:
+        raise ValueError(message)
 
 
 def validate_target_payload(payload, current_id=None):
@@ -9365,7 +9415,6 @@ class StatusHandler(IntegrationRoutesMixin, BaseHTTPRequestHandler):
         return cursor, (message + "\r\n").encode("utf-8", "replace")
 
     def handle_journal_output_stream(self, unit):
-        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         last_event = self.headers.get("Last-Event-ID", "")
         if len(last_event) > 1024 or "\n" in last_event or "\r" in last_event:
             self.send_json(error_payload("INVALID_JOURNAL_CURSOR", "The journal cursor is invalid."), HTTPStatus.BAD_REQUEST)

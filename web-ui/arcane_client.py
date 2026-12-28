@@ -4396,7 +4396,7 @@ class ArcaneClient:
                 else ""
             )
             message = (
-                f"No patchable OS CVEs found"
+                "No patchable OS CVEs found"
                 + (f" (checked {skipped} image(s))" if skipped else "")
                 + f"{cve_suffix}{untagged_note}."
             )
@@ -7922,7 +7922,7 @@ class ArcaneJobManager:
             client = client_factory(cfg) if callable(client_factory) else ArcaneClient.from_config(cfg)
 
             # Step 1: Snapshot existing agents and obtain enrollment token
-            update_step(1, 15, f"Requesting enrollment token from Arcane Manager…")
+            update_step(1, 15, "Requesting enrollment token from Arcane Manager…")
             before_agents = {}
             try:
                 for a in client.list_agents(force=True):
