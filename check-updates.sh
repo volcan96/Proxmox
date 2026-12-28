@@ -574,6 +574,14 @@ ARGUMENTS () {
         OUTPUT_TO_FILE
         HOST_CHECK_START
         ;;
+      -f|--force-all)
+        export UU_FORCE_ALL=true
+        APPLY_FORCE_ALL_OVERRIDE
+        ;;
+      --include-stopped)
+        export UU_FORCE_INCLUDE_STOPPED=true
+        APPLY_FORCE_ALL_OVERRIDE
+        ;;
       *)
         echo -e "\n${RD}  Error: Got an unexpected argument \"$ARGUMENT\"${CL}";
         USAGE;
@@ -586,12 +594,40 @@ ARGUMENTS () {
 
 # Usage
 USAGE () {
-  echo -e "\nUsage: $0 {COMMAND}\n"
+  echo -e "\nUsage: $0 [OPTIONS] {COMMAND}\n"
+  echo -e "{OPTIONS}:"
+  echo -e "=========="
+  echo -e "  -f, --force-all      Bypass include/exclude filters for this check"
+  echo -e "  --include-stopped    With --force-all, also check stopped/paused guests\n"
   echo -e "{COMMAND}:"
   echo -e "========="
   echo -e "  host                 Host-Mode"
   echo -e "  cluster              Cluster-Mode\n"
   echo -e "Report issues at: <https://github.com/${UU_REPO_SLUG:-volcan96/Proxmox}/issues>\n"
+}
+
+APPLY_FORCE_ALL_OVERRIDE () {
+  if [[ "${UU_FORCE_ALL:-false}" == true ]]; then
+    EXCLUDED=""
+    ONLY=""
+    USE_INTERNAL_TARGET_SELECTION=false
+    WITH_HOST=true
+    WITH_LXC=true
+    WITH_VM=true
+    if [[ "${UU_FORCE_INCLUDE_STOPPED:-false}" == true ]]; then
+      STOPPED=true
+      STOPPED_VM=true
+      PAUSED_VM=true
+    fi
+    if [[ "${UU_FORCE_BANNER_SHOWN:-false}" != true && "${TAG_OUTPUT:-true}" != false ]]; then
+      UU_FORCE_BANNER_SHOWN=true
+      if [[ "${UU_FORCE_INCLUDE_STOPPED:-false}" == true ]]; then
+        echo -e "${OR:-}ℹ Force check active: bypassing include/exclude filters and including stopped/paused guests for this run.${CL:-}"
+      else
+        echo -e "${OR:-}ℹ Force check active: bypassing include/exclude filters for this run (configured filters are unchanged).${CL:-}"
+      fi
+    fi
+  fi
 }
 
 
@@ -634,7 +670,9 @@ READ_WRITE_CONFIG () {
   VM_START_DELAY=$(SANITIZE_NUMBER "$VM_START_DELAY")
   VM_START_DELAY="${VM_START_DELAY:-45}"
 
-  if declare -f apply_only_exclude_tags >/dev/null 2>&1; then
+  if [[ "${UU_FORCE_ALL:-false}" == true ]]; then
+    APPLY_FORCE_ALL_OVERRIDE
+  elif declare -f apply_only_exclude_tags >/dev/null 2>&1; then
     export UU_FILTER_SCOPE=check
     apply_only_exclude_tags ONLY EXCLUDED
   fi
@@ -1323,6 +1361,10 @@ CHECK_HOST () {
     remote_status_env=" UU_NONINTERACTIVE=true$remote_status_env"
   [[ "${UU_API_ACTION:-}" == check-all ]] &&
     remote_status_env=" UU_API_ACTION=check-all$remote_status_env"
+  [[ "${UU_FORCE_ALL:-false}" == true ]] &&
+    remote_status_env=" UU_FORCE_ALL=true$remote_status_env"
+  [[ "${UU_FORCE_INCLUDE_STOPPED:-false}" == true ]] &&
+    remote_status_env=" UU_FORCE_INCLUDE_STOPPED=true$remote_status_env"
   # Stage guest-specific helpers with the remote worker. The check script
   # itself is streamed via stdin, so using helpers already installed on the
   # remote node could mix versions during a cluster-wide check.

@@ -2623,6 +2623,32 @@ class ArcaneClient:
             if error.code in (401, 403):
                 msg = detail or "Arcane rejected the API key or required role permission."
                 raise ArcaneAPIError(msg, status_code=error.code, code="ARCANE_AUTH_FAILED") from error
+            if error.code in (502, 504):
+                m_agent = re.match(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/", path)
+                if m_agent:
+                    aid_str = m_agent.group("agent")
+                    kind = "Bad Gateway (HTTP 502)" if error.code == 502 else "Gateway Timeout (HTTP 504)"
+                    detail_note = f" Details: {detail}" if detail else ""
+                    raise ArcaneAPIError(
+                        f"Arcane Manager lost its proxy/tunnel connection to agent {aid_str} ({kind} for {path}).{detail_note} "
+                        "This commonly happens if arcane-agent or a network container restarted mid-operation, "
+                        "or if a large update exceeded the proxy timeout. Check `docker logs arcane-agent` and Arcane Manager logs if it persists.",
+                        status_code=error.code,
+                        code="ARCANE_AGENT_GATEWAY_ERROR",
+                    ) from error
+            if error.code in (502, 504):
+                m_agent = re.match(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/", path)
+                if m_agent:
+                    aid_str = m_agent.group("agent")
+                    kind = "Bad Gateway (HTTP 502)" if error.code == 502 else "Gateway Timeout (HTTP 504)"
+                    detail_note = f" Details: {detail}" if detail else ""
+                    raise ArcaneAPIError(
+                        f"Arcane Manager lost its proxy/tunnel connection to agent {aid_str} ({kind} for {path}).{detail_note} "
+                        "This commonly happens if arcane-agent or a network container restarted mid-operation, "
+                        "or if a large update exceeded the proxy timeout. Check `docker logs arcane-agent` and Arcane Manager logs if it persists.",
+                        status_code=error.code,
+                        code="ARCANE_AGENT_GATEWAY_ERROR",
+                    ) from error
             if error.code == 503:
                 m_agent = re.match(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/", path)
                 if m_agent:
@@ -5484,77 +5510,28 @@ class ArcaneClient:
             result["message"] = "No Docker image updates were needed."
             return result
 
-        log(f"[Arcane] Triggering Arcane updater run on agent {aid}...")
-        run_timeout = max(self.timeout, min(180.0, max(30.0, float(poll_timeout))))
-        run_payload: Any = None
-        try:
-            run_payload = self.request(
-                "POST",
-                self._agent_path(aid, "updater/run"),
-                {},
-                initiator=initiator,
-                job_unit=job_unit,
-                timeout=run_timeout,
-            )
-        except ArcaneAPIError as run_err:
-            if run_err.status_code == 409 or "already running" in str(run_err).lower():
-                log(f"[Arcane] Updater is already running on agent {aid}; attaching to status polling...")
-            elif run_err.code in {"ARCANE_TIMEOUT", "ARCANE_PROTOCOL_ERROR"}:
-                log(
-                    f"[Arcane] Connection interrupted while waiting for updater/run response ({run_err}); "
-                    "checking updater status..."
-                )
-            else:
-                raise
-
-        run_info = parse_updater_run_response(run_payload)
-        if run_info.get("failed"):
-            raise ArcaneAPIError(run_info.get("error") or "Arcane updater reported failure.", code="ARCANE_UPDATER_FAILED")
-
         transient_codes = frozenset({
             "ARCANE_UNREACHABLE",
             "ARCANE_TIMEOUT",
             "ARCANE_PROTOCOL_ERROR",
             "ARCANE_AGENT_UNAVAILABLE",
+            "ARCANE_AGENT_GATEWAY_ERROR",
         })
         transient_statuses = frozenset({502, 503, 504})
-        last_state = str(run_info.get("state") or "completed")
 
-        if run_info.get("completed"):
-            if run_info.get("has_metrics"):
-                metric_summary = (
-                    f"checked={run_info.get('checked', 0)}, "
-                    f"updated={run_info.get('updated', 0)}, "
-                    f"skipped={run_info.get('skipped', 0)}, "
-                    f"failed={run_info.get('failed_count', 0)}"
-                )
-                if run_info.get("duration"):
-                    metric_summary += f", duration={run_info['duration']}"
-                log(f"[Arcane] Updater finished ({metric_summary}).")
-                result["updater_summary"] = {
-                    "checked": run_info.get("checked", 0),
-                    "updated": run_info.get("updated", 0),
-                    "skipped": run_info.get("skipped", 0),
-                    "failed": run_info.get("failed_count", 0),
-                }
-                if int(run_info.get("failed_count") or 0) > 0:
-                    result["warning"] = True
-                    result["status"] = "completed_with_warnings"
-                    result["message"] = (
-                        f"Arcane updater finished with {run_info['failed_count']} failed container/project update(s) "
-                        f"(updated={run_info.get('updated', 0)}, skipped={run_info.get('skipped', 0)})."
-                    )
-            else:
-                log(f"[Arcane] Updater finished ({last_state}).")
-        else:
+        def _poll_updater_until_idle(
+            *,
+            poll_limit: float,
+            grace_seconds: float,
+        ) -> str:
             poll_started = time.monotonic()
-            deadline = poll_started + max(5.0, float(poll_timeout))
-            grace_limit = max(0.0, min(float(reconnect_grace), max(5.0, float(poll_timeout))))
+            deadline = poll_started + max(5.0, float(poll_limit))
+            grace_limit = max(0.0, min(float(grace_seconds), max(5.0, float(poll_limit))))
             last_progress_log = poll_started
             disconnect_started: float | None = None
             last_disconnect_log = 0.0
             unrecognized_polls = 0
-            last_state = "running"
+            state_out = "running"
 
             while time.monotonic() < deadline:
                 try:
@@ -5567,12 +5544,15 @@ class ArcaneClient:
                     if not is_transient:
                         raise
                     now = time.monotonic()
-                    is_agent_503 = poll_err.code == "ARCANE_AGENT_UNAVAILABLE" or poll_err.status_code == 503
+                    is_agent_disconnect = (
+                        poll_err.code in {"ARCANE_AGENT_UNAVAILABLE", "ARCANE_AGENT_GATEWAY_ERROR"}
+                        or poll_err.status_code in {502, 503, 504}
+                    )
                     if disconnect_started is None:
                         disconnect_started = now
                         last_disconnect_log = now
                         elapsed = max(0, int(now - poll_started))
-                        if is_agent_503:
+                        if is_agent_disconnect:
                             log(
                                 f"[Arcane] Agent {aid} briefly disconnected during update ({elapsed}s elapsed — "
                                 f"normal if arcane-agent is restarting); waiting up to {int(grace_limit)}s to reconnect..."
@@ -5592,11 +5572,11 @@ class ArcaneClient:
                     if down_elapsed >= grace_limit or (now + min(sleep_step, 0.25)) >= deadline:
                         total_elapsed = max(0, int(now - poll_started))
                         down_secs = max(0, int(round(down_elapsed)))
-                        if is_agent_503:
+                        if is_agent_disconnect:
                             raise ArcaneAPIError(
                                 f"Arcane agent {aid} stayed unreachable for {down_secs}s during update ({total_elapsed}s after trigger). "
-                                "Check the arcane-agent container on that host; the container updates may have already completed.",
-                                status_code=503,
+                                "Check the arcane-agent container on that host (`docker logs arcane-agent`); the container updates may have already completed.",
+                                status_code=poll_err.status_code or 503,
                                 code="ARCANE_AGENT_UNAVAILABLE",
                             ) from poll_err
                         mgr_host = urlsplit(self.base_url).hostname or self.base_url
@@ -5622,14 +5602,14 @@ class ArcaneClient:
                         code="ARCANE_UPDATER_FAILED",
                     )
                 if parsed_status.get("running") is False:
-                    last_state = str(parsed_status.get("state") or "completed")
+                    state_out = str(parsed_status.get("state") or "completed")
                     break
                 if not parsed_status.get("recognized"):
                     unrecognized_polls += 1
                     if unrecognized_polls >= 2:
                         keys_txt = ", ".join(parsed_status.get("keys") or []) or "empty"
                         log(f"[Arcane] Updater status returned no active-run fields ({keys_txt}); treating run as completed.")
-                        last_state = "completed"
+                        state_out = "completed"
                         break
                 else:
                     unrecognized_polls = 0
@@ -5645,6 +5625,78 @@ class ArcaneClient:
             else:
                 raise ArcaneAPIError("Timed out waiting for Arcane updater run to finish.", code="ARCANE_UPDATER_TIMEOUT")
 
+            return state_out
+
+        def _record_sync_run_metrics(info_dict: dict[str, Any], label: str = "Updater finished") -> None:
+            if info_dict.get("has_metrics"):
+                metric_summary = (
+                    f"checked={info_dict.get('checked', 0)}, "
+                    f"updated={info_dict.get('updated', 0)}, "
+                    f"skipped={info_dict.get('skipped', 0)}, "
+                    f"failed={info_dict.get('failed_count', 0)}"
+                )
+                if info_dict.get("duration"):
+                    metric_summary += f", duration={info_dict['duration']}"
+                log(f"[Arcane] {label} ({metric_summary}).")
+                result["updater_summary"] = {
+                    "checked": info_dict.get("checked", 0),
+                    "updated": info_dict.get("updated", 0),
+                    "skipped": info_dict.get("skipped", 0),
+                    "failed": info_dict.get("failed_count", 0),
+                }
+                if int(info_dict.get("failed_count") or 0) > 0:
+                    result["warning"] = True
+                    result["status"] = "completed_with_warnings"
+                    result["message"] = (
+                        f"Arcane updater finished with {info_dict['failed_count']} failed container/project update(s) "
+                        f"(updated={info_dict.get('updated', 0)}, skipped={info_dict.get('skipped', 0)})."
+                    )
+            else:
+                log(f"[Arcane] {label} ({info_dict.get('state') or 'completed'}).")
+
+        log(f"[Arcane] Triggering Arcane updater run on agent {aid}...")
+        run_timeout = max(self.timeout, min(180.0, max(30.0, float(poll_timeout))))
+        run_payload: Any = None
+        run_interrupted_err: ArcaneAPIError | None = None
+        retry_interrupted_err: ArcaneAPIError | None = None
+        run_started = time.monotonic()
+        try:
+            run_payload = self.request(
+                "POST",
+                self._agent_path(aid, "updater/run"),
+                {},
+                initiator=initiator,
+                job_unit=job_unit,
+                timeout=run_timeout,
+            )
+        except ArcaneAPIError as run_err:
+            if run_err.status_code == 409 or "already running" in str(run_err).lower():
+                log(f"[Arcane] Updater is already running on agent {aid}; attaching to status polling...")
+            elif run_err.code in transient_codes or run_err.status_code in transient_statuses:
+                run_interrupted_err = run_err
+                run_elapsed = max(0, int(round(time.monotonic() - run_started)))
+                if run_err.status_code in transient_statuses:
+                    log(
+                        f"[Arcane] Connection interrupted while waiting for updater/run response "
+                        f"(HTTP {run_err.status_code} after {run_elapsed}s — normal if arcane-agent or a network container restarted mid-update); "
+                        "checking updater status..."
+                    )
+                else:
+                    log(
+                        f"[Arcane] Connection interrupted while waiting for updater/run response ({run_err}); "
+                        "checking updater status..."
+                    )
+            else:
+                raise
+
+        run_info = parse_updater_run_response(run_payload)
+        if run_info.get("failed"):
+            raise ArcaneAPIError(run_info.get("error") or "Arcane updater reported failure.", code="ARCANE_UPDATER_FAILED")
+
+        if run_info.get("completed"):
+            _record_sync_run_metrics(run_info)
+        else:
+            last_state = _poll_updater_until_idle(poll_limit=poll_timeout, grace_seconds=reconnect_grace)
             log(f"[Arcane] Updater finished ({last_state}).")
 
         fallback_info: dict[str, Any] = {
@@ -5658,19 +5710,114 @@ class ArcaneClient:
             "pull_errors": [],
         }
 
+        # If POST /updater/run was interrupted by a gateway/tunnel error (HTTP 502/503/504
+        # or timeout), verify whether updates actually finished. If pending updates remain,
+        # retry POST /updater/run once (e.g. after arcane-agent self-updated) and fall back
+        # to per-project/image updates if the bulk endpoint is interrupted again.
+        cached_after_summary: dict[str, Any] | None = None
+        if run_interrupted_err is not None:
+            try:
+                cached_after_summary = summarize_image_updates(
+                    self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=False)
+                )
+            except ArcaneAPIError:
+                cached_after_summary = None
+
+            remaining_after_interrupt = (
+                int(cached_after_summary["available"])
+                if isinstance(cached_after_summary, dict)
+                else before_upd["available"]
+            )
+            if remaining_after_interrupt > 0:
+                log(
+                    f"[Arcane] Re-checking Docker image updates after interrupted updater run on agent {aid}..."
+                )
+                try:
+                    refreshed_interrupt = self.check_agent_updates(
+                        aid,
+                        initiator=initiator,
+                        job_unit=job_unit,
+                        log_fn=lambda _m: None,
+                    )
+                    remaining_after_interrupt = int(refreshed_interrupt["available"])
+                    cached_after_summary = refreshed_interrupt
+                except ArcaneAPIError as recheck_err:
+                    log(f"[Arcane] Update re-check after disconnect unavailable ({recheck_err}); continuing with cached count.")
+
+            if remaining_after_interrupt > 0:
+                log(
+                    f"[Arcane] {remaining_after_interrupt} image update(s) still pending after interrupted updater run; "
+                    f"retrying updater once now that agent {aid} is online..."
+                )
+                cached_after_summary = None
+                retry_payload: Any = None
+                try:
+                    retry_payload = self.request(
+                        "POST",
+                        self._agent_path(aid, "updater/run"),
+                        {},
+                        initiator=initiator,
+                        job_unit=job_unit,
+                        timeout=run_timeout,
+                    )
+                except ArcaneAPIError as retry_err:
+                    if retry_err.status_code == 409 or "already running" in str(retry_err).lower():
+                        log(f"[Arcane] Updater is already running on agent {aid}; waiting for completion...")
+                        retry_state = _poll_updater_until_idle(poll_limit=poll_timeout, grace_seconds=reconnect_grace)
+                        log(f"[Arcane] Updater retry finished ({retry_state}).")
+                    elif retry_err.code in transient_codes or retry_err.status_code in transient_statuses:
+                        retry_interrupted_err = retry_err
+                        err_label = (
+                            f"HTTP {retry_err.status_code}"
+                            if retry_err.status_code in transient_statuses
+                            else retry_err.code
+                        )
+                        log(
+                            f"[Arcane] Second updater/run attempt was also interrupted ({err_label}); "
+                            "waiting for agent to settle and falling back to per-project/image updates..."
+                        )
+                        try:
+                            _poll_updater_until_idle(
+                                poll_limit=min(float(poll_timeout), max(10.0, float(reconnect_grace))),
+                                grace_seconds=reconnect_grace,
+                            )
+                        except ArcaneAPIError:
+                            pass
+                    else:
+                        raise
+                else:
+                    retry_info = parse_updater_run_response(retry_payload)
+                    if retry_info.get("failed"):
+                        raise ArcaneAPIError(
+                            retry_info.get("error") or "Arcane updater reported failure.",
+                            code="ARCANE_UPDATER_FAILED",
+                        )
+                    run_info = retry_info
+                    if retry_info.get("completed"):
+                        _record_sync_run_metrics(retry_info, label="Updater retry finished")
+                    else:
+                        retry_state = _poll_updater_until_idle(poll_limit=poll_timeout, grace_seconds=reconnect_grace)
+                        log(f"[Arcane] Updater retry finished ({retry_state}).")
+
         updater_reported_zero = (
             bool(run_info.get("completed"))
             and bool(run_info.get("has_metrics"))
             and int(run_info.get("updated") or 0) == 0
             and before_upd["available"] > 0
         )
-        if updater_reported_zero:
+        need_fallback = updater_reported_zero or (retry_interrupted_err is not None)
+        if need_fallback:
             fallback_info["triggered"] = True
-            log(
-                f"[Arcane] Arcane auto-updater updated 0 containers "
-                f"(checked={run_info.get('checked', 0)}, skipped={run_info.get('skipped', 0)}) "
-                f"despite {before_upd['available']} reported image update(s); inspecting outdated images..."
-            )
+            if updater_reported_zero:
+                log(
+                    f"[Arcane] Arcane auto-updater updated 0 containers "
+                    f"(checked={run_info.get('checked', 0)}, skipped={run_info.get('skipped', 0)}) "
+                    f"despite {before_upd['available']} reported image update(s); inspecting outdated images..."
+                )
+            else:
+                log(
+                    f"[Arcane] Inspecting outdated images on agent {aid} for per-project/image fallback update..."
+                )
             fallback_info.update(
                 self._apply_pending_updates_fallback(
                     aid,
@@ -5722,20 +5869,49 @@ class ArcaneClient:
         result["cve_counts"] = post_vuln["counts"]
 
         # 6. Refresh remaining updates count before composing final status/warning message
-        try:
-            after_upd = summarize_image_updates(
-                self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=False)
-            )
-            result["updates_after"] = after_upd["available"]
-        except ArcaneAPIError:
-            result["updates_after"] = 0
+        if isinstance(cached_after_summary, dict):
+            result["updates_after"] = int(cached_after_summary.get("available") or 0)
+        else:
+            try:
+                after_upd = summarize_image_updates(
+                    self.request("GET", self._agent_path(aid, "images/updates/summary"), use_cache=False)
+                )
+                result["updates_after"] = after_upd["available"]
+            except ArcaneAPIError:
+                result["updates_after"] = 0
 
-        did_container_update = (
-            not updater_reported_zero
-            or len(fallback_info["projects_redeployed"]) > 0
-        )
         pulled_count = len(fallback_info["images_pulled"])
         redeployed_count = len(fallback_info["projects_redeployed"])
+
+        if retry_interrupted_err is not None and result["updates_after"] > 0:
+            err_label = (
+                f"HTTP {retry_interrupted_err.status_code}"
+                if retry_interrupted_err.status_code in transient_statuses
+                else retry_interrupted_err.code
+            )
+            if result["updates_after"] >= before_upd["available"] and redeployed_count == 0 and pulled_count == 0:
+                raise ArcaneAPIError(
+                    f"Arcane bulk updater on agent {aid} was repeatedly interrupted ({err_label}) "
+                    f"and per-project fallback could not apply the {result['updates_after']} pending image update(s). "
+                    f"Check `docker logs arcane-agent` on that host and Arcane Manager logs at {self.base_url}, "
+                    "or redeploy the stack(s) directly in Arcane Manager.",
+                    status_code=retry_interrupted_err.status_code,
+                    code=retry_interrupted_err.code,
+                ) from retry_interrupted_err
+            completed_count = max(0, before_upd["available"] - result["updates_after"])
+            result["warning"] = True
+            result["status"] = "completed_with_warnings"
+            result["message"] = (
+                f"Docker update partially completed after bulk updater returned {err_label} "
+                f"({completed_count} of {before_upd['available']} update(s) applied, {result['updates_after']} remaining; "
+                f"redeployed {redeployed_count} project(s)). Re-run update or inspect `docker logs arcane-agent`."
+            )
+
+        did_container_update = (
+            (not updater_reported_zero and retry_interrupted_err is None)
+            or redeployed_count > 0
+            or (retry_interrupted_err is not None and result["updates_after"] == 0)
+        )
         cve_suffix = ""
 
         if threshold != "none":
@@ -5765,6 +5941,11 @@ class ArcaneClient:
                     log(f"[Arcane] WARNING: {result['message']}")
                 elif redeployed_count > 0:
                     result["message"] = f"{action_lead} ({result['updates_after']} update(s) remaining)."
+                elif run_interrupted_err is not None:
+                    result["message"] = (
+                        f"Docker container update completed ({before_upd['available']} image update(s) processed; "
+                        "recovered cleanly after transient agent disconnect)."
+                    )
                 else:
                     result["message"] = f"Docker container update completed ({before_upd['available']} image update(s) processed)."
             elif pulled_count > 0:

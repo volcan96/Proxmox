@@ -2166,6 +2166,328 @@ def test_updater_reconnect_resilience():
     assert res_unrec["status"] == "success"
     assert unrec_polls["n"] == 2
 
+    # 6. HTTP 502 on POST /updater/run (e.g. docker-arr tunnel drop / agent self-update) recovers cleanly
+    polls_502 = {"n": 0}
+    logs_502: list[str] = []
+
+    def fake_502_recover_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            raise arcane.ArcaneAPIError(
+                "Arcane Manager lost its proxy/tunnel connection to agent agent-arr (Bad Gateway (HTTP 502))",
+                status_code=502,
+                code="ARCANE_AGENT_GATEWAY_ERROR",
+            )
+        if method == "GET" and path.endswith("/updater/status"):
+            polls_502["n"] += 1
+            if polls_502["n"] == 1:
+                raise arcane.ArcaneAPIError("Bad Gateway", status_code=502, code="ARCANE_AGENT_GATEWAY_ERROR")
+            return {"running": False, "status": "completed"}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0, "imagesUpToDate": 32}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_502_recover_req
+    client.check_agent_updates = lambda aid, **kw: {"available": 4, "total": 32}
+    res_502 = client.run_coordinated_update(
+        "agent-arr", poll_interval=0.05, poll_timeout=5.0, reconnect_grace=3.0, log_fn=logs_502.append
+    )
+    assert res_502["status"] == "success"
+    assert res_502["updates_after"] == 0
+    assert polls_502["n"] == 2
+    assert any("HTTP 502" in line and "checking updater status" in line for line in logs_502)
+    assert any("briefly disconnected during update" in line for line in logs_502)
+    assert "recovered cleanly" in res_502["message"]
+
+    # 7. HTTP 502 on POST /updater/run with updates still pending retries updater/run once and completes
+    run_attempts = {"n": 0}
+    check_calls = {"n": 0}
+    logs_retry: list[str] = []
+
+    def fake_check_updates_retry(aid, **kw):
+        check_calls["n"] += 1
+        return {"available": 4 if check_calls["n"] == 1 else 2, "total": 32}
+
+    def fake_502_then_retry_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            run_attempts["n"] += 1
+            if run_attempts["n"] == 1:
+                raise arcane.ArcaneAPIError("Bad Gateway", status_code=502, code="ARCANE_AGENT_GATEWAY_ERROR")
+            return {"success": True, "data": {"checked": 2, "updated": 2, "skipped": 0, "failed": 0, "duration": "3.1s"}}
+        if method == "GET" and path.endswith("/updater/status"):
+            return {"running": False, "status": "completed"}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 2 if run_attempts["n"] == 1 else 0, "imagesUpToDate": 32}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_502_then_retry_req
+    client.check_agent_updates = fake_check_updates_retry
+    res_retry = client.run_coordinated_update(
+        "agent-arr", poll_interval=0.05, poll_timeout=5.0, reconnect_grace=3.0, log_fn=logs_retry.append
+    )
+    assert res_retry["status"] == "success"
+    assert run_attempts["n"] == 2
+    assert res_retry["updates_after"] == 0
+    assert res_retry["updater_summary"] == {"checked": 2, "updated": 2, "skipped": 0, "failed": 0}
+    assert any("retrying updater once" in line for line in logs_retry)
+
+    # 8. Repeated HTTP 502 on bulk POST /updater/run falls back to per-project redeploy and succeeds
+    fallback_called = {"n": 0}
+    logs_fb: list[str] = []
+
+    def fake_always_502_run(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            raise arcane.ArcaneAPIError("Bad Gateway", status_code=502, code="ARCANE_AGENT_GATEWAY_ERROR")
+        if method == "GET" and path.endswith("/updater/status"):
+            return {"running": False, "status": "completed"}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0 if fallback_called["n"] else 4, "imagesUpToDate": 32}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    def fake_fallback(aid, **kw):
+        fallback_called["n"] += 1
+        return {
+            "projects_redeployed": ["media-stack"],
+            "images_pulled": ["lscr.io/linuxserver/sonarr:latest"],
+            "outdated_images": ["lscr.io/linuxserver/sonarr:latest"],
+            "patched_containers": [],
+            "direct_containers": [],
+            "unused_images": [],
+            "pull_errors": [],
+        }
+
+    orig_fallback = client._apply_pending_updates_fallback
+    client._apply_pending_updates_fallback = fake_fallback
+    client.request = fake_always_502_run
+    client.check_agent_updates = lambda aid, **kw: {"available": 0 if fallback_called["n"] else 4, "total": 32}
+    try:
+        res_fb = client.run_coordinated_update(
+            "agent-arr", poll_interval=0.05, poll_timeout=5.0, reconnect_grace=3.0, log_fn=logs_fb.append
+        )
+    finally:
+        client._apply_pending_updates_fallback = orig_fallback
+    assert res_fb["status"] == "success"
+    assert fallback_called["n"] == 1
+    assert res_fb["updates_after"] == 0
+    assert any("falling back to per-project/image updates" in line for line in logs_fb)
+
+    # 9. Repeated HTTP 502 with zero progress from fallback raises clear actionable ARCANE_AGENT_GATEWAY_ERROR
+    def fake_noop_fallback(aid, **kw):
+        return {
+            "projects_redeployed": [],
+            "images_pulled": [],
+            "outdated_images": [],
+            "patched_containers": [],
+            "direct_containers": [],
+            "unused_images": [],
+            "pull_errors": [],
+        }
+
+    client._apply_pending_updates_fallback = fake_noop_fallback
+    client.request = lambda method, path, body=None, **kw: (
+        (_ for _ in ()).throw(arcane.ArcaneAPIError("Bad Gateway", status_code=502, code="ARCANE_AGENT_GATEWAY_ERROR"))
+        if method == "POST" and path.endswith("/updater/run")
+        else ({"running": False, "status": "completed"} if path.endswith("/updater/status") else {"imagesWithUpdates": 4, "imagesUpToDate": 28})
+    )
+    client.check_agent_updates = lambda aid, **kw: {"available": 4, "total": 32}
+    try:
+        client.run_coordinated_update("agent-arr", poll_interval=0.05, poll_timeout=5.0, reconnect_grace=2.0, log_fn=lambda _m: None)
+        raise AssertionError("Expected ARCANE_AGENT_GATEWAY_ERROR when repeated 502 makes zero progress")
+    except arcane.ArcaneAPIError as err:
+        assert err.code == "ARCANE_AGENT_GATEWAY_ERROR"
+        assert err.status_code == 502
+        assert "docker logs arcane-agent" in str(err)
+    finally:
+        client._apply_pending_updates_fallback = orig_fallback
+
+    # 10. ArcaneClient.request classifies raw HTTP 502/504 on /api/agents/<id>/... as ARCANE_AGENT_GATEWAY_ERROR
+    class _Fake502Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    srv_502 = ThreadingHTTPServer(("127.0.0.1", 0), _Fake502Handler)
+    t_502 = threading.Thread(target=srv_502.serve_forever, daemon=True)
+    t_502.start()
+    try:
+        raw_client = arcane.ArcaneClient(f"http://127.0.0.1:{srv_502.server_port}", "arc_test_key_1234567890", verify_tls=True)
+        try:
+            raw_client.request("POST", "/api/agents/agent-arr/updater/run", {})
+            raise AssertionError("Expected ARCANE_AGENT_GATEWAY_ERROR for HTTP 502")
+        except arcane.ArcaneAPIError as err:
+            assert err.code == "ARCANE_AGENT_GATEWAY_ERROR"
+            assert err.status_code == 502
+            assert "Bad Gateway (HTTP 502)" in str(err)
+            assert "docker logs arcane-agent" in str(err)
+    finally:
+        srv_502.shutdown()
+        srv_502.server_close()
+
+
+    # 6. HTTP 502 on POST /updater/run (e.g. docker-arr tunnel drop / agent self-update) recovers cleanly
+    polls_502 = {"n": 0}
+    logs_502: list[str] = []
+
+    def fake_502_recover_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            raise arcane.ArcaneAPIError(
+                "Arcane Manager lost its proxy/tunnel connection to agent agent-arr (Bad Gateway (HTTP 502))",
+                status_code=502,
+                code="ARCANE_AGENT_GATEWAY_ERROR",
+            )
+        if method == "GET" and path.endswith("/updater/status"):
+            polls_502["n"] += 1
+            if polls_502["n"] == 1:
+                raise arcane.ArcaneAPIError("Bad Gateway", status_code=502, code="ARCANE_AGENT_GATEWAY_ERROR")
+            return {"running": False, "status": "completed"}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0, "imagesUpToDate": 32}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_502_recover_req
+    client.check_agent_updates = lambda aid, **kw: {"available": 4, "total": 32}
+    res_502 = client.run_coordinated_update(
+        "agent-arr", poll_interval=0.05, poll_timeout=5.0, reconnect_grace=3.0, log_fn=logs_502.append
+    )
+    assert res_502["status"] == "success"
+    assert res_502["updates_after"] == 0
+    assert polls_502["n"] == 2
+    assert any("HTTP 502" in line and "checking updater status" in line for line in logs_502)
+    assert any("briefly disconnected during update" in line for line in logs_502)
+    assert "recovered cleanly" in res_502["message"]
+
+    # 7. HTTP 502 on POST /updater/run with updates still pending retries updater/run once and completes
+    run_attempts = {"n": 0}
+    check_calls = {"n": 0}
+    logs_retry: list[str] = []
+
+    def fake_check_updates_retry(aid, **kw):
+        check_calls["n"] += 1
+        return {"available": 4 if check_calls["n"] == 1 else 2, "total": 32}
+
+    def fake_502_then_retry_req(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            run_attempts["n"] += 1
+            if run_attempts["n"] == 1:
+                raise arcane.ArcaneAPIError("Bad Gateway", status_code=502, code="ARCANE_AGENT_GATEWAY_ERROR")
+            return {"success": True, "data": {"checked": 2, "updated": 2, "skipped": 0, "failed": 0, "duration": "3.1s"}}
+        if method == "GET" and path.endswith("/updater/status"):
+            return {"running": False, "status": "completed"}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 2 if run_attempts["n"] == 1 else 0, "imagesUpToDate": 32}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client.request = fake_502_then_retry_req
+    client.check_agent_updates = fake_check_updates_retry
+    res_retry = client.run_coordinated_update(
+        "agent-arr", poll_interval=0.05, poll_timeout=5.0, reconnect_grace=3.0, log_fn=logs_retry.append
+    )
+    assert res_retry["status"] == "success"
+    assert run_attempts["n"] == 2
+    assert res_retry["updates_after"] == 0
+    assert res_retry["updater_summary"] == {"checked": 2, "updated": 2, "skipped": 0, "failed": 0}
+    assert any("retrying updater once" in line for line in logs_retry)
+
+    # 8. Repeated HTTP 502 on bulk POST /updater/run falls back to per-project redeploy and succeeds
+    fallback_called = {"n": 0}
+    logs_fb: list[str] = []
+
+    def fake_always_502_run(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            raise arcane.ArcaneAPIError("Bad Gateway", status_code=502, code="ARCANE_AGENT_GATEWAY_ERROR")
+        if method == "GET" and path.endswith("/updater/status"):
+            return {"running": False, "status": "completed"}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": 0 if fallback_called["n"] else 4, "imagesUpToDate": 32}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    def fake_fallback(aid, **kw):
+        fallback_called["n"] += 1
+        return {
+            "projects_redeployed": ["media-stack"],
+            "images_pulled": ["lscr.io/linuxserver/sonarr:latest"],
+            "outdated_images": ["lscr.io/linuxserver/sonarr:latest"],
+            "patched_containers": [],
+            "direct_containers": [],
+            "unused_images": [],
+            "pull_errors": [],
+        }
+
+    orig_fallback = client._apply_pending_updates_fallback
+    client._apply_pending_updates_fallback = fake_fallback
+    client.request = fake_always_502_run
+    client.check_agent_updates = lambda aid, **kw: {"available": 0 if fallback_called["n"] else 4, "total": 32}
+    try:
+        res_fb = client.run_coordinated_update(
+            "agent-arr", poll_interval=0.05, poll_timeout=5.0, reconnect_grace=3.0, log_fn=logs_fb.append
+        )
+    finally:
+        client._apply_pending_updates_fallback = orig_fallback
+    assert res_fb["status"] == "success"
+    assert fallback_called["n"] == 1
+    assert res_fb["updates_after"] == 0
+    assert any("falling back to per-project/image updates" in line for line in logs_fb)
+
+    # 9. Repeated HTTP 502 with zero progress from fallback raises clear actionable ARCANE_AGENT_GATEWAY_ERROR
+    def fake_noop_fallback(aid, **kw):
+        return {
+            "projects_redeployed": [],
+            "images_pulled": [],
+            "outdated_images": [],
+            "patched_containers": [],
+            "direct_containers": [],
+            "unused_images": [],
+            "pull_errors": [],
+        }
+
+    client._apply_pending_updates_fallback = fake_noop_fallback
+    client.request = lambda method, path, body=None, **kw: (
+        (_ for _ in ()).throw(arcane.ArcaneAPIError("Bad Gateway", status_code=502, code="ARCANE_AGENT_GATEWAY_ERROR"))
+        if method == "POST" and path.endswith("/updater/run")
+        else ({"running": False, "status": "completed"} if path.endswith("/updater/status") else {"imagesWithUpdates": 4, "imagesUpToDate": 28})
+    )
+    client.check_agent_updates = lambda aid, **kw: {"available": 4, "total": 32}
+    try:
+        client.run_coordinated_update("agent-arr", poll_interval=0.05, poll_timeout=5.0, reconnect_grace=2.0, log_fn=lambda _m: None)
+        raise AssertionError("Expected ARCANE_AGENT_GATEWAY_ERROR when repeated 502 makes zero progress")
+    except arcane.ArcaneAPIError as err:
+        assert err.code == "ARCANE_AGENT_GATEWAY_ERROR"
+        assert err.status_code == 502
+        assert "docker logs arcane-agent" in str(err)
+    finally:
+        client._apply_pending_updates_fallback = orig_fallback
+
+    # 10. ArcaneClient.request classifies raw HTTP 502/504 on /api/agents/<id>/... as ARCANE_AGENT_GATEWAY_ERROR
+    class _Fake502Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    srv_502 = ThreadingHTTPServer(("127.0.0.1", 0), _Fake502Handler)
+    t_502 = threading.Thread(target=srv_502.serve_forever, daemon=True)
+    t_502.start()
+    try:
+        raw_client = arcane.ArcaneClient(f"http://127.0.0.1:{srv_502.server_port}", "arc_test_key_1234567890", verify_tls=True)
+        try:
+            raw_client.request("POST", "/api/agents/agent-arr/updater/run", {})
+            raise AssertionError("Expected ARCANE_AGENT_GATEWAY_ERROR for HTTP 502")
+        except arcane.ArcaneAPIError as err:
+            assert err.code == "ARCANE_AGENT_GATEWAY_ERROR"
+            assert err.status_code == 502
+            assert "Bad Gateway (HTTP 502)" in str(err)
+            assert "docker logs arcane-agent" in str(err)
+    finally:
+        srv_502.shutdown()
+        srv_502.server_close()
+
+
 
 def test_patch_gomap_summaries_clean_skip_and_reconnect_handling():
     # 1. Go-map shaped POST /images/vulnerabilities/summaries targets ONLY vulnerable non-patched images

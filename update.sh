@@ -1366,6 +1366,14 @@ ARGUMENTS () {
         ;;
       -c) RICM=true ;;
       -w) WELCOME_SCREEN=true ;;
+      -f|--force-all)
+        export UU_FORCE_ALL=true
+        APPLY_FORCE_ALL_OVERRIDE
+        ;;
+      --include-stopped)
+        export UU_FORCE_INCLUDE_STOPPED=true
+        APPLY_FORCE_ALL_OVERRIDE
+        ;;
       host)
         COMMAND=true
         TAG_LOG=true
@@ -1475,6 +1483,8 @@ USAGE () {
     echo -e "{COMMAND}:"
     echo -e "========="
     echo -e "  -s --silent          Silent / Headless Mode"
+    echo -e "  -f --force-all       Bypass include/exclude filters for this update (safety rules remain active)"
+    echo -e "  --include-stopped    With --force-all, also update stopped guests"
     echo -e "  -h --help            Show help menu"
     echo -e "  -v --version         Show The Ultimate Updater version"
     echo -e "  -dist-upgrade        Run distribution upgrade (Debian 12 -> 13)"
@@ -1789,7 +1799,9 @@ READ_CONFIG () {
   INCLUDE_FSTRIM=$(awk -F'"' '/^INCLUDE_FSTRIM=/ {print $2}' "$CONFIG_FILE")
   FSTRIM_WITH_MOUNTPOINT=$(awk -F'"' '/^FSTRIM_WITH_MOUNTPOINT=/ {print $2}' "$CONFIG_FILE")
   PACMAN_ENVIRONMENT=$(awk -F'"' '/^PACMAN_ENVIRONMENT=/ {print $2}' "$CONFIG_FILE")
-  if declare -f apply_only_exclude_tags >/dev/null 2>&1; then
+  if [[ "${UU_FORCE_ALL:-false}" == true ]]; then
+    APPLY_FORCE_ALL_OVERRIDE
+  elif declare -f apply_only_exclude_tags >/dev/null 2>&1; then
     export UU_FILTER_SCOPE=update
     if ! apply_only_exclude_tags ONLY EXCLUDED &&
       [[ "${TARGET_SELECTION_RUNTIME_ERROR:-false}" == true ]]; then
@@ -1805,6 +1817,29 @@ READ_CONFIG () {
   EMAIL_SENDER="${EMAIL_SENDER:-$USER}"
   if declare -f STATUS_MODEL_EXPAND_SENDER >/dev/null 2>&1; then
     EMAIL_SENDER=$(STATUS_MODEL_EXPAND_SENDER "$EMAIL_SENDER")
+  fi
+}
+
+APPLY_FORCE_ALL_OVERRIDE () {
+  if [[ "${UU_FORCE_ALL:-false}" == true ]]; then
+    EXCLUDED=""
+    ONLY=""
+    USE_INTERNAL_TARGET_SELECTION=false
+    WITH_HOST=true
+    WITH_LXC=true
+    WITH_VM=true
+    if [[ "${UU_FORCE_INCLUDE_STOPPED:-false}" == true ]]; then
+      STOPPED_CONTAINER=true
+      STOPPED_VM=true
+    fi
+    if [[ "${UU_FORCE_BANNER_SHOWN:-false}" != true ]]; then
+      UU_FORCE_BANNER_SHOWN=true
+      if [[ "${UU_FORCE_INCLUDE_STOPPED:-false}" == true ]]; then
+        echo -e "ℹ ${OR:-}Force update active: bypassing include/exclude filters and including stopped guests (safety rules remain active).${CL:-}\n"
+      else
+        echo -e "ℹ ${OR:-}Force update active: bypassing include/exclude filters for this run (configured filters & safety rules remain active).${CL:-}\n"
+      fi
+    fi
   fi
 }
 
@@ -3032,6 +3067,12 @@ UPDATE_HOST () {
   fi
   if [[ "${UU_DEFER_UPDATE_MAIL:-false}" == true ]]; then
     remote_update_env+='UU_DEFER_UPDATE_MAIL=true '
+  fi
+  if [[ "${UU_FORCE_ALL:-false}" == true ]]; then
+    remote_update_env+='UU_FORCE_ALL=true '
+  fi
+  if [[ "${UU_FORCE_INCLUDE_STOPPED:-false}" == true ]]; then
+    remote_update_env+='UU_FORCE_INCLUDE_STOPPED=true '
   fi
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
     remote_workspace="/tmp/ultimate-updater-update-node-$$-$RANDOM-$RANDOM"

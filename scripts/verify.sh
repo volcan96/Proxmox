@@ -119,6 +119,7 @@ shell_tests=(
   tests/test-post-update-decouple-dedup.sh
   tests/test-trace-locale-clockskew.sh
   tests/test-summary-and-remote-sync.sh
+  tests/test-force-all-bypass.sh
 )
 
 shell_count=0

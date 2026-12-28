@@ -68,6 +68,9 @@ external_selection_allows() {
     update) only_key=ONLY; exclude_key=EXCLUDE ;;
     *) return 2 ;;
   esac
+  if [[ "${UU_FORCE_ALL:-false}" == true ]]; then
+    return 0
+  fi
   if external_internal_selection_enabled && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
     TARGET_SELECTION_FILE="${UU_TARGET_SELECTION_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/target-selection.json}" \
       USE_INTERNAL_TARGET_SELECTION=true TARGET_SELECTION_ALLOWS "$mode" "external:$target" "${UU_FILTER_ELIGIBLE_IDS:-external:$target}" || return 1

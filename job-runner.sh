@@ -1430,6 +1430,8 @@ start_global_job() {
     "--setenv=UU_API_REBOOT_ALLOWED=false"
   )
   [[ -n "${UU_TARGET_SELECTION_FILE:-}" ]] && systemd_env+=("--setenv=UU_TARGET_SELECTION_FILE=$UU_TARGET_SELECTION_FILE")
+  [[ "${UU_FORCE_ALL:-false}" == true ]] && systemd_env+=("--setenv=UU_FORCE_ALL=true")
+  [[ "${UU_FORCE_INCLUDE_STOPPED:-false}" == true ]] && systemd_env+=("--setenv=UU_FORCE_INCLUDE_STOPPED=true")
   if [[ "${UU_DEFER_NOTIFICATION:-false}" == true ]]; then
     systemd_env+=("--setenv=UU_DEFER_NOTIFICATION=true")
   fi
@@ -1906,7 +1908,7 @@ start_check_job() {
   append_apprise_runtime_env systemd_env || return 78
   [[ -x "$cli" ]] || { printf 'CLI is not executable: %s\n' "$cli" >&2; return 1; }
   valid_target "$target" || { printf 'Unsupported check target: %s\n' "$target" >&2; return 2; }
-  [[ "$mode" == target || "$mode" == node || "$mode" == all ]] || return 2
+  [[ "$mode" == target || "$mode" == node || "$mode" == all || "$mode" == stale ]] || return 2
   command -v systemd-run >/dev/null 2>&1 || { printf 'systemd-run is required to start check jobs.\n' >&2; return 5; }
   [[ "$EUID" -eq 0 ]] || { printf 'Starting check jobs requires root.\n' >&2; return 2; }
   ensure_state_dir || return 1
@@ -1947,6 +1949,9 @@ start_check_job() {
   fi
   [[ "${UU_WINDOWS_HISTORY_ONLY:-false}" == true ]] && systemd_env+=("--setenv=UU_WINDOWS_HISTORY_ONLY=true")
   [[ -n "${UU_TARGET_SELECTION_FILE:-}" ]] && systemd_env+=("--setenv=UU_TARGET_SELECTION_FILE=$UU_TARGET_SELECTION_FILE")
+  [[ "${UU_FORCE_ALL:-false}" == true ]] && systemd_env+=("--setenv=UU_FORCE_ALL=true")
+  [[ "${UU_FORCE_INCLUDE_STOPPED:-false}" == true ]] && systemd_env+=("--setenv=UU_FORCE_INCLUDE_STOPPED=true")
+  [[ -n "${UU_STALE_MAX_AGE_HOURS:-}" ]] && systemd_env+=("--setenv=UU_STALE_MAX_AGE_HOURS=$UU_STALE_MAX_AGE_HOURS")
   [[ "${UU_REMOTE_TRACE:-false}" == true ]] && systemd_env+=("--setenv=UU_REMOTE_TRACE=true")
   if configured_debug_enabled || [[ "${UU_DEBUG_TRACE:-false}" == true ]]; then
     systemd_env+=("--setenv=UU_JOB_TRACE_FILE=$(trace_log_file "$unit")")
@@ -2654,6 +2659,13 @@ run_check_job() {
     all)
       write_job_progress "$unit" 0 0 "Discovering targets…"
       if [[ "$interactive" == true ]]; then UU_CHECK_JOB_EXECUTION=true "$cli" check; else UU_CHECK_JOB_EXECUTION=true "$cli" check </dev/null; fi ;;
+    stale)
+      write_job_progress "$unit" 0 0 "Scanning stale and excluded targets…"
+      if [[ "$interactive" == true ]]; then
+        UU_CHECK_JOB_EXECUTION=true "$cli" check-stale --max-age-hours "${UU_STALE_MAX_AGE_HOURS:-24}"
+      else
+        UU_CHECK_JOB_EXECUTION=true "$cli" check-stale --max-age-hours "${UU_STALE_MAX_AGE_HOURS:-24}" </dev/null
+      fi ;;
   esac
   exit_code=$?
   if cancel_requested "$unit"; then

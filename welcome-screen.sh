@@ -209,6 +209,9 @@ VERSION_CHECK
 READ_WRITE_CONFIG
 if TIME_CALCULTION; then
   echo -e "     Last Update Check: $AGE_TEXT\n"
+  if [[ "$AGE_TEXT" == *"most recent"* ]]; then
+    echo -e "     ${BL}Tip:${CL} Run 'ultimate-updater check --force-all' or 'ultimate-updater check-stale' to refresh stale/excluded systems."
+  fi
   echo
 fi
 if [[ -f "$LOCAL_FILES/status.json" ]]; then

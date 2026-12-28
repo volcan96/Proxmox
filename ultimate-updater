@@ -122,11 +122,15 @@ Usage: $(basename "$0") COMMAND [TARGET|OPTIONS]
 
 Commands:
   list                    List known local Proxmox and inventory targets
-  check [TARGET]          Run the existing check, optionally for one target
+  check [--force-all] [--include-stopped] [TARGET]
+                          Run check (with --force-all, bypass include/exclude filters)
+  check-stale [--max-age-hours N] [--include-stopped]
+                          Refresh targets with stale (>N h, default 24), failed, or excluded status
   update TARGET [--without-verified-backup]
                           Start an update job; External targets require recent backup verification
   job attach JOB_ID       Attach to a running interactive CLI job
-  update-all              Start the configured cluster-wide update job
+  update-all [--force-all] [--include-stopped]
+                          Start cluster-wide update (--force-all bypasses include/exclude filters; safety rules stay active)
   check-node NODE         Check one Proxmox node host only
   update-node NODE        Update one Proxmox node host only
   external setup TARGET   Prepare an External SSH target and local settings
@@ -1729,6 +1733,155 @@ run_check() {
   return "$check_result"
 }
 
+list_stale_targets() {
+  local status_file="${1:-$STATUS_FILE}" max_age_hours="${2:-24}" include_stopped="${3:-false}"
+  [[ -f "$status_file" ]] || return 0
+  python3 - "$status_file" "$max_age_hours" "$include_stopped" <<'PY'
+import json
+import re
+import sys
+import time
+from datetime import datetime
+
+status_file = sys.argv[1]
+max_age_seconds = max(1, int(sys.argv[2])) * 3600
+include_stopped = sys.argv[3].lower() == "true"
+
+try:
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError):
+    raise SystemExit(0)
+
+targets = payload.get("targets") if isinstance(payload, dict) else []
+if not isinstance(targets, list):
+    raise SystemExit(0)
+
+now = time.time()
+for target in targets:
+    if not isinstance(target, dict):
+        continue
+    raw_id = str(target.get("id") or "").strip()
+    if not raw_id:
+        continue
+    t_type = str(target.get("type") or "").strip().lower()
+    check_status = str(target.get("check_status") or "").strip().lower()
+    if check_status == "stopped" and not include_stopped:
+        continue
+    if check_status == "unsupported":
+        continue
+
+    reason = ""
+    if check_status in {"error", "offline", "not_checked", "skipped"}:
+        reason = f"status={check_status}"
+    elif check_status == "stopped" and include_stopped:
+        reason = "status=stopped"
+    else:
+        raw_ts = target.get("package_checked_at") or target.get("last_check")
+        if not raw_ts or not isinstance(raw_ts, str):
+            reason = "never_checked"
+        else:
+            try:
+                ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                reason = "invalid_timestamp"
+            else:
+                age_sec = max(0, int(now - ts))
+                if age_sec >= max_age_seconds:
+                    age_hours = age_sec // 3600
+                    reason = f"age={age_hours}h"
+    if not reason:
+        continue
+
+    name = str(target.get("name") or "").strip()
+    if t_type == "host":
+        token = str(target.get("node") or re.sub(r"^host:", "", raw_id)).strip()
+        label = token
+        kind = "host"
+    elif t_type == "external":
+        token = re.sub(r"^external:", "", raw_id)
+        label = name or token
+        kind = "external"
+    else:
+        token = re.sub(r"^(guest:|lxc:|vm:)", "", raw_id)
+        label = f"{token} {name}" if name and name != token else token
+        kind = t_type or "guest"
+    if token:
+        print(f"{kind}|{token}|{label}|{reason}")
+PY
+}
+
+run_check_stale() {
+  local max_age_hours="${1:-24}"
+  if [[ ! "$max_age_hours" =~ ^[0-9]+$ || "$max_age_hours" -lt 1 || "$max_age_hours" -gt 8760 ]]; then
+    printf 'ultimate-updater: --max-age-hours must be an integer between 1 and 8760 (got %s)\n' "$max_age_hours" >&2
+    return 2
+  fi
+  if [[ "${UU_CHECK_JOB_EXECUTION:-false}" != true ]]; then
+    require_file "$JOB_RUNNER" "job runner" || return 1
+    if interactive_requested; then
+      UU_JOB_INTERACTIVE=true UU_STALE_MAX_AGE_HOURS="$max_age_hours" \
+        "$JOB_RUNNER" start-check all-systems "$SCRIPT_DIR/ultimate-updater" stale
+    else
+      UU_STALE_MAX_AGE_HOURS="$max_age_hours" \
+        "$JOB_RUNNER" start-check all-systems "$SCRIPT_DIR/ultimate-updater" stale
+    fi
+    return $?
+  fi
+  if [[ ! -f "$STATUS_FILE" ]]; then
+    printf 'No status file found at %s; running forced full check instead.\n' "$STATUS_FILE"
+    UU_FORCE_ALL=true run_check
+    return $?
+  fi
+  local -a stale_lines=()
+  local line=""
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && stale_lines+=("$line")
+  done < <(list_stale_targets "$STATUS_FILE" "$max_age_hours" "${UU_FORCE_INCLUDE_STOPPED:-false}")
+
+  local total="${#stale_lines[@]}"
+  if [[ "$total" -eq 0 ]]; then
+    printf 'All recorded systems have fresh check data (within %sh); nothing to refresh.\n' "$max_age_hours"
+    return 0
+  fi
+
+  printf 'Refreshing %s stale/excluded/failed target(s) (threshold: %sh):\n' "$total" "$max_age_hours"
+  local idx=0 ok_count=0 fail_count=0 kind="" token="" label="" reason="" rc=0
+  for line in "${stale_lines[@]}"; do
+    IFS='|' read -r kind token label reason <<<"$line"
+    idx=$((idx + 1))
+    printf '  [%s/%s] %s (%s)\n' "$idx" "$total" "$label" "$reason"
+    if [[ -n "${UU_JOB_PROGRESS_FILE:-}" ]]; then
+      python3 - "$UU_JOB_PROGRESS_FILE" "$idx" "$total" "Refreshing $label ($idx/$total)…" <<'PY' 2>/dev/null || true
+import json, sys, time
+path, cur, tot, msg = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+pct = int(round((cur - 1) * 100 / max(tot, 1)))
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump({"percent": pct, "completed": cur - 1, "total": tot, "label": msg, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, fh)
+PY
+    fi
+    rc=0
+    if [[ "$kind" == host ]]; then
+      UU_FORCE_ALL=true run_node_check "$token" || rc=$?
+    else
+      UU_FORCE_ALL=true run_check "$token" || rc=$?
+    fi
+    if [[ "$rc" -eq 0 ]]; then
+      ok_count=$((ok_count + 1))
+    else
+      fail_count=$((fail_count + 1))
+    fi
+  done
+
+  printf 'Stale target refresh finished: %s ok, %s failed (of %s target(s)).\n' "$ok_count" "$fail_count" "$total"
+  if [[ "$fail_count" -eq 0 ]]; then
+    return 0
+  elif [[ "$ok_count" -gt 0 ]]; then
+    return "$CHECK_WARNING_RC"
+  fi
+  return 1
+}
+
 run_update() {
   require_file "$JOB_RUNNER" "job runner" || return 1
   local target="${1:-}" kind override="${2:-false}"
@@ -1830,15 +1983,58 @@ case "$command" in
     "$JOB_RUNNER" "$2" "$3"
     ;;
   check)
-    [[ $# -le 2 ]] || { usage >&2; exit 2; }
-    run_check "${2:-}"
+    shift
+    check_target=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -f|--force-all) export UU_FORCE_ALL=true ;;
+        --include-stopped) export UU_FORCE_INCLUDE_STOPPED=true ;;
+        -*) usage >&2; exit 2 ;;
+        *)
+          [[ -z "$check_target" ]] || { usage >&2; exit 2; }
+          check_target="$1"
+          ;;
+      esac
+      shift
+    done
+    run_check "$check_target"
+    ;;
+  check-stale)
+    shift
+    stale_hours="${UU_STALE_MAX_AGE_HOURS:-24}"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --max-age-hours)
+          [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+          stale_hours="$2"
+          shift
+          ;;
+        --max-age-hours=*)
+          stale_hours="${1#*=}"
+          ;;
+        --include-stopped)
+          export UU_FORCE_INCLUDE_STOPPED=true
+          ;;
+        *) usage >&2; exit 2 ;;
+      esac
+      shift
+    done
+    run_check_stale "$stale_hours"
     ;;
   update)
     [[ $# -eq 2 || ( $# -eq 3 && "$3" == "--without-verified-backup" ) ]] || { usage >&2; exit 2; }
     if [[ $# -eq 3 ]]; then run_update "$2" true; else run_update "$2" false; fi
     ;;
   update-all)
-    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    shift
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -f|--force-all) export UU_FORCE_ALL=true ;;
+        --include-stopped) export UU_FORCE_INCLUDE_STOPPED=true ;;
+        *) usage >&2; exit 2 ;;
+      esac
+      shift
+    done
     external_backup_blockers || exit $?
     require_file "$JOB_RUNNER" "job runner" || exit 1
     require_file "$UPDATE_SCRIPT" "update script" || exit 1
