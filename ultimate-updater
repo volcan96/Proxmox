@@ -1491,6 +1491,13 @@ if result != 0 or target.get("check_status") == "error":
     print(f"CHECK {label} failed{suffix}")
 elif target.get("reachable") is False or target.get("check_status") == "offline":
     print(f"CHECK {label} offline")
+elif target.get("package_data_invalidated") is True:
+    # The check ran but its package result was not accepted (for example a
+    # mutation is still reserved).  The stored count predates the last
+    # update, so do not present it as this check's result.
+    checked_at = str(target.get("package_checked_at") or "")[:16].replace("T", " ")
+    since = f" (last valid count {checked_at} UTC)" if checked_at else ""
+    print(f"CHECK {label} completed: package data still stale{since}")
 else:
     updates = target.get("updates")
     available = updates.get("available") if isinstance(updates, dict) else None

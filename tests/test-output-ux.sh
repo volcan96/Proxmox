@@ -72,6 +72,17 @@ check_output=$(PATH="$WORK_DIR/bin:$PATH" UU_CHECK_JOB_EXECUTION=true UU_LOCAL_F
 diff -u "$ROOT_DIR/tests/golden/check-no-updates.txt" <(printf '%s\n' "$check_output")
 grep -Fq '0 updates available' <<<"$check_output"
 
+# A check whose package result was not accepted must not repeat the old count.
+cat > "$WORK_DIR/check-updates.sh" <<'SH'
+#!/bin/bash
+cat > "$UU_LOCAL_FILES/status.json" <<'JSON'
+{"schema_version":1,"targets":[{"id":"910","type":"lxc","name":"debian12","reachable":true,"updates":{"available":1},"check_status":"ok","package_data_invalidated":true,"package_checked_at":"2026-12-23T17:53:56.270588Z"}]}
+JSON
+SH
+stale_output=$(PATH="$WORK_DIR/bin:$PATH" UU_CHECK_JOB_EXECUTION=true UU_LOCAL_FILES="$WORK_DIR" "$ROOT_DIR/ultimate-updater" check 910)
+grep -Fq 'CHECK 910 · debian12 completed: package data still stale (last valid count 2026-12-23 17:53 UTC)' <<<"$stale_output"
+if grep -Fq '1 updates available' <<<"$stale_output"; then exit 1; fi
+
 for golden in "$ROOT_DIR"/tests/golden/*.txt; do
   if grep -Pq $'\033\\[[0-9;]*[A-Za-z]' "$golden"; then exit 1; fi
   awk 'length($0) <= 160 { next } { exit 1 }' "$golden"
