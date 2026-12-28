@@ -96,7 +96,7 @@ remote_check() {
   apt_count_command_no_refresh=$(UU_APT_COUNT_SKIP_REFRESH=true APT_COUNT_REMOTE_COMMAND) || return 1
   rpm_count_command=$(RPM_COUNT_REMOTE_COMMAND) || return 1
   RUN_SSH_IDENTITY_FILE="$EXTERNAL_IDENTITY_FILE" RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" \
-    "UU_EXTERNAL_TARGET_NAME=$EXTERNAL_TARGET UU_EXTERNAL_HELPER_PATH=$(printf '%q' "$EXTERNAL_HELPER_PATH") UU_EXTERNAL_HELPER_VERSION=$(printf '%q' "$EXTERNAL_HELPER_VERSION") UU_APT_COUNT_COMMAND=$(printf '%q' "$apt_count_command") UU_APT_COUNT_COMMAND_NO_REFRESH=$(printf '%q' "$apt_count_command_no_refresh") UU_RPM_COUNT_COMMAND=$(printf '%q' "$rpm_count_command") bash -s" <<'REMOTE_CHECK'
+    "UU_EXTERNAL_TARGET_NAME=$EXTERNAL_TARGET UU_EXTERNAL_HELPER_PATH=$(printf '%q' "$EXTERNAL_HELPER_PATH") UU_EXTERNAL_HELPER_VERSION=$(printf '%q' "$EXTERNAL_HELPER_VERSION") UU_APT_COUNT_SKIP_REFRESH=$(printf '%q' "${UU_APT_COUNT_SKIP_REFRESH:-false}") UU_FORCE_ALL=$(printf '%q' "${UU_FORCE_ALL:-false}") UU_APT_COUNT_COMMAND=$(printf '%q' "$apt_count_command") UU_APT_COUNT_COMMAND_NO_REFRESH=$(printf '%q' "$apt_count_command_no_refresh") UU_RPM_COUNT_COMMAND=$(printf '%q' "$rpm_count_command") bash -s" <<'REMOTE_CHECK'
 set -u
 config=/etc/ultimate-updater/external.conf
 config_value() {
@@ -144,7 +144,7 @@ if ! awk -F= '
   printf 'UU_RESULT|error|unknown|unknown|null|null||EXTERNAL_CONFIG_INVALID|local External config is invalid\n'
   exit 27
 fi
-if ! filter_allows check "${UU_EXTERNAL_TARGET_NAME:-$(hostname)}"; then
+if [ "${UU_FORCE_ALL:-false}" != true ] && ! filter_allows check "${UU_EXTERNAL_TARGET_NAME:-$(hostname)}"; then
   printf 'UU_RESULT|skipped|%s|%s|null|null||EXTERNAL_FILTERED|excluded by local check filter\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
   exit 0
 fi
@@ -166,24 +166,33 @@ if [ "$updater" = apt ]; then
   # fall back to unrestricted sudo or stale cached counts.
   helper="${UU_EXTERNAL_HELPER_PATH:-/usr/local/sbin/ultimate-updater-external}"
   if [ "$(id -u)" -eq 0 ]; then
-    apt_counts=$(bash -c "$UU_APT_COUNT_COMMAND") || {
-      printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_CHECK_FAILED|structured APT metadata query failed\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
-      exit 25
-    }
+    if [ "${UU_APT_COUNT_SKIP_REFRESH:-false}" = true ]; then
+      apt_counts=$(bash -c "$UU_APT_COUNT_COMMAND_NO_REFRESH") || {
+        printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_CHECK_FAILED|structured APT metadata query failed\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
+        exit 25
+      }
+    else
+      apt_counts=$(bash -c "$UU_APT_COUNT_COMMAND") || {
+        printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_CHECK_FAILED|structured APT metadata query failed\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
+        exit 25
+      }
+    fi
   else
-    if ! command -v sudo >/dev/null 2>&1 || [ ! -f "$helper" ] || [ -L "$helper" ] ||
-      [ "$(stat -c '%u %a' "$helper" 2>/dev/null || true)" != '0 755' ]; then
-      printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_REFRESH_PRIVILEGE_REQUIRED|non-root External user has no verified APT refresh helper\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
-      exit 28
-    fi
-    helper_version=$($helper version 2>/dev/null || true)
-    if [ "$helper_version" != "ultimate-updater-external ${UU_EXTERNAL_HELPER_VERSION:-1}" ]; then
-      printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_REFRESH_PRIVILEGE_REQUIRED|External APT refresh helper is unavailable\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
-      exit 28
-    fi
-    if ! sudo -n "$helper" apt-refresh >/dev/null 2>&1; then
-      printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_REFRESH_PRIVILEGE_REQUIRED|External APT refresh privilege was not granted\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
-      exit 28
+    if [ "${UU_APT_COUNT_SKIP_REFRESH:-false}" != true ]; then
+      if ! command -v sudo >/dev/null 2>&1 || [ ! -f "$helper" ] || [ -L "$helper" ] ||
+        [ "$(stat -c '%u %a' "$helper" 2>/dev/null || true)" != '0 755' ]; then
+        printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_REFRESH_PRIVILEGE_REQUIRED|non-root External user has no verified APT refresh helper\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
+        exit 28
+      fi
+      helper_version=$($helper version 2>/dev/null || true)
+      if [ "$helper_version" != "ultimate-updater-external ${UU_EXTERNAL_HELPER_VERSION:-1}" ]; then
+        printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_REFRESH_PRIVILEGE_REQUIRED|External APT refresh helper is unavailable\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
+        exit 28
+      fi
+      if ! sudo -n "$helper" apt-refresh >/dev/null 2>&1; then
+        printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_REFRESH_PRIVILEGE_REQUIRED|External APT refresh privilege was not granted\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
+        exit 28
+      fi
     fi
     apt_counts=$(bash -c "$UU_APT_COUNT_COMMAND_NO_REFRESH") || {
       printf 'UU_RESULT|error|%s|%s|null|null|apt|APT_CHECK_FAILED|structured APT metadata query failed after refresh\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
@@ -255,11 +264,13 @@ check_target() {
   result=$(remote_check 2>&1)
   rc=$?
   if [[ $rc -ne 0 && "$result" != UU_RESULT\|* ]]; then
-    code=$(CLASSIFY_SSH_EXIT "$rc")
-    if [[ "$code" == SSH_TIMEOUT || "$code" == SSH_CONNECTION_FAILED ]]; then
-      record_check_error false offline "$code" "SSH transport failed: $result"
-    else
-      record_check_error true error "$code" "Remote check command failed: $result"
+    if [[ "${UU_POST_UPDATE_REFRESH:-false}" != true ]]; then
+      code=$(CLASSIFY_SSH_EXIT "$rc")
+      if [[ "$code" == SSH_TIMEOUT || "$code" == SSH_CONNECTION_FAILED ]]; then
+        record_check_error false offline "$code" "SSH transport failed: $result"
+      else
+        record_check_error true error "$code" "Remote check command failed: $result"
+      fi
     fi
     printf 'external-linux: %s: %s\n' "$EXTERNAL_TARGET" "$result" >&2
     return 1
@@ -267,7 +278,9 @@ check_target() {
   IFS='|' read -r marker check_status os_name os_version updates reboot updater code message \
     normal_updates security_updates security_split_supported package_details_encoded <<< "$result"
   if [[ "$marker" != UU_RESULT ]]; then
-    record_check_error true error REMOTE_CHECK_FAILED "Unexpected remote check response"
+    if [[ "${UU_POST_UPDATE_REFRESH:-false}" != true ]]; then
+      record_check_error true error REMOTE_CHECK_FAILED "Unexpected remote check response"
+    fi
     return 1
   fi
   case "$check_status" in
@@ -285,34 +298,42 @@ check_target() {
       printf '%s: %s, %s updates, reboot_required=%s\n' "$EXTERNAL_TARGET" "$os_name" "$updates" "$reboot"
       ;;
     unsupported|error)
-      STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "" null null "$check_status" "${code:-REMOTE_CHECK_FAILED}" "${message:-Remote check failed}"
+      if [[ "${UU_POST_UPDATE_REFRESH:-false}" != true ]]; then
+        STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "" null null "$check_status" "${code:-REMOTE_CHECK_FAILED}" "${message:-Remote check failed}"
+      fi
       printf 'external-linux: %s: %s\n' "$EXTERNAL_TARGET" "${message:-Remote check failed}" >&2
       return 1
       ;;
     skipped)
-      STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "$updater" null null not_checked "$code" "$message"
+      if [[ "${UU_POST_UPDATE_REFRESH:-false}" != true ]]; then
+        STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "$updater" null null not_checked "$code" "$message"
+      fi
       printf '%s: check skipped by local External filter\n' "$EXTERNAL_TARGET"
       ;;
     *)
-      record_check_error true error REMOTE_CHECK_FAILED "Unknown remote check status: $check_status"
+      if [[ "${UU_POST_UPDATE_REFRESH:-false}" != true ]]; then
+        record_check_error true error REMOTE_CHECK_FAILED "Unknown remote check status: $check_status"
+      fi
       return 1
       ;;
   esac
 }
 
 remote_update() {
-  local remote_script api_action='none' api_reboot_allowed='true'
-  local helper_path_q helper_version_q target_name_q headless_q api_action_q api_reboot_allowed_q
+  local remote_script api_action='none' api_reboot_allowed='true' force_all='false'
+  local helper_path_q helper_version_q target_name_q headless_q api_action_q api_reboot_allowed_q force_all_q
   if [[ "${UU_API_ACTION:-}" == update ]]; then
     api_action=update
     api_reboot_allowed=false
   fi
+  [[ "${UU_FORCE_ALL:-false}" == true ]] && force_all=true
   remote_script=$(cat <<'REMOTE_UPDATE'
 set -u
 helper=__EXTERNAL_HELPER_PATH__
 expected_version=__EXTERNAL_HELPER_VERSION__
 target_name=__EXTERNAL_TARGET_NAME__
 effective_headless=__UU_EFFECTIVE_HEADLESS__
+force_all=__UU_FORCE_ALL__
 api_action=__UU_API_ACTION__
 api_reboot_allowed=__UU_API_REBOOT_ALLOWED__
 config=/etc/ultimate-updater/external.conf
@@ -345,14 +366,16 @@ filter_match() {
   done
   return 1
 }
-only=$(config_value ONLY)
-exclude=$(config_value EXCLUDE)
-if [ -n "$only" ]; then
-  filter_match "$only" "$target_name" || { printf 'EXTERNAL_FILTERED: excluded by local update filter\n'; exit 0; }
-fi
-if [ -n "$exclude" ] && filter_match "$exclude" "$target_name"; then
-  printf 'EXTERNAL_FILTERED: excluded by local update filter\n'
-  exit 0
+if [ "$force_all" != true ]; then
+  only=$(config_value ONLY)
+  exclude=$(config_value EXCLUDE)
+  if [ -n "$only" ]; then
+    filter_match "$only" "$target_name" || { printf 'EXTERNAL_FILTERED: excluded by local update filter\n'; exit 0; }
+  fi
+  if [ -n "$exclude" ] && filter_match "$exclude" "$target_name"; then
+    printf 'EXTERNAL_FILTERED: excluded by local update filter\n'
+    exit 0
+  fi
 fi
 [ -x "$helper" ] || { printf 'EXTERNAL_HELPER_MISSING\n' >&2; exit 31; }
 version=$($helper version 2>/dev/null) || { printf 'EXTERNAL_HELPER_UNAVAILABLE\n' >&2; exit 32; }
@@ -376,12 +399,14 @@ REMOTE_UPDATE
   printf -v headless_q '%q' "$UU_EFFECTIVE_HEADLESS"
   printf -v api_action_q '%q' "$api_action"
   printf -v api_reboot_allowed_q '%q' "$api_reboot_allowed"
+  printf -v force_all_q '%q' "$force_all"
   remote_script=${remote_script//__EXTERNAL_HELPER_PATH__/$helper_path_q}
   remote_script=${remote_script//__EXTERNAL_HELPER_VERSION__/$helper_version_q}
   remote_script=${remote_script//__EXTERNAL_TARGET_NAME__/$target_name_q}
   remote_script=${remote_script//__UU_EFFECTIVE_HEADLESS__/$headless_q}
   remote_script=${remote_script//__UU_API_ACTION__/$api_action_q}
   remote_script=${remote_script//__UU_API_REBOOT_ALLOWED__/$api_reboot_allowed_q}
+  remote_script=${remote_script//__UU_FORCE_ALL__/$force_all_q}
   local update_timeout="${UU_EXTERNAL_UPDATE_TIMEOUT:-${UU_SSH_COMMAND_TIMEOUT:-3600}}"
   RUN_SSH_IDENTITY_FILE="$EXTERNAL_IDENTITY_FILE" UU_SSH_COMMAND_TIMEOUT="$update_timeout" \
     RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$remote_script"
@@ -467,7 +492,10 @@ refresh_after_update() {
     STATUS_MODEL_GENERATION_FILE=/nonexistent STATUS_MODEL_CAPTURE_TARGET_GENERATION "$EXTERNAL_TARGET" || true
   fi
   local refresh_output
-  if ! refresh_output=$(UU_PACKAGE_MUTATION_OPERATION_ID='' check_target 2>&1); then
+  # remote_update just refreshed APT lists, and a transient post-update SSH
+  # error (e.g. sshd restarting) must leave the existing record intact and
+  # invalidated rather than overwriting it with offline/error.
+  if ! refresh_output=$(UU_POST_UPDATE_REFRESH=true UU_APT_COUNT_SKIP_REFRESH=true UU_PACKAGE_MUTATION_OPERATION_ID='' check_target 2>&1); then
     printf '%s: post-update package refresh failed; counts stay marked stale until the next check (%s)\n' \
       "$EXTERNAL_TARGET" "${refresh_output//$'\n'/ }" >&2
     return 0

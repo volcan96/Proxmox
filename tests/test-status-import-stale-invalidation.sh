@@ -62,10 +62,12 @@ test "$(field clears updates)" = '{"available": 0}'
 test "$(field clears package_data_invalidated_at)" = null
 test "$(field clears package_mutation_generation)" = 0
 
-# 2. A stale operation ID from an older, finished reservation does not block it.
+# 2. A stale operation ID from an older, finished reservation does not block it
+#    and is cleared once the stale invalidation recovers.
 OLD_OP=${STUCK/\"package_mutation_operation_id\":null/\"package_mutation_operation_id\":\"uu-op-20261212T144214212214364-1362670-31783\"}
 import_case old-op "$OLD_OP" "$(remote "$FRESH" ',"package_data_invalidated":false')"
 test "$(field old-op package_data_invalidated)" = false
+test "$(field old-op package_mutation_operation_id)" = null
 
 # 3. An observation taken before the recorded update result is kept out.
 import_case before-update "$STUCK" "$(remote 2026-12-28T19:20:00.000000Z ',"package_data_invalidated":false')"
@@ -93,5 +95,17 @@ import_case remote-invalid "$STUCK" "$(remote "$FRESH" ',"package_data_invalidat
 test "$(field remote-invalid package_data_invalidated)" = true
 import_case no-provenance "$STUCK" "$(remote "$FRESH" '')"
 test "$(field no-provenance package_data_invalidated)" = true
+
+# 7. Small cross-node clock skew (<=5s) is tolerated when still newer than
+#    invalidation, while larger skew (>5s) stays rejected.
+import_case small-skew "$STUCK" "$(remote 2026-12-28T19:28:49.500000Z ',"package_data_invalidated":false')"
+test "$(field small-skew package_data_invalidated)" = false
+import_case large-skew "$STUCK" "$(remote 2026-12-28T19:28:42.000000Z ',"package_data_invalidated":false')"
+test "$(field large-skew package_data_invalidated)" = true
+
+# 8. Non-terminal last_update statuses must not trigger finished_reservation_clear.
+RUNNING_RESULT=${STUCK/\"status\":\"skipped\"/\"status\":\"running\"}
+import_case non-terminal "$RUNNING_RESULT" "$(remote "$FRESH" ',"package_data_invalidated":false')"
+test "$(field non-terminal package_data_invalidated)" = true
 
 printf '%s\n' 'stale invalidation clearable by a newer post-update remote result: PASS'

@@ -80,8 +80,19 @@ cat > "$UU_LOCAL_FILES/status.json" <<'JSON'
 JSON
 SH
 stale_output=$(PATH="$WORK_DIR/bin:$PATH" UU_CHECK_JOB_EXECUTION=true UU_LOCAL_FILES="$WORK_DIR" "$ROOT_DIR/ultimate-updater" check 910)
-grep -Fq 'CHECK 910 · debian12 completed: package data still stale (last valid count 2026-12-23 17:53 UTC)' <<<"$stale_output"
+grep -Fq "CHECK 910 · debian12 completed: package data still stale (last valid count 2026-12-23 17:53 UTC); run 'ultimate-updater check 910' to refresh" <<<"$stale_output"
 if grep -Fq '1 updates available' <<<"$stale_output"; then exit 1; fi
+
+# An active update reports update in progress without recommending a redundant refresh.
+cat > "$WORK_DIR/check-updates.sh" <<'SH'
+#!/bin/bash
+cat > "$UU_LOCAL_FILES/status.json" <<'JSON'
+{"schema_version":1,"targets":[{"id":"910","type":"lxc","name":"debian12","reachable":true,"updates":{"available":1},"check_status":"ok","package_data_invalidated":true,"package_mutation_in_progress":true,"package_checked_at":"2026-12-23T17:53:56.270588Z"}]}
+JSON
+SH
+in_progress_output=$(PATH="$WORK_DIR/bin:$PATH" UU_CHECK_JOB_EXECUTION=true UU_LOCAL_FILES="$WORK_DIR" "$ROOT_DIR/ultimate-updater" check 910)
+grep -Fq 'CHECK 910 · debian12 completed: update in progress; package data still stale (last valid count 2026-12-23 17:53 UTC)' <<<"$in_progress_output"
+if grep -Fq 'to refresh' <<<"$in_progress_output"; then exit 1; fi
 
 for golden in "$ROOT_DIR"/tests/golden/*.txt; do
   if grep -Pq $'\033\\[[0-9;]*[A-Za-z]' "$golden"; then exit 1; fi

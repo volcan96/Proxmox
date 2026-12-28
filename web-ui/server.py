@@ -5520,18 +5520,51 @@ def active_inventory_projection(payload, inventory):
 # snapshot for a few seconds.  Only the production runner is cached; injected
 # test runners always execute.
 PVESH_RESOURCES_TTL = 3.0
+PVESH_RESOURCES_FAILURE_TTL = 2.0
 _PVESH_RESOURCES_LOCK = threading.Lock()
-_PVESH_RESOURCES_CACHE = {"at": 0.0, "data": None}
+_PVESH_REFRESH_LOCK = threading.Lock()
+_PVESH_RESOURCES_CACHE = {"at": 0.0, "failed_at": 0.0, "data": None}
+
+
+def _clone_resources(resources):
+    return [dict(item) if isinstance(item, dict) else item for item in resources]
 
 
 def _cluster_resources(runner=subprocess.run):
     """Return the full /cluster/resources list, or None when unavailable."""
     cacheable = runner is subprocess.run
     if cacheable:
+        now = time.monotonic()
         with _PVESH_RESOURCES_LOCK:
             cached = _PVESH_RESOURCES_CACHE
-            if cached["data"] is not None and time.monotonic() - cached["at"] < PVESH_RESOURCES_TTL:
-                return list(cached["data"])
+            if cached["data"] is not None and now - cached["at"] < PVESH_RESOURCES_TTL:
+                return _clone_resources(cached["data"])
+            if cached["failed_at"] > 0.0 and now - cached["failed_at"] < PVESH_RESOURCES_FAILURE_TTL:
+                return None
+        # Single-flight refresh: prevent concurrent dashboard endpoints from
+        # launching parallel pvesh subprocesses when the TTL expires.
+        with _PVESH_REFRESH_LOCK:
+            now = time.monotonic()
+            with _PVESH_RESOURCES_LOCK:
+                cached = _PVESH_RESOURCES_CACHE
+                if cached["data"] is not None and now - cached["at"] < PVESH_RESOURCES_TTL:
+                    return _clone_resources(cached["data"])
+                if cached["failed_at"] > 0.0 and now - cached["failed_at"] < PVESH_RESOURCES_FAILURE_TTL:
+                    return None
+            resources = _fetch_cluster_resources(runner)
+            now = time.monotonic()
+            with _PVESH_RESOURCES_LOCK:
+                if resources is None:
+                    _PVESH_RESOURCES_CACHE["failed_at"] = now
+                    return None
+                _PVESH_RESOURCES_CACHE["at"] = now
+                _PVESH_RESOURCES_CACHE["failed_at"] = 0.0
+                _PVESH_RESOURCES_CACHE["data"] = _clone_resources(resources)
+            return _clone_resources(resources)
+    return _fetch_cluster_resources(runner)
+
+
+def _fetch_cluster_resources(runner):
     try:
         result = runner(
             ["pvesh", "get", "/cluster/resources", "--output-format", "json"],
@@ -5544,10 +5577,6 @@ def _cluster_resources(runner=subprocess.run):
         return None
     if not isinstance(resources, list):
         return None
-    if cacheable:
-        with _PVESH_RESOURCES_LOCK:
-            _PVESH_RESOURCES_CACHE["at"] = time.monotonic()
-            _PVESH_RESOURCES_CACHE["data"] = list(resources)
     return resources
 
 
@@ -6118,6 +6147,10 @@ def validate_inventory_text(content, script):
     if key is not None:
         with _INVENTORY_VALIDATION_LOCK:
             cached = _INVENTORY_VALIDATION_CACHE.get(key)
+            if cached is not None:
+                # Refresh LRU position on hit.
+                del _INVENTORY_VALIDATION_CACHE[key]
+                _INVENTORY_VALIDATION_CACHE[key] = cached
         if cached is not None:
             if cached:
                 raise ValueError(cached)
@@ -6135,8 +6168,10 @@ def validate_inventory_text(content, script):
         message = (result.stderr or result.stdout).strip() or "Target inventory is invalid."
     if key is not None:
         with _INVENTORY_VALIDATION_LOCK:
-            if len(_INVENTORY_VALIDATION_CACHE) >= _INVENTORY_VALIDATION_LIMIT:
-                _INVENTORY_VALIDATION_CACHE.clear()
+            if key in _INVENTORY_VALIDATION_CACHE:
+                del _INVENTORY_VALIDATION_CACHE[key]
+            elif len(_INVENTORY_VALIDATION_CACHE) >= _INVENTORY_VALIDATION_LIMIT:
+                _INVENTORY_VALIDATION_CACHE.pop(next(iter(_INVENTORY_VALIDATION_CACHE)))
             _INVENTORY_VALIDATION_CACHE[key] = message
     if message:
         raise ValueError(message)

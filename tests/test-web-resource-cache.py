@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,10 +53,60 @@ with tempfile.TemporaryDirectory() as work:
     web.proxmox_power_state_snapshot()
     assert calls() == 2, calls()
 
-    # Callers must not be able to mutate the shared snapshot.
+    # Callers must not be able to mutate the shared snapshot or nested dicts.
     snapshot = web.proxmox_power_state_snapshot()
+    snapshot[1]["status"] = "mutated"
     snapshot.clear()
-    assert web.proxmox_power_state_snapshot() == RESOURCES
+    fresh_snapshot = web.proxmox_power_state_snapshot()
+    assert fresh_snapshot == RESOURCES, fresh_snapshot
+    assert fresh_snapshot[1]["status"] == "running", fresh_snapshot[1]
+
+    # Single-flight refresh: concurrent callers on an expired cache run pvesh once.
+    slow_counter = work / "slow-calls"
+    pvesh.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf 'x' >> {slow_counter}\n"
+        "sleep 0.15\n"
+        f"cat <<'JSON'\n{json.dumps(RESOURCES)}\nJSON\n",
+        encoding="utf-8",
+    )
+    pvesh.chmod(pvesh.stat().st_mode | stat.S_IXUSR)
+    web._PVESH_RESOURCES_CACHE["at"] = 0.0
+    web._PVESH_RESOURCES_CACHE["failed_at"] = 0.0
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(web.proxmox_power_state_snapshot()))
+        for _ in range(3)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    slow_calls = len(slow_counter.read_text()) if slow_counter.exists() else 0
+    assert slow_calls == 1, slow_calls
+    assert len(results) == 3 and all(r == RESOURCES for r in results), results
+
+    # Negative failure backoff: failed pvesh does not stampede within failure TTL.
+    fail_counter = work / "fail-calls"
+    pvesh.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf 'x' >> {fail_counter}\n"
+        "echo 'pvesh unavailable' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    pvesh.chmod(pvesh.stat().st_mode | stat.S_IXUSR)
+    web._PVESH_RESOURCES_CACHE["at"] = 0.0
+    web._PVESH_RESOURCES_CACHE["failed_at"] = 0.0
+    web._PVESH_RESOURCES_CACHE["data"] = None
+    assert web.proxmox_power_state_snapshot() is None
+    assert web.proxmox_power_state_snapshot() is None
+    fail_calls = len(fail_counter.read_text()) if fail_counter.exists() else 0
+    assert fail_calls == 1, fail_calls
+    web._PVESH_RESOURCES_CACHE["failed_at"] = time.monotonic() - web.PVESH_RESOURCES_FAILURE_TTL - 1
+    assert web.proxmox_power_state_snapshot() is None
+    fail_calls = len(fail_counter.read_text()) if fail_counter.exists() else 0
+    assert fail_calls == 2, fail_calls
 
     # Inventory validation: verdicts are memoized per content + validator.
     runs = work / "validator-runs"
@@ -84,5 +135,20 @@ with tempfile.TemporaryDirectory() as work:
     validator.write_text(validator.read_text() + "# changed\n", encoding="utf-8")
     web.validate_inventory_text("[a]\nhost=x\n", validator)
     assert validator_runs() == 3, validator_runs()
+
+    # LRU eviction keeps recently used entries instead of flushing the entire cache.
+    web._INVENTORY_VALIDATION_CACHE.clear()
+    hot_text = "[hot]\nhost=1\n"
+    web.validate_inventory_text(hot_text, validator)
+    before_fill = validator_runs()
+    for idx in range(web._INVENTORY_VALIDATION_LIMIT):
+        web.validate_inventory_text(f"[entry-{idx}]\nhost={idx}\n", validator)
+        if idx == web._INVENTORY_VALIDATION_LIMIT // 2:
+            # Touch hot_text so it stays ahead of the oldest entry.
+            web.validate_inventory_text(hot_text, validator)
+    after_fill = validator_runs()
+    assert after_fill - before_fill == web._INVENTORY_VALIDATION_LIMIT, (before_fill, after_fill)
+    web.validate_inventory_text(hot_text, validator)
+    assert validator_runs() == after_fill, (validator_runs(), after_fill)
 
 print("web resource cache tests: PASS")

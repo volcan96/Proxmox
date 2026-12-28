@@ -527,7 +527,7 @@ import os
 import re
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 record_file, status_file, partial, global_check = sys.argv[1:]
 allow_guest_node_migration = global_check == "true"
@@ -569,6 +569,16 @@ def valid_timestamp(value):
     except (TypeError, ValueError):
         return None
     return value if parsed.tzinfo is not None else None
+
+def parsed_time(value):
+    text = valid_timestamp(value)
+    if not text:
+        return None
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+# Small cross-node NTP tolerance when comparing a remote worker's
+# package_checked_at against the controller's last_update timestamp.
+REMOTE_CLOCK_SKEW_TOLERANCE = timedelta(seconds=5)
 
 def is_newer_or_equal(candidate, current):
     if not isinstance(current, dict) or current.get("status") in (None, "unknown"):
@@ -993,13 +1003,11 @@ with open(record_file, encoding="utf-8") as records:
         # record holds a recorded update result that postdates the
         # invalidation, no mutation is active, and the observation was taken
         # at or after that result, outside a mutation, with full provenance.
-        def parsed_time(value):
-            text = valid_timestamp(value)
-            if not text:
-                return None
-            return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
-
         existing_last_update = existing_record.get("last_update") if isinstance(existing_record, dict) else None
+        existing_update_status = (
+            str(existing_last_update.get("status") or "").lower()
+            if isinstance(existing_last_update, dict) else ""
+        )
         existing_update_time = parsed_time(
             existing_last_update.get("timestamp") if isinstance(existing_last_update, dict) else None
         )
@@ -1009,13 +1017,15 @@ with open(record_file, encoding="utf-8") as records:
             existing_invalidated and imported_status_metadata and package_result_ok and
             not guest_node_migrated and
             not existing_mutation_active and
+            existing_update_status in {"success", "skipped", "failed"} and
             existing_invalidated_time is not None and
             existing_update_time is not None and
             observation_time is not None and
             existing_update_time >= existing_invalidated_time.replace(microsecond=0) and
             observation_time > existing_invalidated_time and
-            # last_update timestamps carry whole seconds only.
-            observation_time.replace(microsecond=0) >= existing_update_time and
+            # last_update timestamps carry whole seconds only, and remote nodes
+            # may lag the controller clock by a few seconds.
+            observation_time.replace(microsecond=0) + REMOTE_CLOCK_SKEW_TOLERANCE >= existing_update_time and
             imported_package_check_started_during_mutation_present and
             incoming_started_during_mutation is False and
             imported_package_data_invalidated_present and
@@ -1059,6 +1069,8 @@ with open(record_file, encoding="utf-8") as records:
             record["package_mutation_in_progress"] = False
             record["package_data_invalidated"] = False
             record.pop("package_data_invalidated_at", None)
+            if finished_reservation_clear:
+                record["package_mutation_operation_id"] = None
             normalized_packages = normalize_packages(
                 imported_packages, incoming_available
             ) if imported_packages_present else None

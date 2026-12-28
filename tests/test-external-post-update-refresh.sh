@@ -33,13 +33,20 @@ run_case() { # run_case <name> <remote_check result or FAIL>
     source "$WORK_DIR/check.sh"
     # shellcheck disable=SC1091
     source "$WORK_DIR/refresh.sh"
-    EXTERNAL_TARGET=rpi-1
+    export EXTERNAL_TARGET=rpi-1
     CLASSIFY_SSH_EXIT() { printf 'REMOTE_COMMAND_FAILED'; }
-    record_check_error() { :; }
+    record_check_error() { printf 'UNEXPECTED_RECORD_CHECK_ERROR\n' >&2; return 99; }
     if [[ "$2" == FAIL ]]; then
-      remote_check() { printf 'connection refused'; return 1; }
+      remote_check() {
+        [[ "${UU_APT_COUNT_SKIP_REFRESH:-false}" == true ]] || { printf 'MISSING_SKIP_REFRESH\n' >&2; return 98; }
+        printf 'connection refused'
+        return 1
+      }
     else
-      remote_check() { printf '%s\n' "$REMOTE_RESULT"; }
+      remote_check() {
+        [[ "${UU_APT_COUNT_SKIP_REFRESH:-false}" == true ]] || { printf 'MISSING_SKIP_REFRESH\n' >&2; return 98; }
+        printf '%s\n' "$REMOTE_RESULT"
+      }
     fi
     export REMOTE_RESULT="$2"
     # Capture before the update (stale generation), then mutate.
@@ -67,9 +74,13 @@ test "$(field ok updates)" = '{"available": 0}'
 test "$(field ok security_updates)" = 0
 test "$(field ok package_checked_at)" != '"2026-12-28T19:01:51.759034Z"'
 
-# 2. A failed refresh keeps the flag and reports it without failing.
+# 2. A failed refresh keeps the flag, preserves existing status, and reports without failing.
 run_case fail FAIL
 test "$(field fail package_data_invalidated)" = true
+test "$(field fail check_status)" = '"ok"'
+test "$(field fail reachable)" = true
+test "$(field fail updates)" = '{"available": 4}'
 grep -Fq 'post-update package refresh failed' "$WORK_DIR/fail/output"
+if grep -Fq 'UNEXPECTED_RECORD_CHECK_ERROR' "$WORK_DIR/fail/output"; then exit 1; fi
 
 printf '%s\n' 'external post-update refresh: PASS'
