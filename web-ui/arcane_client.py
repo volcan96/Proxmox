@@ -127,7 +127,7 @@ ALLOWED_GET_PATTERNS = (
 ALLOWED_GET_QUERY_PATTERNS = (
     re.compile(
         rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images\?"
-        r"(?:start=[0-9]{1,5}&limit=[0-9]{1,3}|page=[0-9]{1,4}&limit=[0-9]{1,3}|limit=[0-9]{1,3}|updates=(?:has_update|true|outdated))$"
+        r"(?:start=[0-9]{1,5}&limit=[0-9]{1,3}|page=[0-9]{1,4}&limit=[0-9]{1,3}|limit=[0-9]{1,3}|updates=(?:has_update|true|outdated|available)|hasUpdate=true)$"
     ),
     re.compile(
         rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/vulnerabilities/all\?"
@@ -144,6 +144,7 @@ ALLOWED_POST_PATTERNS = (
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/pair$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/token$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/enrollment-token$"),
+    re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/containers/(?P<cid>[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}})/update$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check-all$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check-batch$"),
     re.compile(rf"^/api/{_AGENT_SEG}/(?P<agent>{_AGENT_ID})/images/updates/check$"),
@@ -377,6 +378,7 @@ def default_config() -> dict[str, Any]:
         "block_mode": "warn",
         "project_backup": False,
         "update_with_guest": False,
+        "auto_prune": True,
         "cache_ttl": int(DEFAULT_CACHE_TTL_SECONDS),
         "agent_image": "",
         "mappings": {},
@@ -428,6 +430,8 @@ def load_config(path: Path | str = DEFAULT_ARCANE_CONFIG_FILE) -> dict[str, Any]
             cfg["project_backup"] = _parse_bool(val, False)
         elif key == "ARCANE_UPDATE_WITH_GUEST":
             cfg["update_with_guest"] = _parse_bool(val, False)
+        elif key == "ARCANE_AUTO_PRUNE":
+            cfg["auto_prune"] = _parse_bool(val, True)
         elif key == "ARCANE_CACHE_TTL":
             try:
                 ttl = int(val)
@@ -486,6 +490,7 @@ def public_config_view(cfg: dict[str, Any]) -> dict[str, Any]:
         "block_mode": cfg.get("block_mode") or "warn",
         "project_backup": bool(cfg.get("project_backup", False)),
         "update_with_guest": bool(cfg.get("update_with_guest", False)),
+        "auto_prune": bool(cfg.get("auto_prune", True)),
         "cache_ttl": int(cfg.get("cache_ttl") or DEFAULT_CACHE_TTL_SECONDS),
         "agent_image": str(cfg.get("agent_image") or ""),
         "effective_agent_image": str(cfg.get("agent_image") or ARCANE_AGENT_IMAGE),
@@ -534,6 +539,8 @@ def save_config(path: Path | str, updates: dict[str, Any]) -> dict[str, Any]:
         merged["project_backup"] = _parse_bool(updates["project_backup"], False)
     if "update_with_guest" in updates:
         merged["update_with_guest"] = _parse_bool(updates["update_with_guest"], False)
+    if "auto_prune" in updates:
+        merged["auto_prune"] = _parse_bool(updates["auto_prune"], True)
     if "cache_ttl" in updates:
         try:
             ttl = int(updates["cache_ttl"])
@@ -594,6 +601,7 @@ def save_config(path: Path | str, updates: dict[str, Any]) -> dict[str, Any]:
         f'ARCANE_BLOCK_MODE={_quote(merged["block_mode"])}',
         f'ARCANE_PROJECT_BACKUP={"true" if merged["project_backup"] else "false"}',
         f'ARCANE_UPDATE_WITH_GUEST={"true" if merged["update_with_guest"] else "false"}',
+        f'ARCANE_AUTO_PRUNE={"true" if merged.get("auto_prune", True) else "false"}',
         f'ARCANE_CACHE_TTL={int(merged["cache_ttl"])}',
     ]
     if merged.get("agent_image"):
@@ -2064,6 +2072,131 @@ def build_local_compose_rebuild_script(
     return "\n".join(lines) + "\n"
 
 
+def build_local_compose_update_script(
+    working_dirs: list[str],
+    *,
+    prune_after: bool = True,
+) -> str:
+    """Generate a safe, strictly quoted bash script to pull and recreate external Docker Compose stacks."""
+    clean_dirs: list[str] = []
+    seen: set[str] = set()
+    for raw in working_dirs:
+        wd = validate_compose_working_dir(raw)
+        if wd and wd not in seen:
+            seen.add(wd)
+            clean_dirs.append(wd)
+    if not clean_dirs:
+        raise ArcaneConfigError("No valid Docker Compose project directories to update.")
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -uo pipefail",
+        'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"',
+        "UPDATED_DIRS=0",
+        "UPDATED_CONTAINERS=0",
+        "FAILED_COUNT=0",
+        "VALID_DIRS=()",
+    ]
+    for wd in clean_dirs:
+        q_wd = shlex.quote(wd)
+        lines.extend([
+            f"WD={q_wd}",
+            'if [ ! -d "$WD" ]; then',
+            '  echo "[PorkMox Update] MISSING: Directory not found: $WD"',
+            "else",
+            '  FOUND_CF=""',
+            '  for cf in "$WD/compose.yaml" "$WD/compose.yml" "$WD/docker-compose.yaml" "$WD/docker-compose.yml"; do',
+            '    if [ -f "$cf" ]; then FOUND_CF="$cf"; break; fi',
+            "  done",
+            '  if [ -n "$FOUND_CF" ]; then',
+            '    VALID_DIRS+=("$WD")',
+            "  else",
+            '    echo "[PorkMox Update] SKIP: No Compose file found in $WD"',
+            "  fi",
+            "fi",
+        ])
+
+    lines.extend([
+        'if [ "${#VALID_DIRS[@]}" -eq 0 ]; then',
+        '  echo "[PorkMox Update] Summary: updated_dirs=0 updated_containers=0 failed=0"',
+        "  exit 0",
+        "fi",
+        "COMPOSE_ARR=()",
+        "if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then",
+        "  COMPOSE_ARR=(docker compose)",
+        "elif command -v docker-compose >/dev/null 2>&1; then",
+        "  COMPOSE_ARR=(docker-compose)",
+        "elif [ -x /usr/libexec/docker/cli-plugins/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/libexec/docker/cli-plugins/docker-compose)",
+        "elif [ -x /usr/lib/docker/cli-plugins/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/lib/docker/cli-plugins/docker-compose)",
+        "elif [ -x /usr/local/lib/docker/cli-plugins/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/local/lib/docker/cli-plugins/docker-compose)",
+        "elif [ -x /root/.docker/cli-plugins/docker-compose ]; then",
+        "  COMPOSE_ARR=(/root/.docker/cli-plugins/docker-compose)",
+        'elif [ -n "${HOME:-}" ] && [ -x "${HOME}/.docker/cli-plugins/docker-compose" ]; then',
+        '  COMPOSE_ARR=("${HOME}/.docker/cli-plugins/docker-compose")',
+        "elif [ -x /usr/local/bin/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/local/bin/docker-compose)",
+        "elif [ -x /usr/bin/docker-compose ]; then",
+        "  COMPOSE_ARR=(/usr/bin/docker-compose)",
+        "else",
+        '  echo "[PorkMox Update] ERROR: docker compose is not installed on this host (install with: apt-get install -y docker-compose-plugin)." >&2',
+        "  exit 2",
+        "fi",
+        "PULL_ARGS=(pull)",
+        'if "${COMPOSE_ARR[@]}" pull --help 2>/dev/null | grep -Fq -- "--ignore-buildable"; then',
+        "  PULL_ARGS=(pull --ignore-buildable)",
+        "fi",
+        "_snap_dir_images() {",
+        '  local d="$1"',
+        '  local cids',
+        '  cids=$(docker ps -q --filter "label=com.docker.compose.project.working_dir=$d" 2>/dev/null || true)',
+        '  if [ -n "$cids" ]; then',
+        '    # shellcheck disable=SC2086',
+        '    docker inspect --format "{{.Name}}={{.Image}}" $cids 2>/dev/null | sort',
+        "  fi",
+        "}",
+        'for WD in "${VALID_DIRS[@]}"; do',
+        '  echo "[PorkMox Update] Pulling latest images for Compose stack $WD..."',
+        '  BEFORE_SNAP=$(_snap_dir_images "$WD")',
+        '  if "${COMPOSE_ARR[@]}" --project-directory "$WD" "${PULL_ARGS[@]}" && "${COMPOSE_ARR[@]}" --project-directory "$WD" up -d; then',
+        '    AFTER_SNAP=$(_snap_dir_images "$WD")',
+        '    if [ "$BEFORE_SNAP" != "$AFTER_SNAP" ]; then',
+        "      CHANGED_COUNT=0",
+        "      while IFS= read -r line; do",
+        '        [ -n "$line" ] || continue',
+        '        if ! printf "%s\\n" "$BEFORE_SNAP" | grep -Fqx -- "$line"; then',
+        "          CHANGED_COUNT=$((CHANGED_COUNT + 1))",
+        "        fi",
+        '      done <<< "$AFTER_SNAP"',
+        '      if [ "$CHANGED_COUNT" -lt 1 ]; then CHANGED_COUNT=1; fi',
+        '      echo "[PorkMox Update] UPDATED: $WD ($CHANGED_COUNT container(s))"',
+        "      UPDATED_DIRS=$((UPDATED_DIRS + 1))",
+        "      UPDATED_CONTAINERS=$((UPDATED_CONTAINERS + CHANGED_COUNT))",
+        "    else",
+        '      echo "[PorkMox Update] UP_TO_DATE: $WD"',
+        "    fi",
+        "  else",
+        '    echo "[PorkMox Update] ERROR: Compose update failed for $WD" >&2',
+        "    FAILED_COUNT=$((FAILED_COUNT + 1))",
+        "  fi",
+        "done",
+    ])
+    if prune_after:
+        lines.extend([
+            'if [ "$UPDATED_CONTAINERS" -gt 0 ] && command -v docker >/dev/null 2>&1; then',
+            '  docker image prune -f >/dev/null 2>&1 || true',
+            "fi",
+        ])
+    lines.extend([
+        'echo "[PorkMox Update] Summary: updated_dirs=$UPDATED_DIRS updated_containers=$UPDATED_CONTAINERS failed=$FAILED_COUNT"',
+        'if [ "$FAILED_COUNT" -gt 0 ] && [ "$UPDATED_DIRS" -eq 0 ]; then exit 1; fi',
+        "exit 0",
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def _summarize_image_updates_matched(payload: Any) -> tuple[dict[str, Any], bool]:
     """Normalize image update summary/check/overview payloads and report whether a known shape matched."""
     avail_keys = (
@@ -2232,12 +2365,20 @@ def _extract_outdated_images_from_payload(payload: Any) -> tuple[list[str], list
         for flag_key in ("hasUpdate", "has_update", "updateAvailable", "update_available", "outdated"):
             if bool(obj.get(flag_key)):
                 return True
+        cur_d = str(obj.get("currentDigest") or obj.get("current_digest") or "").strip()
+        lat_d = str(obj.get("latestDigest") or obj.get("latest_digest") or "").strip()
+        if cur_d and lat_d and cur_d != lat_d:
+            return True
         for nested_key in ("updateInfo", "update_info", "update", "updateStatus", "update_status"):
             sub = obj.get(nested_key)
             if isinstance(sub, dict):
                 for flag_key in ("hasUpdate", "has_update", "updateAvailable", "update_available", "outdated"):
                     if bool(sub.get(flag_key)):
                         return True
+                sub_cur = str(sub.get("currentDigest") or sub.get("current_digest") or "").strip()
+                sub_lat = str(sub.get("latestDigest") or sub.get("latest_digest") or "").strip()
+                if sub_cur and sub_lat and sub_cur != sub_lat:
+                    return True
         return False
 
     def _add_ref(raw_ref: Any) -> None:
@@ -5388,6 +5529,9 @@ class ArcaneClient:
         project_backup: bool = False,
         block_on: str = "none",
         block_mode: str = "warn",
+        auto_prune: bool = False,
+        target_spec: dict[str, Any] | None = None,
+        executor=None,
         initiator: str = "porkmox",
         job_unit: str = "",
         poll_interval: float = 2.0,
@@ -5702,7 +5846,13 @@ class ArcaneClient:
         fallback_info: dict[str, Any] = {
             "triggered": False,
             "projects_redeployed": [],
+            "compose_dirs_updated": [],
+            "compose_containers_updated": 0,
+            "unmapped_compose_dirs": [],
+            "containers_updated": [],
             "images_pulled": [],
+            "pruned_images": 0,
+            "phantom_updates_cleared": False,
             "outdated_images": [],
             "patched_containers": [],
             "direct_containers": [],
@@ -5823,14 +5973,22 @@ class ArcaneClient:
                     aid,
                     seed_refs=list(before_upd.get("outdated_refs") or []),
                     seed_ids=list(before_upd.get("outdated_ids") or []),
+                    auto_prune=auto_prune,
+                    target_spec=target_spec,
+                    executor=executor,
                     initiator=initiator,
                     job_unit=job_unit,
                     log_fn=log,
                 )
             )
             result["fallback_update"] = fallback_info
-            if fallback_info["projects_redeployed"] or fallback_info["images_pulled"]:
-                log(f"[Arcane] Re-checking Docker image updates after pull/redeploy on agent {aid}...")
+            if (
+                fallback_info["projects_redeployed"]
+                or fallback_info["compose_dirs_updated"]
+                or fallback_info["containers_updated"]
+                or fallback_info["images_pulled"]
+            ):
+                log(f"[Arcane] Re-checking Docker image updates after fallback update on agent {aid}...")
                 try:
                     refreshed_upd = self.check_agent_updates(
                         aid,
@@ -5840,7 +5998,21 @@ class ArcaneClient:
                     )
                     log(f"[Arcane] Remaining image updates available: {refreshed_upd['available']}")
                 except ArcaneAPIError as recheck_err:
-                    log(f"[Arcane] Post-pull update re-check skipped: {recheck_err}")
+                    log(f"[Arcane] Post-update re-check skipped: {recheck_err}")
+            elif fallback_info.get("phantom_updates_cleared"):
+                cached_after_summary = {"available": int(fallback_info.get("remaining_after_fallback") or 0)}
+        elif auto_prune and run_interrupted_err is None:
+            pruned_post, reclaimed_post, _supported_post = self._prune_unused_images_quiet(
+                aid,
+                initiator=initiator,
+                job_unit=job_unit,
+                log_fn=log,
+            )
+            if pruned_post > 0:
+                fallback_info["pruned_images"] = pruned_post
+                reclaimed_mb = reclaimed_post / (1024 * 1024) if reclaimed_post > 0 else 0.0
+                size_txt = f" ({reclaimed_mb:.1f} MB reclaimed)" if reclaimed_mb >= 0.1 else ""
+                log(f"[Arcane] Auto-pruned {pruned_post} unused image(s) after update{size_txt}.")
 
         # 5. Post-update vulnerability scan & gate evaluation (Phase 3)
         post_vuln = baseline_vuln
@@ -5882,6 +6054,11 @@ class ArcaneClient:
 
         pulled_count = len(fallback_info["images_pulled"])
         redeployed_count = len(fallback_info["projects_redeployed"])
+        compose_updated_count = len(fallback_info["compose_dirs_updated"])
+        compose_containers_updated = int(fallback_info.get("compose_containers_updated") or 0)
+        containers_updated_count = len(fallback_info["containers_updated"])
+        pruned_count = int(fallback_info.get("pruned_images") or 0)
+        phantom_cleared = bool(fallback_info.get("phantom_updates_cleared"))
 
         if retry_interrupted_err is not None and result["updates_after"] > 0:
             err_label = (
@@ -5889,7 +6066,13 @@ class ArcaneClient:
                 if retry_interrupted_err.status_code in transient_statuses
                 else retry_interrupted_err.code
             )
-            if result["updates_after"] >= before_upd["available"] and redeployed_count == 0 and pulled_count == 0:
+            if (
+                result["updates_after"] >= before_upd["available"]
+                and redeployed_count == 0
+                and compose_updated_count == 0
+                and containers_updated_count == 0
+                and pulled_count == 0
+            ):
                 raise ArcaneAPIError(
                     f"Arcane bulk updater on agent {aid} was repeatedly interrupted ({err_label}) "
                     f"and per-project fallback could not apply the {result['updates_after']} pending image update(s). "
@@ -5910,6 +6093,8 @@ class ArcaneClient:
         did_container_update = (
             (not updater_reported_zero and retry_interrupted_err is None)
             or redeployed_count > 0
+            or compose_updated_count > 0
+            or containers_updated_count > 0
             or (retry_interrupted_err is not None and result["updates_after"] == 0)
         )
         cve_suffix = ""
@@ -5929,17 +6114,30 @@ class ArcaneClient:
 
         if not result["message"]:
             if did_container_update:
+                lead_parts: list[str] = []
                 if redeployed_count > 0:
-                    action_lead = (
-                        f"Redeployed {redeployed_count} Arcane project(s)"
-                        + (f" and pulled {pulled_count} image(s)" if pulled_count > 0 else "")
+                    lead_parts.append(f"Redeployed {redeployed_count} Arcane project(s)")
+                if compose_updated_count > 0:
+                    ctr_note = (
+                        f" ({compose_containers_updated} container(s))"
+                        if compose_containers_updated > 0
+                        else ""
                     )
+                    lead_parts.append(f"Updated {compose_updated_count} external Compose stack(s){ctr_note}")
+                if containers_updated_count > 0:
+                    lead_parts.append(f"Updated {containers_updated_count} container(s)")
+                if lead_parts:
+                    action_lead = " and ".join(lead_parts)
+                    if pulled_count > 0:
+                        action_lead += f" and pulled {pulled_count} image(s)"
+                    if pruned_count > 0:
+                        action_lead += f" (pruned {pruned_count} unused image(s))"
                 else:
                     action_lead = "Docker containers updated"
                 if cve_suffix:
                     result["message"] = f"{action_lead}, but {cve_suffix}."
                     log(f"[Arcane] WARNING: {result['message']}")
-                elif redeployed_count > 0:
+                elif lead_parts:
                     result["message"] = f"{action_lead} ({result['updates_after']} update(s) remaining)."
                 elif run_interrupted_err is not None:
                     result["message"] = (
@@ -5947,7 +6145,18 @@ class ArcaneClient:
                         "recovered cleanly after transient agent disconnect)."
                     )
                 else:
-                    result["message"] = f"Docker container update completed ({before_upd['available']} image update(s) processed)."
+                    prune_note = f"; pruned {pruned_count} unused image(s)" if pruned_count > 0 else ""
+                    result["message"] = (
+                        f"Docker container update completed ({before_upd['available']} image update(s) processed{prune_note})."
+                    )
+            elif phantom_cleared and result["updates_after"] == 0:
+                base_msg = (
+                    f"Pruned {pruned_count} unused cached image(s); all phantom pending updates cleared "
+                    "(0 container updates needed)"
+                )
+                result["message"] = f"{base_msg}, but {cve_suffix}." if cve_suffix else f"{base_msg}."
+                if cve_suffix:
+                    log(f"[Arcane] WARNING: {result['message']}")
             elif pulled_count > 0:
                 affected = list(dict.fromkeys(fallback_info["patched_containers"] + fallback_info["direct_containers"]))
                 if affected:
@@ -5980,13 +6189,22 @@ class ArcaneClient:
                 if fallback_info["direct_containers"]:
                     names = ", ".join(fallback_info["direct_containers"][:4])
                     reasons.append(f"container(s) {names} are excluded from Arcane auto-update or managed externally")
+                if fallback_info.get("unmapped_compose_dirs"):
+                    dirs_txt = ", ".join(fallback_info["unmapped_compose_dirs"][:3])
+                    reasons.append(
+                        f"external Compose stack(s) ({dirs_txt}) require mapping this agent to its Proxmox LXC/VM in Arcane Settings"
+                    )
                 unused_total = int(fallback_info.get("unused_image_count") or 0)
                 total_imgs = int(fallback_info.get("total_images") or 0)
                 patched_total = int(fallback_info.get("patched_container_count") or 0)
                 if not reasons:
-                    if unused_total > 0:
+                    if unused_total > 0 and pruned_count == 0:
                         reasons.append(
                             f"{unused_total}/{total_imgs} images on this host are unused in Docker cache — run 'Prune unused' to clear stale images & phantom CVEs"
+                        )
+                    elif pruned_count > 0:
+                        reasons.append(
+                            f"pruned {pruned_count} unused image(s), but {result['updates_after']} update(s) still remain on running containers not managed by Arcane auto-updater"
                         )
                     if patched_total > 0:
                         reasons.append(f"{patched_total} container(s) are running Copacetic '-patched' tags")
@@ -6242,20 +6460,130 @@ class ArcaneClient:
                 return False
         return False
 
+    def _prune_unused_images_quiet(
+        self,
+        agent_id: str,
+        *,
+        initiator: str,
+        job_unit: str,
+        log_fn,
+    ) -> tuple[int, int, bool]:
+        """Prune unused Docker images via POST /images/prune without failing on 404/405.
+
+        Returns (deleted_count, reclaimed_bytes, endpoint_supported).
+        """
+        bodies = [{"all": True, "dangling": False}, {"all": True}, {"dangling": False}, {}]
+        prune_payload: Any = None
+        last_err: ArcaneAPIError | None = None
+        for body in bodies:
+            try:
+                prune_payload = self.request(
+                    "POST",
+                    self._agent_path(agent_id, "images/prune"),
+                    body,
+                    initiator=initiator,
+                    job_unit=job_unit,
+                    timeout=180.0,
+                )
+                last_err = None
+                break
+            except ArcaneAPIError as error:
+                last_err = error
+                if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"}:
+                    raise
+                if error.status_code in (400, 422):
+                    continue
+                if error.status_code in (404, 405):
+                    return 0, 0, False
+                log_fn(f"[Arcane] Unused image prune skipped on agent {agent_id}: {error}")
+                return 0, 0, False
+        if last_err is not None:
+            return 0, 0, False
+        data = _extract_dict(prune_payload)
+        deleted_list = (
+            data.get("imagesDeleted")
+            or data.get("images_deleted")
+            or data.get("deleted")
+            or data.get("removed")
+            or []
+        )
+        if isinstance(deleted_list, list):
+            deleted_count = len(deleted_list)
+        else:
+            deleted_count = _parse_int(
+                data.get("deletedCount")
+                or data.get("deleted_count")
+                or data.get("imagesRemoved")
+                or data.get("count")
+                or deleted_list,
+                0,
+            )
+        reclaimed = _parse_int(
+            data.get("spaceReclaimed")
+            or data.get("space_reclaimed")
+            or data.get("reclaimedSpace")
+            or data.get("reclaimed"),
+            0,
+        )
+        return deleted_count, reclaimed, True
+
+    def _update_agent_container(
+        self,
+        agent_id: str,
+        container_id: str,
+        *,
+        initiator: str,
+        job_unit: str,
+    ) -> tuple[bool, bool, str]:
+        """Trigger Arcane's per-container update endpoint POST /containers/{cid}/update.
+
+        Returns (updated_ok, endpoint_unsupported, error_message).
+        """
+        cid = str(container_id or "").strip()
+        if not cid or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", cid):
+            return False, False, "invalid container ID"
+        try:
+            self.request(
+                "POST",
+                self._agent_path(agent_id, f"containers/{cid}/update"),
+                {},
+                initiator=initiator,
+                job_unit=job_unit,
+                timeout=180.0,
+                allow_stream=True,
+            )
+            return True, False, ""
+        except ArcaneAPIError as error:
+            if error.code in {"ARCANE_AUTH_FAILED", "ARCANE_AGENT_UNAVAILABLE"}:
+                raise
+            if error.status_code in (404, 405):
+                return False, True, str(error)
+            return False, False, str(error)
+
     def _apply_pending_updates_fallback(
         self,
         agent_id: str,
         *,
         seed_refs: list[str],
         seed_ids: list[str],
+        auto_prune: bool = False,
+        target_spec: dict[str, Any] | None = None,
+        executor=None,
         initiator: str,
         job_unit: str,
         log_fn,
     ) -> dict[str, Any]:
-        """Inspect outdated images across all Arcane endpoints when POST /updater/run updates 0 containers."""
+        """Inspect outdated images and apply updates across Arcane projects, external Compose stacks, or containers."""
         info: dict[str, Any] = {
             "projects_redeployed": [],
+            "compose_dirs_updated": [],
+            "compose_containers_updated": 0,
+            "unmapped_compose_dirs": [],
+            "containers_updated": [],
             "images_pulled": [],
+            "pruned_images": 0,
+            "phantom_updates_cleared": False,
+            "remaining_after_fallback": None,
             "outdated_images": [],
             "patched_containers": [],
             "direct_containers": [],
@@ -6328,20 +6656,68 @@ class ArcaneClient:
             seen_outdated_norm.add(norm)
             outdated_refs.append(clean)
 
+        def _container_name(ctr: dict[str, Any]) -> str:
+            cname = str(ctr.get("name") or ctr.get("id") or "").strip().lstrip("/")
+            if isinstance(ctr.get("names"), list) and ctr["names"]:
+                cname = str(ctr["names"][0]).strip().lstrip("/")
+            return cname
+
+        def _is_self_container(cname: str, cnorm: str) -> bool:
+            low_name = cname.lower()
+            low_img = cnorm.lower()
+            return (
+                "arcane" in low_name
+                or "getarcaneapp/" in low_img
+                or "/arcane:" in low_img
+                or "/arcane-agent:" in low_img
+            )
+
+        def _is_running_container(ctr: dict[str, Any]) -> bool:
+            raw_state = str(ctr.get("state") or ctr.get("State") or ctr.get("status") or "").strip().lower()
+            if not raw_state:
+                return True
+            return raw_state.startswith("running") or raw_state.startswith("up")
+
         container_norm_imgs: set[str] = set()
         patched_ctr_names: list[str] = []
+        running_compose_dirs_all: list[str] = []
+        seen_compose_dirs: set[str] = set()
+        compose_dirs_by_norm: dict[str, set[str]] = {}
+        standalone_running_containers: list[tuple[str, str, str, bool]] = []
+        direct_containers_by_norm: dict[str, list[tuple[str, str, bool]]] = {}
+
         for ctr in containers:
             if not isinstance(ctr, dict):
                 continue
+            cid = str(ctr.get("id") or ctr.get("Id") or "").strip()
+            cname = _container_name(ctr)
             cimg = str(ctr.get("image") or ctr.get("Image") or "").strip()
             cnorm = _normalize_image_ref_for_match(cimg)
+            labels = ctr.get("labels") or ctr.get("Labels") or {}
+            if not isinstance(labels, dict):
+                labels = {}
+            wd = validate_compose_working_dir(labels.get("com.docker.compose.project.working_dir"))
+            running = _is_running_container(ctr)
+            is_self = _is_self_container(cname, cnorm)
+
             if cnorm:
                 container_norm_imgs.add(cnorm)
                 if cnorm.endswith("-patched"):
-                    cname = str(ctr.get("name") or ctr.get("id") or "").strip().lstrip("/")
-                    if isinstance(ctr.get("names"), list) and ctr["names"]:
-                        cname = str(ctr["names"][0]).strip().lstrip("/")
                     patched_ctr_names.append(cname or cimg)
+                elif running and cid:
+                    direct_containers_by_norm.setdefault(cnorm, []).append((cid, cname or cimg, is_self))
+
+            if running:
+                if wd:
+                    if wd not in seen_compose_dirs:
+                        seen_compose_dirs.add(wd)
+                        running_compose_dirs_all.append(wd)
+                    if cnorm:
+                        compose_dirs_by_norm.setdefault(cnorm, set()).add(wd)
+                        if cnorm.endswith("-patched"):
+                            compose_dirs_by_norm.setdefault(cnorm[:-8], set()).add(wd)
+                elif cid and not cnorm.endswith("-patched"):
+                    standalone_running_containers.append((cid, cname or cimg, cnorm, is_self))
         info["patched_container_count"] = len(patched_ctr_names)
 
         def _extract_img_tags(img: dict[str, Any]) -> list[str]:
@@ -6377,7 +6753,7 @@ class ArcaneClient:
                     unused_count += 1
         info["unused_image_count"] = unused_count
 
-        # Collect outdated refs from all 6 sources
+        # Collect outdated refs from all sources
         all_seed_ids = list(seed_ids)
         for r in seed_refs:
             _add_outdated(r)
@@ -6388,8 +6764,6 @@ class ArcaneClient:
             for r in s_refs:
                 _add_outdated(r)
             all_seed_ids.extend(s_ids)
-        # If filtered_outdated_images returned entries directly (e.g. /images?updates=has_update),
-        # only include entries that actually have an update flag or when the filter narrowed the list
         if filtered_outdated_images and len(filtered_outdated_images) < len(images):
             for fimg in filtered_outdated_images:
                 for t in _extract_img_tags(fimg):
@@ -6412,7 +6786,6 @@ class ArcaneClient:
                 continue
             projects_by_name[pname.lower()] = {"id": pid, "name": pname}
             projects_by_name[pid.lower()] = {"id": pid, "name": pname}
-            # Direct project-level update flags
             proj_upd_info = proj.get("updateInfo") if isinstance(proj.get("updateInfo"), dict) else {}
             proj_has_upd = bool(
                 proj.get("hasUpdate")
@@ -6425,20 +6798,155 @@ class ArcaneClient:
             if proj_has_upd:
                 matched_projects[pid] = {"id": pid, "name": pname, "refs": set()}
 
+        def _run_external_compose_updates(target_dirs: list[str]) -> tuple[list[str], int]:
+            if not target_dirs:
+                return [], 0
+            if not target_spec:
+                for wd in target_dirs:
+                    if wd not in info["unmapped_compose_dirs"]:
+                        info["unmapped_compose_dirs"].append(wd)
+                return [], 0
+            target_label = str(target_spec.get("display_name") or target_spec.get("canonical_id") or agent_id)
+            log_fn(
+                f"[Arcane] Updating {len(target_dirs)} external Docker Compose stack(s) on {target_label} "
+                f"({', '.join(target_dirs[:4])})..."
+            )
+            script = build_local_compose_update_script(target_dirs, prune_after=auto_prune)
+            run_fn = executor if callable(executor) else execute_target_install_script
+            updated_dirs: list[str] = []
+            updated_ctrs = 0
+
+            def _capture(line: str) -> None:
+                nonlocal updated_ctrs
+                log_fn(line)
+                m_upd = re.search(r"\[PorkMox Update\] UPDATED: (/\S+)(?: \((\d+) container\(s\)\))?", line)
+                if m_upd:
+                    wd_done = m_upd.group(1).strip()
+                    cnt = int(m_upd.group(2)) if m_upd.group(2) else 1
+                    if wd_done not in updated_dirs:
+                        updated_dirs.append(wd_done)
+                    updated_ctrs += cnt
+
+            rc = run_fn(target_spec, script, log_fn=_capture, timeout=600)
+            if rc != 0 and not updated_dirs:
+                log_fn(f"[Arcane] External Compose update script exited with code {rc} on {target_label}.")
+            if updated_dirs and agent_id == "0":
+                self.wait_for_manager_reconnect(grace=30.0, poll_interval=1.5, log_fn=log_fn)
+            return updated_dirs, updated_ctrs
+
+        def _run_targeted_container_updates(candidates: list[tuple[str, str, bool]]) -> list[str]:
+            if not candidates:
+                return []
+            ordered = sorted(candidates, key=lambda item: (1 if item[2] else 0, item[1].lower()))
+            updated_names: list[str] = []
+            seen_cids: set[str] = set()
+            for cid, cname, is_self in ordered[:20]:
+                if cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                ok, unsupported, err_msg = self._update_agent_container(
+                    agent_id,
+                    cid,
+                    initiator=initiator,
+                    job_unit=job_unit,
+                )
+                if ok:
+                    updated_names.append(cname or cid)
+                    log_fn(f"[Arcane] Updated container '{cname or cid}' directly via Arcane container update endpoint.")
+                    if is_self and agent_id == "0":
+                        self.wait_for_manager_reconnect(grace=30.0, poll_interval=1.5, log_fn=log_fn)
+                elif unsupported:
+                    break
+                else:
+                    log_fn(f"[Arcane] Direct container update skipped for '{cname or cid}': {err_msg}")
+            return updated_names
+
         info["outdated_images"] = list(outdated_refs)
         if not outdated_refs and not matched_projects:
-            log_fn(
-                f"[Arcane] Inspected {len(images)} image(s) ({unused_count} unused), "
-                f"{len(containers)} container(s) ({len(patched_ctr_names)} on '-patched' tags), "
-                f"{len(projects)} Arcane project(s) — Arcane did not expose individual outdated tags. "
-                + (
-                    f"Run 'Prune unused' to remove {unused_count} stale/unused images and clear phantom CVEs."
-                    if unused_count > 0
-                    else "Check Images -> Updates in Arcane Manager."
+            remaining_after_prune: int | None = None
+            if auto_prune and unused_count > 0:
+                log_fn(
+                    f"[Arcane] Auto-pruning {unused_count} unused cached image(s) on agent {agent_id} "
+                    "to clear phantom pending updates..."
                 )
-            )
-            return info
+                deleted_cnt, reclaimed_bytes, prune_ok = self._prune_unused_images_quiet(
+                    agent_id,
+                    initiator=initiator,
+                    job_unit=job_unit,
+                    log_fn=log_fn,
+                )
+                if prune_ok:
+                    info["pruned_images"] = deleted_cnt
+                    reclaimed_mb = reclaimed_bytes / (1024 * 1024) if reclaimed_bytes > 0 else 0.0
+                    size_txt = f" ({reclaimed_mb:.1f} MB reclaimed)" if reclaimed_mb >= 0.1 else ""
+                    log_fn(f"[Arcane] Pruned {deleted_cnt} unused image(s) on agent {agent_id}{size_txt}.")
+                    try:
+                        rechecked = self.check_agent_updates(
+                            agent_id,
+                            initiator=initiator,
+                            job_unit=job_unit,
+                            log_fn=lambda _m: None,
+                        )
+                        remaining_after_prune = int(rechecked.get("available") or 0)
+                        info["remaining_after_fallback"] = remaining_after_prune
+                        for r in rechecked.get("outdated_refs") or []:
+                            _add_outdated(r)
+                        if remaining_after_prune == 0:
+                            info["phantom_updates_cleared"] = True
+                            log_fn(
+                                f"[Arcane] All phantom pending updates cleared after pruning {deleted_cnt} unused image(s) "
+                                "(0 updates remaining)."
+                            )
+                            return info
+                        log_fn(
+                            f"[Arcane] {remaining_after_prune} real image update(s) still pending after pruning "
+                            f"{deleted_cnt} unused image(s); escalating to stack/container update..."
+                        )
+                    except ArcaneAPIError as recheck_err:
+                        log_fn(f"[Arcane] Post-prune update re-check skipped: {recheck_err}")
 
+            # If still no explicit outdated tags (or still >0 updates after pruning), try external Compose stacks
+            if not outdated_refs and not matched_projects:
+                if running_compose_dirs_all:
+                    u_dirs, u_ctrs = _run_external_compose_updates(running_compose_dirs_all)
+                    if u_dirs:
+                        info["compose_dirs_updated"].extend(u_dirs)
+                        info["compose_containers_updated"] += u_ctrs
+                        return info
+
+                # If no Compose stack updated and we know real updates remain (pruned unused or 0 unused),
+                # try Arcane's targeted per-container update endpoint for standalone running containers.
+                if standalone_running_containers and (
+                    (remaining_after_prune is not None and remaining_after_prune > 0)
+                    or unused_count == 0
+                ):
+                    cand = [(cid, cname, is_self) for cid, cname, _cnorm, is_self in standalone_running_containers]
+                    u_ctrs_names = _run_targeted_container_updates(cand)
+                    if u_ctrs_names:
+                        info["containers_updated"].extend(u_ctrs_names)
+                        return info
+
+                hint_parts: list[str] = []
+                if info["unmapped_compose_dirs"]:
+                    hint_parts.append(
+                        f"Detected external Compose stack(s) ({', '.join(info['unmapped_compose_dirs'][:3])}) — "
+                        "map this agent to its Proxmox LXC/VM in Arcane Settings to update them automatically."
+                    )
+                elif unused_count > 0 and info["pruned_images"] == 0:
+                    hint_parts.append(
+                        f"Run 'Prune unused' to remove {unused_count} stale/unused images and clear phantom CVEs."
+                    )
+                else:
+                    hint_parts.append("Check Images -> Updates in Arcane Manager.")
+                log_fn(
+                    f"[Arcane] Inspected {len(images)} image(s) ({unused_count} unused), "
+                    f"{len(containers)} container(s) ({len(patched_ctr_names)} on '-patched' tags), "
+                    f"{len(projects)} Arcane project(s) — Arcane did not expose individual outdated tags. "
+                    + " ".join(hint_parts)
+                )
+                return info
+
+        info["outdated_images"] = list(outdated_refs)
         covered_norms: set[str] = set()
         details_log: list[str] = []
 
@@ -6449,9 +6957,7 @@ class ArcaneClient:
             for ctr in containers:
                 if not isinstance(ctr, dict):
                     continue
-                cname = str(ctr.get("name") or ctr.get("names") or ctr.get("id") or "").strip().lstrip("/")
-                if isinstance(ctr.get("names"), list) and ctr["names"]:
-                    cname = str(ctr["names"][0]).strip().lstrip("/")
+                cname = _container_name(ctr)
                 cimg = str(ctr.get("image") or ctr.get("Image") or "").strip()
                 cnorm = _normalize_image_ref_for_match(cimg)
                 labels = ctr.get("labels") or ctr.get("Labels") or {}
@@ -6513,7 +7019,42 @@ class ArcaneClient:
                 info["projects_redeployed"].append(pinfo["name"])
                 covered_norms.update(pinfo["refs"])
 
-        # 2. Pull remaining outdated registry images directly so Docker has the fresh upstream digest
+        # 2. Update external Docker Compose stacks for remaining uncovered outdated refs
+        matched_compose_dirs: list[str] = []
+        compose_norms_by_dir: dict[str, set[str]] = {}
+        for ref in outdated_refs:
+            norm = _normalize_image_ref_for_match(ref)
+            if norm in covered_norms:
+                continue
+            for wd in sorted(compose_dirs_by_norm.get(norm) or ()):
+                compose_norms_by_dir.setdefault(wd, set()).add(norm)
+                if wd not in matched_compose_dirs:
+                    matched_compose_dirs.append(wd)
+        if matched_compose_dirs:
+            u_dirs, u_ctrs = _run_external_compose_updates(matched_compose_dirs)
+            for wd in u_dirs:
+                info["compose_dirs_updated"].append(wd)
+                covered_norms.update(compose_norms_by_dir.get(wd, set()))
+            info["compose_containers_updated"] += u_ctrs
+
+        # 3. Targeted Arcane container update for remaining uncovered direct running containers
+        direct_candidates: list[tuple[str, str, bool]] = []
+        direct_norms_by_name: dict[str, str] = {}
+        for ref in outdated_refs:
+            norm = _normalize_image_ref_for_match(ref)
+            if norm in covered_norms:
+                continue
+            for cid, cname, is_self in direct_containers_by_norm.get(norm) or ():
+                direct_candidates.append((cid, cname, is_self))
+                direct_norms_by_name[cname or cid] = norm
+        if direct_candidates:
+            updated_ctrs_names = _run_targeted_container_updates(direct_candidates)
+            for cname in updated_ctrs_names:
+                info["containers_updated"].append(cname)
+                if cname in direct_norms_by_name:
+                    covered_norms.add(direct_norms_by_name[cname])
+
+        # 4. Pull remaining outdated registry images directly so Docker has the fresh upstream digest
         pull_supported = True
         for ref in outdated_refs[:20]:
             norm = _normalize_image_ref_for_match(ref)
@@ -7401,6 +7942,9 @@ class ArcaneJobManager:
                                 project_backup=do_backup,
                                 block_on=str(cfg.get("block_on") or "none"),
                                 block_mode=eff_block_mode,
+                                auto_prune=bool(cfg.get("auto_prune", True)),
+                                target_spec=specs_map.get(aid),
+                                executor=executor,
                                 initiator=initiator,
                                 job_unit=job_id,
                                 log_fn=lambda m: self._append_log(job_id, m),
@@ -8205,6 +8749,7 @@ def _cli() -> int:
                 project_backup=do_backup,
                 block_on=str(cfg.get("block_on") or "none"),
                 block_mode=str(cfg.get("block_mode") or "warn"),
+                auto_prune=bool(cfg.get("auto_prune", True)),
                 initiator=args.initiator,
                 job_unit=args.job_unit,
             )

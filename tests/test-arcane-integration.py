@@ -3216,6 +3216,302 @@ def test_cve_fixability_and_auto_reopening_ignores():
     assert "/api/arcane/ignores/remove" in server_mod.PAGE
 
 
+def test_auto_prune_compose_and_container_update_fallbacks():
+    # 1. Strict allowlist permits container update + filtered image queries, rejects dangerous endpoints
+    assert arcane.is_allowed_request("POST", "/api/agents/agent-105/containers/c1a2b3c4/update")
+    assert arcane.is_allowed_request("POST", "/api/environments/agent-105/containers/c1a2b3c4/update")
+    assert arcane.is_allowed_request("GET", "/api/agents/agent-105/images?hasUpdate=true")
+    assert arcane.is_allowed_request("GET", "/api/agents/agent-105/images?updates=available")
+    assert not arcane.is_allowed_request("POST", "/api/agents/agent-105/containers/c1a2b3c4/exec")
+    assert not arcane.is_allowed_request("POST", "/api/agents/agent-105/containers/c1a2b3c4/attach")
+    assert not arcane.is_allowed_request("DELETE", "/api/agents/agent-105/containers/c1a2b3c4")
+
+    # 2. ARCANE_AUTO_PRUNE config persistence & UI toggle marker
+    with tempfile.TemporaryDirectory() as tmp:
+        conf_path = Path(tmp) / "arcane.conf"
+        assert arcane.load_config(conf_path)["auto_prune"] is True
+        saved_off = arcane.save_config(conf_path, {
+            "enabled": True,
+            "url": "http://192.168.1.124:3552",
+            "api_key": "arc_key_abc1234567890",
+            "auto_prune": False,
+        })
+        assert saved_off["auto_prune"] is False
+        assert arcane.load_config(conf_path)["auto_prune"] is False
+        assert arcane.public_config_view(saved_off)["auto_prune"] is False
+        saved_on = arcane.save_config(conf_path, {
+            "enabled": True,
+            "url": "http://192.168.1.124:3552",
+            "auto_prune": True,
+        })
+        assert saved_on["auto_prune"] is True
+        assert arcane.load_config(conf_path)["auto_prune"] is True
+    assert 'id="arcane-auto-prune"' in server_mod.PAGE
+
+    # 3. build_local_compose_update_script generates valid bash and rejects traversal
+    script = arcane.build_local_compose_update_script(["/opt/immich", "/opt/arr"], prune_after=True)
+    assert "/opt/immich" in script and "/opt/arr" in script
+    assert "docker image prune -f" in script
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+    assert syntax.returncode == 0, f"Generated compose update script failed bash -n: {syntax.stderr}"
+    try:
+        arcane.build_local_compose_update_script(["/opt/../etc"], prune_after=False)
+        raise AssertionError("Expected ArcaneConfigError for path traversal working_dir")
+    except arcane.ArcaneConfigError:
+        pass
+
+    # 4. Digest-diff detection in _extract_outdated_images_from_payload
+    refs_diff, _ids_diff = arcane._extract_outdated_images_from_payload([
+        {
+            "id": "sha256:aaa111",
+            "repoTags": ["ghcr.io/immich-app/immich-server:release"],
+            "updateInfo": {"currentDigest": "sha256:old1", "latestDigest": "sha256:new2"},
+        },
+        {
+            "id": "sha256:bbb222",
+            "repoTags": ["redis:7-alpine"],
+            "currentDigest": "sha256:same",
+            "latestDigest": "sha256:same",
+        },
+    ])
+    assert refs_diff == ["ghcr.io/immich-app/immich-server:release"]
+
+    # 5. Scenario F: Phantom unused updates auto-cleared via POST /images/prune
+    client = arcane.ArcaneClient("http://127.0.0.1:3552", "arc_test_key_1234567890", verify_tls=False)
+    client._resource_prefix = "agents"
+    client._resource_prefix_detected = True
+    client.list_agents = lambda force=False: []
+    state_f = {"available": 3, "pruned": False}
+    client.check_agent_updates = lambda aid, **kw: {"available": state_f["available"], "total": 61}
+    client.fetch_agent_vulnerabilities = lambda aid, **kw: {
+        "counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}
+    }
+    client._scan_agent_images = lambda aid, **kw: {"done": True}
+
+    def fake_req_f(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "15ms"}}
+        if method == "GET" and path.endswith("/images"):
+            return {"data": [
+                {"id": "sha256:u1", "repoTags": ["old/img1:latest"], "inUse": False},
+                {"id": "sha256:u2", "repoTags": ["old/img2:latest"], "inUse": False},
+                {"id": "sha256:r1", "repoTags": ["active/app:latest"], "inUse": True},
+            ]}
+        if method == "GET" and "/images?" in path:
+            return {"data": []}
+        if method == "GET" and path.endswith("/containers"):
+            return {"data": [{"id": "c1", "name": "app", "image": "active/app:latest", "state": "running", "labels": {}}]}
+        if method == "GET" and (path.endswith("/projects") or path.endswith("/updater/overview")):
+            return {"data": []}
+        if method == "POST" and path.endswith("/images/prune"):
+            state_f["pruned"] = True
+            state_f["available"] = 0
+            return {"data": {"imagesDeleted": ["sha256:u1", "sha256:u2"], "spaceReclaimed": 52428800}}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": state_f["available"], "imagesUpToDate": 16}
+        raise AssertionError(f"Unexpected request in Scenario F: {method} {path}")
+
+    client.request = fake_req_f
+    res_f = client.run_coordinated_update(
+        "agent-arr",
+        block_on="high",
+        block_mode="warn",
+        auto_prune=True,
+        log_fn=lambda _m: None,
+    )
+    assert state_f["pruned"] is True
+    assert res_f["status"] == "success"
+    assert res_f["warning"] is False
+    assert res_f["updates_after"] == 0
+    assert "Pruned 2 unused cached image(s)" in res_f["message"]
+    assert "phantom pending updates cleared" in res_f["message"]
+
+    # 6. Scenario G: External Docker Compose stack fallback via mapped target_spec
+    state_g = {"available": 1, "pruned": False, "exec_calls": []}
+    client.check_agent_updates = lambda aid, **kw: {"available": state_g["available"], "total": 12}
+
+    def fake_req_g(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "12ms"}}
+        if method == "GET" and path.endswith("/images"):
+            return {"data": [
+                {"id": "sha256:old", "repoTags": ["old/cache:1"], "inUse": False},
+                {"id": "sha256:im1", "repoTags": ["ghcr.io/immich-app/immich-server:release"], "inUse": True},
+            ]}
+        if method == "GET" and "/images?" in path:
+            return {"data": []}
+        if method == "GET" and path.endswith("/containers"):
+            return {"data": [{
+                "id": "c-immich",
+                "name": "immich_server",
+                "image": "ghcr.io/immich-app/immich-server:release",
+                "state": "running",
+                "labels": {"com.docker.compose.project.working_dir": "/opt/immich"},
+            }]}
+        if method == "GET" and (path.endswith("/projects") or path.endswith("/updater/overview")):
+            return {"data": []}
+        if method == "POST" and path.endswith("/images/prune"):
+            state_g["pruned"] = True
+            return {"data": {"imagesDeleted": ["sha256:old"], "spaceReclaimed": 10485760}}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": state_g["available"], "imagesUpToDate": 12}
+        raise AssertionError(f"Unexpected request in Scenario G: {method} {path}")
+
+    def fake_executor_g(target_spec, script_text, log_fn=None, timeout=600):
+        state_g["exec_calls"].append((target_spec["canonical_id"], script_text))
+        assert "/opt/immich" in script_text
+        if callable(log_fn):
+            log_fn("[PorkMox Update] UPDATED: /opt/immich (2 container(s))")
+        state_g["available"] = 0
+        return 0
+
+    client.request = fake_req_g
+    res_g = client.run_coordinated_update(
+        "agent-immich",
+        block_on="high",
+        block_mode="warn",
+        auto_prune=True,
+        target_spec={"canonical_id": "777", "display_name": "777 (docker-immich)", "runner_kind": "lxc"},
+        executor=fake_executor_g,
+        log_fn=lambda _m: None,
+    )
+    assert state_g["pruned"] is True
+    assert len(state_g["exec_calls"]) == 1
+    assert res_g["status"] == "success"
+    assert res_g["warning"] is False
+    assert res_g["updates_after"] == 0
+    assert "Updated 1 external Compose stack(s) (2 container(s))" in res_g["message"]
+
+    # 7. Scenario H: Unmapped external Compose stack emits clear mapping guidance
+    state_h = {"available": 1}
+    client.check_agent_updates = lambda aid, **kw: {"available": state_h["available"], "total": 12}
+
+    def fake_req_h(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "10ms"}}
+        if method == "GET" and path.endswith("/images"):
+            return {"data": [
+                {"id": "sha256:im1", "repoTags": ["ghcr.io/immich-app/immich-server:release"], "inUse": True},
+            ]}
+        if method == "GET" and "/images?" in path:
+            return {"data": []}
+        if method == "GET" and path.endswith("/containers"):
+            return {"data": [{
+                "id": "c-immich",
+                "name": "immich_server",
+                "image": "ghcr.io/immich-app/immich-server:release",
+                "state": "running",
+                "labels": {"com.docker.compose.project.working_dir": "/opt/immich"},
+            }]}
+        if method == "GET" and (path.endswith("/projects") or path.endswith("/updater/overview")):
+            return {"data": []}
+        if method == "POST" and path.endswith("/containers/c-immich/update"):
+            raise arcane.ArcaneAPIError("Not found", status_code=404, code="ARCANE_HTTP_ERROR")
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": state_h["available"], "imagesUpToDate": 11}
+        raise AssertionError(f"Unexpected request in Scenario H: {method} {path}")
+
+    client.request = fake_req_h
+    res_h = client.run_coordinated_update(
+        "agent-immich",
+        block_on="none",
+        auto_prune=True,
+        target_spec=None,
+        log_fn=lambda _m: None,
+    )
+    assert res_h["warning"] is True
+    assert "/opt/immich" in res_h["message"]
+    assert "Arcane Settings" in res_h["message"]
+
+    # 8. Scenario I: Targeted standalone container update fallback via POST /containers/{cid}/update
+    state_i = {"available": 1, "updated_cids": []}
+    client.check_agent_updates = lambda aid, **kw: {"available": state_i["available"], "total": 4}
+
+    def fake_req_i(method, path, body=None, **kw):
+        if method == "POST" and path.endswith("/updater/run"):
+            return {"data": {"checked": 0, "updated": 0, "skipped": 0, "failed": 0, "duration": "9ms"}}
+        if method == "GET" and path.endswith("/images"):
+            return {"data": [{"id": "sha256:s1", "repoTags": ["zoraxy/zoraxy:latest"], "inUse": True}]}
+        if method == "GET" and "/images?" in path:
+            return {"data": []}
+        if method == "GET" and path.endswith("/containers"):
+            return {"data": [
+                {"id": "c-agent", "name": "arcane-agent", "image": "ghcr.io/getarcaneapp/agent:latest", "state": "running", "labels": {}},
+                {"id": "c-zoraxy", "name": "zoraxy", "image": "zoraxy/zoraxy:latest", "state": "running", "labels": {}},
+            ]}
+        if method == "GET" and (path.endswith("/projects") or path.endswith("/updater/overview")):
+            return {"data": []}
+        if method == "POST" and "/containers/" in path and path.endswith("/update"):
+            cid = path.split("/containers/", 1)[1].split("/", 1)[0]
+            state_i["updated_cids"].append(cid)
+            state_i["available"] = 0
+            return {"data": {"updated": True}}
+        if method == "GET" and path.endswith("/images/updates/summary"):
+            return {"imagesWithUpdates": state_i["available"], "imagesUpToDate": 4}
+        raise AssertionError(f"Unexpected request in Scenario I: {method} {path}")
+
+    client.request = fake_req_i
+    res_i = client.run_coordinated_update(
+        "agent-zoraxy",
+        block_on="none",
+        auto_prune=False,
+        target_spec=None,
+        log_fn=lambda _m: None,
+    )
+    # Non-self container 'zoraxy' must be updated before self 'arcane-agent'
+    assert state_i["updated_cids"][0] == "c-zoraxy"
+    assert res_i["status"] == "success"
+    assert res_i["warning"] is False
+    assert res_i["updates_after"] == 0
+    assert "Updated " in res_i["message"] and "container(s)" in res_i["message"]
+
+    # 9. Scenario J: HTTP route handle_arcane_job_run resolves target_specs_by_agent for action="update"
+    with tempfile.TemporaryDirectory() as tmp:
+        conf_path = Path(tmp) / "arcane.conf"
+        arcane.save_config(conf_path, {
+            "enabled": True,
+            "url": "http://127.0.0.1:3552",
+            "api_key": "arc_test_key_1234567890",
+            "mappings": [{"target_id": "777", "agent_id": "agent-immich"}],
+        })
+        captured_start_kwargs: dict = {}
+
+        class _FakeManager:
+            def start_job(self, cfg, **kwargs):
+                captured_start_kwargs.update(kwargs)
+                return {"id": "arcane-update-test", "action": kwargs["action"], "action_label": "Update", "target_summary": "1 agent"}
+
+        class _FakeHandler(server_mod.IntegrationRoutesMixin):
+            def __init__(self):
+                self.sent = None
+                self.server = type("Srv", (), {"status_file": Path(tmp) / "status.json", "arcane_config_file": conf_path})()
+
+            def _server_module(self):
+                return server_mod
+
+            def _arcane_config_path(self):
+                return conf_path
+
+            def _arcane_job_manager(self):
+                return _FakeManager()
+
+            def _resolve_arcane_target_transport(self, tid):
+                return {"canonical_id": tid, "display_name": f"{tid} (docker-immich)", "runner_kind": "lxc"}
+
+            def current_session(self):
+                return {"user": "root@pam"}
+
+            def send_json(self, body, status=200):
+                self.sent = (status, body)
+
+        handler = _FakeHandler()
+        handler.handle_arcane_job_run({"action": "update", "agent_ids": ["agent-immich"]})
+        assert handler.sent is not None and handler.sent[0] == 202
+        assert captured_start_kwargs["action"] == "update"
+        assert "agent-immich" in captured_start_kwargs["target_specs_by_agent"]
+        assert captured_start_kwargs["target_specs_by_agent"]["agent-immich"]["canonical_id"] == "777"
+
+
 if __name__ == "__main__":
     test_config_security_and_roundtrip()
     test_strict_route_allowlist()
@@ -3237,7 +3533,9 @@ if __name__ == "__main__":
     test_patch_gomap_summaries_clean_skip_and_reconnect_handling()
     test_updater_zero_updated_fallback_and_honest_reporting()
     test_cve_fixability_and_auto_reopening_ignores()
+    test_auto_prune_compose_and_container_update_fallbacks()
     print("OK: all Arcane integration tests passed")
+
 
 
 

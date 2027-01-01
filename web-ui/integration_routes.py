@@ -429,7 +429,7 @@ class IntegrationRoutesMixin:
         no_cache = payload.get("no_cache", True) is not False
         pull = payload.get("pull", True) is not False
         target_specs_by_agent = {}
-        if action in ("rebuild", "remediate"):
+        if action in ("update", "rebuild", "remediate"):
             mappings = cfg.get("mappings") or {}
             agent_to_target = {str(aid).strip(): str(tid) for tid, aid in mappings.items() if str(aid or "").strip()}
             for aid in agent_ids:
